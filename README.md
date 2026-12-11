@@ -4,7 +4,7 @@
 
 Built for local workflows with Antigravity, Codex, Claude Code, and any CLI-capable agent — zero cloud accounts, zero copy-pasting prompts, and zero rate limits.
 
-![Pinboard infinite canvas showing mobile Before and After screens with resolved pins on Before, a v2 revision fix on After, and an open follow-up comment](docs/images/hero-canvas.png)
+![Pinboard infinite canvas showing mobile Before and After screens with two resolved pins on Before and one open follow-up comment on After](docs/images/hero-canvas.png)
 
 ## How It Works
 
@@ -21,7 +21,7 @@ Built for local workflows with Antigravity, Codex, Claude Code, and any CLI-capa
    
    The AI reads your open comments directly via CLI — with exact `(x%, y%)` and pixel coordinates plus source file paths — updates the code, uploads `v2` onto the same card, replies to each thread, and marks addressed pins resolved. Your browser tab updates live.
 
-![Zoomed-in mobile After screen showing pin #3 with an open threaded popover containing human feedback and an AI reply](docs/images/comment-thread.png)
+![Zoomed-in view showing resolved pin #1 on the Before screen with Alex's feedback, AI's reply summarizing the fix, and the updated After screen beside it](docs/images/comment-thread.png)
 
 ## Why Pinboard?
 
