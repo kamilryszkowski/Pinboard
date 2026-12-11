@@ -134,6 +134,7 @@ export const App: React.FC = () => {
   const [projectModal, setProjectModal] = useState(false);
   const [pageModal, setPageModal] = useState<{ project: Project } | null>(null);
   const [noteModal, setNoteModal] = useState(false);
+  const [isNavigating, setIsNavigating] = useState(false);
 
   // Form states
   const [formName, setFormName] = useState("");
@@ -198,7 +199,10 @@ export const App: React.FC = () => {
 
   const navigateToPage = useCallback(
     async (project: Project, page: Page, pushHistory = true) => {
+      const navSeq = navSeqRef.current + 1;
       selectedPageIdRef.current = page.id;
+      setIsNavigating(true);
+      setNoteModal(false);
       if (pushHistory) {
         const nextUrl = `/p/${encodeURIComponent(project.slug)}/${page.path
           .split("/")
@@ -208,7 +212,13 @@ export const App: React.FC = () => {
       }
       setActiveCommentId(null);
       setDraftPin(null);
-      await loadPage(page.id);
+      try {
+        await loadPage(page.id);
+      } finally {
+        if (navSeqRef.current === navSeq) {
+          setIsNavigating(false);
+        }
+      }
     },
     [loadPage]
   );
@@ -216,66 +226,73 @@ export const App: React.FC = () => {
   // Initial & browser history (Back/Forward) route resolution
   const resolveInitial = useCallback(async () => {
     const navSeq = ++navSeqRef.current;
-    // Clear selectedPageIdRef immediately so in-flight uploads/SSE refreshes for the previous page
-    // cannot touch state or race with this pending history navigation!
+    // Clear selectedPageIdRef immediately and disable writes until destination loads
     selectedPageIdRef.current = null;
+    setIsNavigating(true);
+    setNoteModal(false);
     setActiveCommentId(null);
     setDraftPin(null);
 
-    const route = parseBrowserRoute();
-    const ws = await loadWorkspace();
-    if (navSeq !== navSeqRef.current) return;
-
-    let detail: PageDetail | null = null;
     try {
-      if (route.projectSlug) {
-        const res = await api.resolveDeepLink(route.projectSlug, route.pagePath);
-        if ("page" in res && res.page) {
-          detail = res as PageDetail;
-        }
-      } else if (route.pageId) {
-        detail = await api.getPageDetail(route.pageId);
-      }
-    } catch {
-      detail = null;
-    }
-    if (navSeq !== navSeqRef.current) return;
-
-    if (!detail) {
-      for (const proj of ws.projects) {
-        if (proj.pages.length > 0) {
-          detail = await api.getPageDetail(proj.pages[0].id);
-          if (navSeq !== navSeqRef.current) return;
-          const nextUrl = `/p/${encodeURIComponent(proj.slug)}/${proj.pages[0].path
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/")}`;
-          window.history.replaceState(null, "", nextUrl);
-          break;
-        }
-      }
-    }
-
-    if (detail) {
+      const route = parseBrowserRoute();
+      const ws = await loadWorkspace();
       if (navSeq !== navSeqRef.current) return;
-      selectedPageIdRef.current = detail.page.id;
-      setPageDetail(detail);
-      document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
-      const hist = await api.getHistory({ pageId: detail.page.id, limit: 80 });
-      if (navSeq !== navSeqRef.current || selectedPageIdRef.current !== detail.page.id) return;
-      setHistory(hist.events);
 
-      // Focus specific comment or item from query string
-      if (route.commentId) {
-        const target = detail.comments.find((c) => c.id === route.commentId);
-        if (target) {
-          setTimeout(() => canvasRef.current?.focusComment(target), 80);
+      let detail: PageDetail | null = null;
+      try {
+        if (route.projectSlug) {
+          const res = await api.resolveDeepLink(route.projectSlug, route.pagePath);
+          if ("page" in res && res.page) {
+            detail = res as PageDetail;
+          }
+        } else if (route.pageId) {
+          detail = await api.getPageDetail(route.pageId);
         }
-      } else if (route.itemId) {
-        const target = detail.items.find((i) => i.id === route.itemId);
-        if (target) {
-          setTimeout(() => canvasRef.current?.focusItem(target), 80);
+      } catch {
+        detail = null;
+      }
+      if (navSeq !== navSeqRef.current) return;
+
+      if (!detail) {
+        for (const proj of ws.projects) {
+          if (proj.pages.length > 0) {
+            detail = await api.getPageDetail(proj.pages[0].id);
+            if (navSeq !== navSeqRef.current) return;
+            const nextUrl = `/p/${encodeURIComponent(proj.slug)}/${proj.pages[0].path
+              .split("/")
+              .map(encodeURIComponent)
+              .join("/")}`;
+            window.history.replaceState(null, "", nextUrl);
+            break;
+          }
         }
+      }
+
+      if (detail) {
+        if (navSeq !== navSeqRef.current) return;
+        selectedPageIdRef.current = detail.page.id;
+        setPageDetail(detail);
+        document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
+        const hist = await api.getHistory({ pageId: detail.page.id, limit: 80 });
+        if (navSeq !== navSeqRef.current || selectedPageIdRef.current !== detail.page.id) return;
+        setHistory(hist.events);
+
+        // Focus specific comment or item from query string
+        if (route.commentId) {
+          const target = detail.comments.find((c) => c.id === route.commentId);
+          if (target) {
+            setTimeout(() => canvasRef.current?.focusComment(target), 80);
+          }
+        } else if (route.itemId) {
+          const target = detail.items.find((i) => i.id === route.itemId);
+          if (target) {
+            setTimeout(() => canvasRef.current?.focusItem(target), 80);
+          }
+        }
+      }
+    } finally {
+      if (navSeq === navSeqRef.current) {
+        setIsNavigating(false);
       }
     }
   }, [loadWorkspace]);
@@ -391,7 +408,7 @@ export const App: React.FC = () => {
     opts?: { worldPos?: { x: number; y: number }; replaceItem?: CanvasItem | null }
   ) => {
     const targetPageId = activePageId;
-    if (!targetPageId || files.length === 0) return;
+    if (isNavigating || !targetPageId || selectedPageIdRef.current !== targetPageId || files.length === 0) return;
 
     const supported = files.filter(isSupportedImageFile);
     const skippedCount = files.length - supported.length;
@@ -559,6 +576,7 @@ export const App: React.FC = () => {
               <button
                 className="btn"
                 title="Upload screenshots"
+                disabled={isNavigating}
                 onClick={() => {
                   revisionTargetRef.current = null;
                   fileInputRef.current?.click();
@@ -570,6 +588,7 @@ export const App: React.FC = () => {
               <button
                 className="btn"
                 title="Add sticky note"
+                disabled={isNavigating}
                 onClick={() => {
                   setFormName("Review Notes");
                   setFormExtra("");
@@ -582,8 +601,10 @@ export const App: React.FC = () => {
               <button
                 className="icon-btn"
                 title="Auto-layout canvas"
+                disabled={isNavigating}
                 onClick={async () => {
                   const targetPageId = pageDetail.page.id;
+                  if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
                   await api.autoLayoutPage(targetPageId);
                   await refreshPageIfActive(targetPageId);
                   if (selectedPageIdRef.current === targetPageId) {
@@ -683,7 +704,17 @@ export const App: React.FC = () => {
         )}
 
         {/* Canvas Area */}
-        <main style={{ flex: 1, minWidth: 0, position: "relative", display: "flex" }}>
+        <main
+          style={{
+            flex: 1,
+            minWidth: 0,
+            position: "relative",
+            display: "flex",
+            pointerEvents: isNavigating ? "none" : undefined,
+            opacity: isNavigating ? 0.65 : 1,
+            transition: "opacity 0.12s",
+          }}
+        >
           {pageDetail ? (
             <>
               <InfiniteCanvas
@@ -854,6 +885,7 @@ export const App: React.FC = () => {
             }}
             onToggleResolve={async (c) => {
               const targetPageId = pageDetail.page.id;
+              if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
               await api.updateComment(c.id, {
                 status: c.status === "resolved" ? "open" : "resolved",
               });
@@ -991,9 +1023,10 @@ export const App: React.FC = () => {
               </button>
               <button
                 className="btn primary"
-                disabled={!formName.trim() && !formExtra.trim()}
+                disabled={isNavigating || (!formName.trim() && !formExtra.trim())}
                 onClick={async () => {
                   const targetPageId = pageDetail.page.id;
+                  if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
                   await api.createNote(targetPageId, {
                     title: formName.trim() || "Note",
                     body: formExtra.trim(),
