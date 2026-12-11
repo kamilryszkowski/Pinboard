@@ -161,9 +161,14 @@ export const App: React.FC = () => {
     return ws;
   }, []);
 
-  const loadPage = useCallback(async (pageId: string) => {
+  const loadPage = useCallback(async (pageId: string, opts?: { refreshOnly?: boolean }) => {
+    if (opts?.refreshOnly && selectedPageIdRef.current !== pageId) {
+      return null;
+    }
     const seq = ++pageLoadSeqRef.current;
-    selectedPageIdRef.current = pageId;
+    if (!opts?.refreshOnly) {
+      selectedPageIdRef.current = pageId;
+    }
     const [detail, hist] = await Promise.all([
       api.getPageDetail(pageId),
       api.getHistory({ pageId, limit: 80 }),
@@ -177,6 +182,11 @@ export const App: React.FC = () => {
     document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
     return detail;
   }, []);
+
+  const refreshPageIfActive = useCallback(
+    (pageId: string) => loadPage(pageId, { refreshOnly: true }),
+    [loadPage]
+  );
 
   const navigateToPage = useCallback(
     async (project: Project, page: Page, pushHistory = true) => {
@@ -274,10 +284,12 @@ export const App: React.FC = () => {
       es.addEventListener("connected", () => {
         setLiveConnected(true);
         // Catch up on any updates that happened while disconnected (e.g. during server restart)
-        void loadWorkspace();
-        const curPage = activePageIdRef.current;
+        void loadWorkspace().catch(() => {
+          // ignore transient network errors
+        });
+        const curPage = selectedPageIdRef.current || activePageIdRef.current;
         if (curPage) {
-          void loadPage(curPage).catch(() => {
+          void refreshPageIfActive(curPage).catch(() => {
             // page may have been deleted while offline
           });
         }
@@ -290,7 +302,7 @@ export const App: React.FC = () => {
           });
           const curPage = selectedPageIdRef.current || activePageIdRef.current;
           if (curPage && (!data.pageId || data.pageId === curPage)) {
-            void loadPage(curPage).catch(() => {
+            void refreshPageIfActive(curPage).catch(() => {
               // page may have just been deleted
             });
           }
@@ -313,7 +325,7 @@ export const App: React.FC = () => {
       if (retryTimer) clearTimeout(retryTimer);
       es?.close();
     };
-  }, [loadWorkspace, loadPage]);
+  }, [loadWorkspace, refreshPageIfActive]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -363,7 +375,8 @@ export const App: React.FC = () => {
     files: File[],
     opts?: { worldPos?: { x: number; y: number }; replaceItem?: CanvasItem | null }
   ) => {
-    if (!activePageId || files.length === 0) return;
+    const targetPageId = activePageId;
+    if (!targetPageId || files.length === 0) return;
 
     const supported = files.filter(isSupportedImageFile);
     const skippedCount = files.length - supported.length;
@@ -403,7 +416,7 @@ export const App: React.FC = () => {
           }
         }
 
-        await api.uploadImage(activePageId, {
+        await api.uploadImage(targetPageId, {
           dataBase64,
           filename: file.name,
           mimeType: file.type || undefined,
@@ -423,7 +436,8 @@ export const App: React.FC = () => {
 
     const totalRejected = skippedCount + failedCount;
     if (uploadedCount > 0) {
-      await Promise.all([loadPage(activePageId), loadWorkspace()]);
+      // Refresh workspace always, but only refresh targetPageId if the user is still viewing it!
+      await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
       if (opts?.replaceItem) {
         toast(`Uploaded new revision for "${opts.replaceItem.title}"`);
       } else if (totalRejected > 0) {
@@ -554,9 +568,12 @@ export const App: React.FC = () => {
                 className="icon-btn"
                 title="Auto-layout canvas"
                 onClick={async () => {
-                  await api.autoLayoutPage(pageDetail.page.id);
-                  await loadPage(pageDetail.page.id);
-                  setTimeout(() => canvasRef.current?.fitAll(), 40);
+                  const targetPageId = pageDetail.page.id;
+                  await api.autoLayoutPage(targetPageId);
+                  await refreshPageIfActive(targetPageId);
+                  if (selectedPageIdRef.current === targetPageId) {
+                    setTimeout(() => canvasRef.current?.fitAll(), 40);
+                  }
                   toast("Tidied canvas layout");
                 }}
               >
@@ -671,24 +688,29 @@ export const App: React.FC = () => {
                 }}
                 onDraftPin={(d) => setDraftPin(d)}
                 onMoveComment={async (commentId, x, y) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.updateComment(commentId, { x, y });
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
                 onMoveItem={async (itemId, x, y) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.updateItem(itemId, { x, y });
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
                 onMoveSection={async (sectionId, x, y, dx, dy) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.updateSection(sectionId, { x, y, moveChildrenBy: { dx, dy } });
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
                 onSwitchRevision={async (itemId, revisionId) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.updateItem(itemId, { currentRevisionId: revisionId });
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
                 onDeleteItem={async (itemId) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.deleteItem(itemId);
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                   toast("Deleted item");
                 }}
                 onUploadRevision={(item) => {
@@ -737,34 +759,43 @@ export const App: React.FC = () => {
                 }}
                 onCreateComment={async (body) => {
                   if (!draftPin) return;
-                  const { comment } = await api.createComment(pageDetail.page.id, {
+                  const targetPageId = pageDetail.page.id;
+                  const { comment } = await api.createComment(targetPageId, {
                     itemId: draftPin.itemId,
                     revisionId: draftPin.revisionId,
                     x: draftPin.x,
                     y: draftPin.y,
                     body,
                   });
-                  setDraftPin(null);
-                  setActiveCommentId(comment.id);
-                  await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+                  if (selectedPageIdRef.current === targetPageId) {
+                    setDraftPin(null);
+                    setActiveCommentId(comment.id);
+                  }
+                  await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
                 }}
                 onReply={async (commentId, body) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.addReply(commentId, body);
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
                 onUpdateComment={async (commentId, patch) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.updateComment(commentId, patch);
-                  if (patch.status === "resolved") setActiveCommentId(null);
-                  await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+                  if (patch.status === "resolved" && selectedPageIdRef.current === targetPageId) {
+                    setActiveCommentId(null);
+                  }
+                  await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
                 }}
                 onDeleteComment={async (commentId) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.deleteComment(commentId);
-                  setActiveCommentId(null);
-                  await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+                  if (selectedPageIdRef.current === targetPageId) setActiveCommentId(null);
+                  await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
                 }}
                 onDeleteReply={async (replyId) => {
+                  const targetPageId = pageDetail.page.id;
                   await api.deleteReply(replyId);
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
               />
             </>
@@ -807,10 +838,11 @@ export const App: React.FC = () => {
               canvasRef.current?.focusComment(c);
             }}
             onToggleResolve={async (c) => {
+              const targetPageId = pageDetail.page.id;
               await api.updateComment(c.id, {
                 status: c.status === "resolved" ? "open" : "resolved",
               });
-              await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+              await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
             }}
           />
         )}
@@ -946,12 +978,13 @@ export const App: React.FC = () => {
                 className="btn primary"
                 disabled={!formName.trim() && !formExtra.trim()}
                 onClick={async () => {
-                  await api.createNote(pageDetail.page.id, {
+                  const targetPageId = pageDetail.page.id;
+                  await api.createNote(targetPageId, {
                     title: formName.trim() || "Note",
                     body: formExtra.trim(),
                   });
                   setNoteModal(false);
-                  await loadPage(pageDetail.page.id);
+                  await refreshPageIfActive(targetPageId);
                 }}
               >
                 Add Note
