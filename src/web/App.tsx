@@ -152,6 +152,8 @@ export const App: React.FC = () => {
   const activePageId = pageDetail?.page.id || null;
   const activePageIdRef = useRef<string | null>(null);
   activePageIdRef.current = activePageId;
+  const selectedPageIdRef = useRef<string | null>(null);
+  const pageLoadSeqRef = useRef(0);
 
   const loadWorkspace = useCallback(async () => {
     const ws = await api.getWorkspace();
@@ -160,10 +162,16 @@ export const App: React.FC = () => {
   }, []);
 
   const loadPage = useCallback(async (pageId: string) => {
+    const seq = ++pageLoadSeqRef.current;
+    selectedPageIdRef.current = pageId;
     const [detail, hist] = await Promise.all([
       api.getPageDetail(pageId),
       api.getHistory({ pageId, limit: 80 }),
     ]);
+    // Ignore stale responses if the user navigated to a different page while this request was in flight
+    if (seq !== pageLoadSeqRef.current || selectedPageIdRef.current !== pageId) {
+      return null;
+    }
     setPageDetail(detail);
     setHistory(hist.events);
     document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
@@ -172,6 +180,7 @@ export const App: React.FC = () => {
 
   const navigateToPage = useCallback(
     async (project: Project, page: Page, pushHistory = true) => {
+      selectedPageIdRef.current = page.id;
       if (pushHistory) {
         const nextUrl = `/p/${encodeURIComponent(project.slug)}/${page.path
           .split("/")
@@ -188,8 +197,10 @@ export const App: React.FC = () => {
 
   // Initial route resolution
   const resolveInitial = useCallback(async () => {
+    const seq = ++pageLoadSeqRef.current;
     const route = parseBrowserRoute();
     const ws = await loadWorkspace();
+    if (seq !== pageLoadSeqRef.current) return;
 
     let detail: PageDetail | null = null;
     try {
@@ -204,11 +215,13 @@ export const App: React.FC = () => {
     } catch {
       detail = null;
     }
+    if (seq !== pageLoadSeqRef.current) return;
 
     if (!detail) {
       for (const proj of ws.projects) {
         if (proj.pages.length > 0) {
           detail = await api.getPageDetail(proj.pages[0].id);
+          if (seq !== pageLoadSeqRef.current) return;
           const nextUrl = `/p/${encodeURIComponent(proj.slug)}/${proj.pages[0].path
             .split("/")
             .map(encodeURIComponent)
@@ -220,9 +233,11 @@ export const App: React.FC = () => {
     }
 
     if (detail) {
+      selectedPageIdRef.current = detail.page.id;
       setPageDetail(detail);
       document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
       const hist = await api.getHistory({ pageId: detail.page.id, limit: 80 });
+      if (seq !== pageLoadSeqRef.current || selectedPageIdRef.current !== detail.page.id) return;
       setHistory(hist.events);
 
       // Focus specific comment or item from query string
@@ -270,10 +285,14 @@ export const App: React.FC = () => {
       es.addEventListener("update", (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as ServerEvent;
-          void loadWorkspace();
-          const curPage = activePageIdRef.current;
+          void loadWorkspace().catch(() => {
+            // ignore transient network errors
+          });
+          const curPage = selectedPageIdRef.current || activePageIdRef.current;
           if (curPage && (!data.pageId || data.pageId === curPage)) {
-            void loadPage(curPage);
+            void loadPage(curPage).catch(() => {
+              // page may have just been deleted
+            });
           }
         } catch {
           // ignore
@@ -357,6 +376,7 @@ export const App: React.FC = () => {
     let cursorX = opts?.worldPos?.x;
     const baseY = opts?.worldPos?.y;
     let uploadedCount = 0;
+    let failedCount = 0;
     let firstError: string | null = null;
 
     for (let i = 0; i < targets.length; i++) {
@@ -394,18 +414,24 @@ export const App: React.FC = () => {
         });
         uploadedCount++;
       } catch (err) {
+        failedCount++;
         if (!firstError) {
           firstError = err instanceof Error ? err.message : "Upload failed";
         }
       }
     }
 
+    const totalRejected = skippedCount + failedCount;
     if (uploadedCount > 0) {
       await Promise.all([loadPage(activePageId), loadWorkspace()]);
       if (opts?.replaceItem) {
         toast(`Uploaded new revision for "${opts.replaceItem.title}"`);
-      } else if (skippedCount > 0) {
-        toast(`Uploaded ${uploadedCount} image(s) (skipped ${skippedCount} unsupported file(s))`);
+      } else if (totalRejected > 0) {
+        toast(
+          `Uploaded ${uploadedCount} image(s); ${totalRejected} rejected${
+            firstError ? ` (${firstError})` : ""
+          }`
+        );
       } else {
         toast(`Uploaded ${uploadedCount} image${uploadedCount === 1 ? "" : "s"}`);
       }
@@ -579,6 +605,11 @@ export const App: React.FC = () => {
               setPageModal({ project });
             }}
             onDeleteProject={async (proj) => {
+              if (pageDetail?.project.id === proj.id) {
+                pageLoadSeqRef.current++;
+                selectedPageIdRef.current = null;
+                activePageIdRef.current = null;
+              }
               await api.deleteProject(proj.id);
               const ws = await loadWorkspace();
               if (pageDetail?.project.id === proj.id) {
@@ -595,6 +626,11 @@ export const App: React.FC = () => {
               toast(`Deleted project "${proj.name}"`);
             }}
             onDeletePage={async (pg) => {
+              if (activePageId === pg.id) {
+                pageLoadSeqRef.current++;
+                selectedPageIdRef.current = null;
+                activePageIdRef.current = null;
+              }
               await api.deletePage(pg.id);
               const ws = await loadWorkspace();
               if (activePageId === pg.id) {

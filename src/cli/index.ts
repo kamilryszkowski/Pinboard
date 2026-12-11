@@ -293,6 +293,20 @@ function isFeatureBranch(branch: string | null): branch is string {
   return !["main", "master", "develop", "dev", "HEAD"].includes(branch);
 }
 
+/**
+ * Collision-safe page slug derived from a Git branch name.
+ * Pure lowercase kebab-case branches keep their readable slug (`feature-settings`),
+ * while any branch whose slugification is lossy (`feature/settings`, `feature_settings`,
+ * `Feature-Settings`) gets a deterministic short hash suffix of the full ref name
+ * so distinct Git branches never collide on the same board.
+ */
+function branchToPageSlug(branch: string): string {
+  const base = slugifyLocal(branch);
+  if (base === branch) return base;
+  const hash = crypto.createHash("sha256").update(branch).digest("hex").slice(0, 6);
+  return `${base}-${hash}`;
+}
+
 function getActor(flags: ParsedArgs["flags"]): { actor: string; actorType: ActorType } {
   const actor =
     getStr(flags, "author", "actor") ||
@@ -334,8 +348,10 @@ async function ensureProjectAndPage(
 
   const explicitProject = getStr(flags, "project") || urlParsed.project;
   const projectInput = explicitProject || (!getStr(flags, "page") && binding?.project) || undefined;
-  const isCurrentRepo = !explicitProject || slugifyLocal(explicitProject) === ctx.slug;
-  const repoPath = getStr(flags, "repo-path") || (isCurrentRepo ? ctx.repoPath : undefined);
+  // IMPORTANT: When the caller passes an explicit --url or --project (without --repo-path),
+  // NEVER attach the current working directory's repoPath — otherwise a same-basename local repo
+  // (e.g. client-b/dashboard) would hijack writes targeting client-a/dashboard's explicit URL!
+  const repoPath = getStr(flags, "repo-path") || (!explicitProject ? ctx.repoPath : undefined);
   const { actor, actorType } = getActor(flags);
 
   const { project } = await apiRequest<{ project: Project }>(config, "/api/projects", {
@@ -350,11 +366,13 @@ async function ensureProjectAndPage(
   });
 
   let pageInput = getStr(flags, "page") || urlParsed.page;
+  let pageTitleFallback: string | undefined;
   if (!pageInput && opts?.requirePage) {
     if (binding && binding.project === project.slug) {
       pageInput = binding.page;
     } else if (isFeatureBranch(ctx.branch)) {
-      pageInput = slugifyLocal(ctx.branch);
+      pageInput = branchToPageSlug(ctx.branch);
+      pageTitleFallback = ctx.branch;
     }
   }
 
@@ -370,6 +388,7 @@ async function ensureProjectAndPage(
   const parentPath = getStr(flags, "parent");
   const pageTitle =
     getStr(flags, "page-title") ||
+    pageTitleFallback ||
     pageInput
       .split("/")
       .pop()!
@@ -392,12 +411,12 @@ async function ensureProjectAndPage(
     }
   );
 
-  // Bind this worktree to the page whenever targeting this repo
-  if (
-    opts?.bindWorktree !== false &&
+  // Bind this worktree to the page ONLY when targeting this repo (and not writing to a foreign explicit --url)
+  const matchesCurrentRepo =
+    !urlParsed.project &&
     ((project.repoPath && path.resolve(project.repoPath) === path.resolve(ctx.repoPath)) ||
-      project.slug === ctx.slug)
-  ) {
+      (!project.repoPath && !explicitProject && project.slug === ctx.slug));
+  if (opts?.bindWorktree !== false && matchesCurrentRepo) {
     writeWorktreeBinding(ctx, project.slug, page.slug);
   }
 
@@ -432,7 +451,7 @@ async function resolveExistingProjectAndPage(
     if (binding && binding.project === project.slug) {
       pageInput = binding.page;
     } else if (isFeatureBranch(ctx.branch)) {
-      pageInput = slugifyLocal(ctx.branch);
+      pageInput = branchToPageSlug(ctx.branch);
     }
   }
 
@@ -653,7 +672,7 @@ export async function main(argv: string[]): Promise<void> {
       const boundUrl = binding
         ? `${base}/p/${encodeURIComponent(binding.project)}/${encodeURIComponent(binding.page)}`
         : null;
-      const suggestedPage = binding?.page || (isFeatureBranch(ctx.branch) ? slugifyLocal(ctx.branch) : null);
+      const suggestedPage = binding?.page || (isFeatureBranch(ctx.branch) ? branchToPageSlug(ctx.branch) : null);
       output(
         asJson,
         {
@@ -1140,7 +1159,7 @@ export async function main(argv: string[]): Promise<void> {
           }
 
           if (!scopedPage && isFeatureBranch(ctx.branch)) {
-            const branchSlug = slugifyLocal(ctx.branch);
+            const branchSlug = branchToPageSlug(ctx.branch);
             const branchPage = matchedProject.pages.find((pg) => pg.slug === branchSlug);
             if (branchPage) {
               scopedProject = matchedProject;
@@ -1209,7 +1228,7 @@ export async function main(argv: string[]): Promise<void> {
             // If we are on a feature branch that has NO page yet, do not return comments from a DIFFERENT branch's page!
             if (isFeatureBranch(ctx.branch) && distinctPages.size === 1) {
               const onlyPage = Array.from(distinctPages.values())[0];
-              if (onlyPage.pageSlug !== slugifyLocal(ctx.branch)) {
+              if (onlyPage.pageSlug !== branchToPageSlug(ctx.branch)) {
                 const msg = `Branch "${ctx.branch}" has no Pinboard page yet (another page "${onlyPage.pageSlug}" has ${onlyPage.count} comment(s)). Pass --page ${onlyPage.pageSlug} explicitly if you want that board.`;
                 output(
                   asJson,

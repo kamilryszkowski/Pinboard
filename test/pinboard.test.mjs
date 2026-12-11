@@ -442,10 +442,45 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       git(["commit", "-m", "init"], r);
     }
 
-    const u1 = runCli(["upload", imgSvg, "--page", "home", "--title", "Client A", "--json"], { cwd: repo1, json: true });
-    const u2 = runCli(["upload", imgSvg, "--page", "home", "--title", "Client B", "--json"], { cwd: repo2, json: true });
+    const u1 = runCli(["upload", imgSvg, "--page", "home", "--title", "Client A", "--slot", "hero", "--json"], { cwd: repo1, json: true });
+    const u2 = runCli(["upload", imgSvg, "--page", "home", "--title", "Client B", "--slot", "hero", "--json"], { cwd: repo2, json: true });
     assert.notEqual(u1.project.id, u2.project.id);
     assert.notEqual(u1.project.slug, u2.project.slug);
+
+    // Explicit --url pointing to Client A's board from inside Client B's checkout MUST land on Client A!
+    const crossUpload = runCli(
+      ["upload", imgB, "--url", u1.url, "--slot", "hero", "--revision-label", "Explicit URL v2", "--json"],
+      { cwd: repo2, json: true }
+    );
+    assert.equal(crossUpload.project.id, u1.project.id);
+    assert.equal(crossUpload.items[0].revisions.length, 2);
+    const clientBExport = runCli(
+      ["export", "--project", u2.project.slug, "--page", "home", "--format", "json"],
+      { cwd: repo2, json: true }
+    );
+    assert.equal(clientBExport.items[0].revisions.length, 1, "Client B's card must remain untouched");
+
+    // Distinct Git branches with colliding naive slugs (`feature/settings` vs `feature-settings`) must get distinct boards!
+    const wtSlash = path.join(tmpDir, "client-a", "wt-slash");
+    const wtDash = path.join(tmpDir, "client-a", "wt-dash");
+    git(["worktree", "add", "-b", "feature/settings", wtSlash], repo1);
+    git(["worktree", "add", "-b", "feature-settings", wtDash], repo1);
+
+    const upSlash = runCli(["upload", imgSvg, "--title", "Slash Screen", "--slot", "main", "--json"], { cwd: wtSlash, json: true });
+    const upDash = runCli(["upload", imgSvg, "--title", "Dash Screen", "--slot", "main", "--json"], { cwd: wtDash, json: true });
+    assert.notEqual(upSlash.page.id, upDash.page.id);
+    assert.notEqual(upSlash.page.slug, upDash.page.slug);
+    assert.equal(upDash.items[0].revisions.length, 1);
+
+    runCli(
+      ["comments", "add", "--item", upSlash.items[0].id, "--x", "30", "--y", "30", "--body", "Slash-only comment", "--json"],
+      { cwd: wtSlash, json: true }
+    );
+    const dashComments = runCli(["comments", "list", "--status", "open", "--json"], { cwd: wtDash, json: true });
+    assert.equal(dashComments.comments.length, 0, "feature-settings must not see feature/settings comments");
+    const slashComments = runCli(["comments", "list", "--status", "open", "--json"], { cwd: wtSlash, json: true });
+    assert.equal(slashComments.comments.length, 1);
+    assert.equal(slashComments.comments[0].body, "Slash-only comment");
 
     // Fresh checkout with no Pinboard board must NOT receive comments from other repos
     const freshComments = runCli(["comments", "list", "--status", "open", "--json"], { cwd: freshRepo, json: true });

@@ -65,6 +65,7 @@ pinboard upload ./after/hero.png \
 ```
 
 ### Multi-Visual Organized Board (Preferred for 3+ Visuals)
+Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards:
 ```bash
 pinboard batch --manifest - --json <<'EOF'
 {
