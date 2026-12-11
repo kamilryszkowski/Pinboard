@@ -117,6 +117,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     const [isPanning, setIsPanning] = useState(false);
     const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
     const [dragOver, setDragOver] = useState(false);
+    const [dropCursor, setDropCursor] = useState<{ x: number; y: number } | null>(null);
 
     // Local transient offsets during drag for zero-lag 60fps interaction
     const [itemDrag, setItemDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
@@ -661,15 +662,34 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           backgroundPosition: `${cam.x % gridStep}px ${cam.y % gridStep}px`,
         }}
         onPointerDown={handleStagePointerDown}
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (e.dataTransfer.types.includes("Files")) setDragOver(true);
+        onDragEnter={(e) => {
+          if (e.dataTransfer.types.includes("Files")) {
+            e.preventDefault();
+            setDragOver(true);
+          }
         }}
-        onDragLeave={() => setDragOver(false)}
+        onDragOver={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          setDragOver(true);
+          const rect = stageRef.current?.getBoundingClientRect();
+          if (rect) {
+            setDropCursor({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+          }
+        }}
+        onDragLeave={(e) => {
+          // Only hide overlay when pointer actually leaves the canvas stage (prevents flicker over children)
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOver(false);
+            setDropCursor(null);
+          }
+        }}
         onDrop={(e) => {
           e.preventDefault();
           setDragOver(false);
-          const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+          setDropCursor(null);
+          const files = Array.from(e.dataTransfer.files);
           if (files.length === 0) return;
           const rect = stageRef.current!.getBoundingClientRect();
           const wx = (e.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
@@ -950,7 +970,17 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         </div>
 
         {/* Drag & Drop Overlay */}
-        {dragOver && <div className="drop-overlay">Drop PNG, JPG, GIF, WebP, or SVG to upload onto canvas</div>}
+        {dragOver && (
+          <div className="drop-overlay">
+            <span>Drop PNG, JPEG, GIF, WebP, AVIF, or SVG to place here</span>
+            {dropCursor && (
+              <div
+                className="drop-crosshair"
+                style={{ left: dropCursor.x - 14, top: dropCursor.y - 14 }}
+              />
+            )}
+          </div>
+        )}
 
         {/* Zoom Controls HUD */}
         <div

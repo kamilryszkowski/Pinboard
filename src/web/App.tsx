@@ -42,6 +42,41 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function isSupportedImageFile(file: File): boolean {
+  if (file.type && file.type.startsWith("image/")) {
+    return ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"].includes(
+      file.type.toLowerCase()
+    );
+  }
+  const lower = file.name.toLowerCase();
+  return [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg"].some((ext) => lower.endsWith(ext));
+}
+
+function getNaturalImageSize(dataUrl: string): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        resolve({ width: img.naturalWidth, height: img.naturalHeight });
+      } else {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function computeClientDisplaySize(naturalWidth: number, naturalHeight: number, maxWidth = 720, maxHeight = 680) {
+  const nw = Math.max(1, naturalWidth);
+  const nh = Math.max(1, naturalHeight);
+  const scale = Math.min(1, maxWidth / nw, maxHeight / nh);
+  return {
+    width: Math.max(180, Math.round(nw * scale)),
+    height: Math.max(120, Math.round(nh * scale)),
+  };
+}
+
 function parseBrowserRoute(): {
   projectSlug?: string;
   pagePath?: string;
@@ -309,26 +344,73 @@ export const App: React.FC = () => {
     opts?: { worldPos?: { x: number; y: number }; replaceItem?: CanvasItem | null }
   ) => {
     if (!activePageId || files.length === 0) return;
-    let xOffset = 0;
-    for (const file of files) {
-      const dataBase64 = await fileToBase64(file);
-      await api.uploadImage(activePageId, {
-        dataBase64,
-        filename: file.name,
-        mimeType: file.type,
-        replaceItemId: opts?.replaceItem?.id,
-        revisionLabel: opts?.replaceItem ? "Manual upload" : undefined,
-        x: opts?.worldPos ? opts.worldPos.x + xOffset : undefined,
-        y: opts?.worldPos ? opts.worldPos.y : undefined,
-      });
-      xOffset += 48;
+
+    const supported = files.filter(isSupportedImageFile);
+    const skippedCount = files.length - supported.length;
+    if (supported.length === 0) {
+      toast("Unsupported file type. Drop PNG, JPEG, GIF, WebP, AVIF, or SVG images.");
+      return;
     }
-    await loadPage(activePageId);
-    toast(
-      opts?.replaceItem
-        ? `Uploaded new revision for "${opts.replaceItem.title}"`
-        : `Uploaded ${files.length} image${files.length === 1 ? "" : "s"}`
-    );
+
+    const targets = opts?.replaceItem ? [supported[0]] : supported;
+    let cursorX = opts?.worldPos?.x;
+    const baseY = opts?.worldPos?.y;
+    let uploadedCount = 0;
+    let firstError: string | null = null;
+
+    for (let i = 0; i < targets.length; i++) {
+      const file = targets[i];
+      try {
+        const dataBase64 = await fileToBase64(file);
+        let x: number | undefined;
+        let y: number | undefined;
+
+        if (cursorX !== undefined && baseY !== undefined && !opts?.replaceItem) {
+          const nat = await getNaturalImageSize(dataBase64);
+          const display = nat
+            ? computeClientDisplaySize(nat.width, nat.height)
+            : { width: 420, height: 320 };
+          if (i === 0) {
+            // Center the dropped image right under the user's cursor!
+            x = Math.round(cursorX - display.width / 2);
+            y = Math.round(baseY - display.height / 2);
+            cursorX = x + display.width + 44;
+          } else {
+            x = Math.round(cursorX);
+            y = Math.round(baseY - display.height / 2);
+            cursorX = x + display.width + 44;
+          }
+        }
+
+        await api.uploadImage(activePageId, {
+          dataBase64,
+          filename: file.name,
+          mimeType: file.type || undefined,
+          replaceItemId: opts?.replaceItem?.id,
+          revisionLabel: opts?.replaceItem ? "Manual upload" : undefined,
+          x,
+          y,
+        });
+        uploadedCount++;
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : "Upload failed";
+        }
+      }
+    }
+
+    if (uploadedCount > 0) {
+      await Promise.all([loadPage(activePageId), loadWorkspace()]);
+      if (opts?.replaceItem) {
+        toast(`Uploaded new revision for "${opts.replaceItem.title}"`);
+      } else if (skippedCount > 0) {
+        toast(`Uploaded ${uploadedCount} image(s) (skipped ${skippedCount} unsupported file(s))`);
+      } else {
+        toast(`Uploaded ${uploadedCount} image${uploadedCount === 1 ? "" : "s"}`);
+      }
+    } else if (firstError) {
+      toast(firstError);
+    }
   };
 
   const openCommentCount = pageDetail?.comments.filter((c) => c.status === "open").length ?? 0;
@@ -339,7 +421,7 @@ export const App: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept=".png,.jpg,.jpeg,.gif,.webp,.avif,.svg,image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml"
         multiple
         style={{ display: "none" }}
         onChange={(e) => {

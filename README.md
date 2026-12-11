@@ -4,7 +4,7 @@
 
 Pinboard gives AI coding agents (Antigravity, Codex, Claude Code, and any CLI-capable agent) a structured place to publish screenshots, before/after redesign comparisons, animated GIFs, and review briefs — and gives you a fast infinite canvas to zoom, pan, drop numbered pins on exact pixels, and have the agent read your comments, apply fixes, upload `v2` revisions, and reply directly in the thread.
 
-![Pinboard infinite canvas showing Before/After comparison, Review Brief sticky note, indented 2-level sidebar, and open comment pins](docs/images/hero-canvas.png)
+![Pinboard infinite canvas showing mobile Before/After comparison, v2 revision switcher, indented 2-level sidebar, and open comment pins](docs/images/hero-canvas.png)
 
 ---
 
@@ -14,7 +14,7 @@ Iterating on UI with local AI agents usually turns into a messy loop of pasting 
 
 Pinboard replaces that loop with one persistent, zero-rate-limit local visual workbench at `http://localhost:4789`:
 
-- **Infinite Canvas** — Smooth GPU-composited pan & trackpad pinch/wheel zoom, `Space`+drag hand pan, interactive minimap, `Shift+1` fit-to-view, and Figma-style titled sections.
+- **Infinite Canvas & Drop-to-Upload** — Smooth GPU-composited pan & trackpad pinch/wheel zoom, `Space`+drag hand pan, interactive minimap, `Shift+1` fit-to-view, Figma-style titled sections, and drag-and-drop upload (drop PNG, JPEG, GIF, WebP, AVIF, or SVG files directly onto the canvas to upload, auto-size, and place them right where you drop them).
 - **Pinned Threaded Comments (Zero Copy/Paste)** — Click anywhere on an image to drop a numbered, draggable, counter-scaled pin. Coordinates are saved in both normalized `%` and exact natural pixels (`816×155px`). Your AI reads open comments directly via the CLI — no copy-pasting prompts.
 - **Before/After Pairs & Revision Stacks (`v1` → `v2`)** — Upload side-by-side comparisons (`--before`) or re-upload to the same `--slot` key so updated screenshots stack as `v2`, `v3`, etc. right on the same artboard while preserving comment pins.
 - **Live Real-Time Updates (SSE)** — Keep one browser tab open. As an AI uploads `v2` screenshots, replies to a thread, or resolves comments, the canvas updates live.
@@ -26,9 +26,9 @@ Pinboard replaces that loop with one persistent, zero-rate-limit local visual wo
 ## Visual Tour
 
 ### Pinned Threads with Exact Pixel Context
-Click any pin (or comment in the right panel) to smoothly focus that spot on the canvas. Each thread carries both percentage and natural pixel coordinates, plus the source file path so your AI knows the exact UI element and component you're pointing at.
+Click any pin (or comment in the right panel) to smoothly focus that spot on the canvas. Each thread carries both percentage and natural pixel coordinates (`304×301px`), plus the source file path so your AI knows the exact UI element and component you're pointing at.
 
-![Zoomed-in canvas showing pin #1 with an open threaded popover containing human feedback and an AI reply](docs/images/comment-thread.png)
+![Zoomed-in mobile UI canvas showing pin #1 with an open threaded popover containing human feedback and an AI reply](docs/images/comment-thread.png)
 
 ### Persisted Audit History
 Every upload, revision (`v1` → `v2`), pin creation, move, edit, reply, resolve, and delete is stored in SQLite (`~/.pinboard/pinboard.db`) and browsable chronologically in the **History** tab or via `pinboard history`.
