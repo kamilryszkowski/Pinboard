@@ -30,7 +30,7 @@ import {
   type CanvasTool,
   type InfiniteCanvasHandle,
 } from "./components/InfiniteCanvas.js";
-import { RightPanel } from "./components/RightPanel.js";
+import { RightPanel, type CommentFilter } from "./components/RightPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
 
 function fileToBase64(file: File): Promise<string> {
@@ -121,7 +121,8 @@ export const App: React.FC = () => {
   );
   const [tool, setTool] = useState<CanvasTool>("comment");
   const [hidePins, setHidePins] = useState(false);
-  const [showResolvedPins] = useState(false);
+  const [commentFilter, setCommentFilter] = useState<CommentFilter>("open");
+  const showResolvedPins = commentFilter !== "open";
 
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -763,6 +764,8 @@ export const App: React.FC = () => {
             comments={pageDetail.comments}
             history={history}
             activeCommentId={activeCommentId}
+            filter={commentFilter}
+            onFilterChange={setCommentFilter}
             onSelectComment={(c) => {
               setDraftPin(null);
               canvasRef.current?.focusComment(c);

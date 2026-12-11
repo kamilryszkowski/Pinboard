@@ -2,10 +2,14 @@ import React, { useState } from "react";
 import { Check, History, MessageSquare, RotateCcw } from "lucide-react";
 import type { CommentThread, HistoryEvent } from "../../shared/types.js";
 
+export type CommentFilter = "open" | "resolved" | "all";
+
 interface RightPanelProps {
   comments: CommentThread[];
   history: HistoryEvent[];
   activeCommentId: string | null;
+  filter: CommentFilter;
+  onFilterChange: (filter: CommentFilter) => void;
   onSelectComment: (comment: CommentThread) => void;
   onToggleResolve: (comment: CommentThread) => void;
 }
@@ -22,11 +26,12 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   comments,
   history,
   activeCommentId,
+  filter,
+  onFilterChange,
   onSelectComment,
   onToggleResolve,
 }) => {
   const [tab, setTab] = useState<"comments" | "history">("comments");
-  const [filter, setFilter] = useState<"open" | "resolved" | "all">("open");
 
   const openCount = comments.filter((c) => c.status === "open").length;
   const resolvedCount = comments.filter((c) => c.status === "resolved").length;
@@ -57,19 +62,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           <div className="panel-filters">
             <button
               className={`filter-pill ${filter === "open" ? "active" : ""}`}
-              onClick={() => setFilter("open")}
+              onClick={() => onFilterChange("open")}
             >
               Open ({openCount})
             </button>
             <button
               className={`filter-pill ${filter === "resolved" ? "active" : ""}`}
-              onClick={() => setFilter("resolved")}
+              onClick={() => onFilterChange("resolved")}
             >
               Resolved ({resolvedCount})
             </button>
             <button
               className={`filter-pill ${filter === "all" ? "active" : ""}`}
-              onClick={() => setFilter("all")}
+              onClick={() => onFilterChange("all")}
             >
               All ({comments.length})
             </button>
