@@ -1,11 +1,16 @@
 {
-  "name": "pinboard",
+  "name": "@kamilryszkowski/pinboard",
   "version": "0.1.0",
-  "description": "Local Figma-like infinite canvas for visual reviews and threaded pin comments between humans and local AI coding agents.",
+  "description": "Local infinite canvas for visual reviews and pinned comments that AI coding agents read and fix directly.",
+  "author": "Kamil Ryszkowski",
   "license": "MIT",
+  "homepage": "https://github.com/kamilryszkowski/pinboard#readme",
   "repository": {
     "type": "git",
     "url": "https://github.com/kamilryszkowski/pinboard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kamilryszkowski/pinboard/issues"
   },
   "keywords": [
     "ai-agents",
@@ -15,6 +20,8 @@
     "codex",
     "claude-code",
     "antigravity",
+    "local-first",
+    "developer-tools",
     "sqlite"
   ],
   "type": "module",
@@ -45,6 +52,7 @@
   "engines": {
     "node": ">=26.0.0"
   },
+  "packageManager": "pnpm@12.5.1",
   "dependencies": {
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
