@@ -153,7 +153,10 @@ export const App: React.FC = () => {
   const activePageIdRef = useRef<string | null>(null);
   activePageIdRef.current = activePageId;
   const selectedPageIdRef = useRef<string | null>(null);
-  const pageLoadSeqRef = useRef(0);
+  // navSeqRef ONLY increments on explicit navigation (route change / sidebar click / delete);
+  // background refreshes use refreshSeqRef so they can NEVER cancel a pending Back/Forward navigation!
+  const navSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
 
   const loadWorkspace = useCallback(async () => {
     const ws = await api.getWorkspace();
@@ -165,7 +168,8 @@ export const App: React.FC = () => {
     if (opts?.refreshOnly && selectedPageIdRef.current !== pageId) {
       return null;
     }
-    const seq = ++pageLoadSeqRef.current;
+    const navSeq = opts?.refreshOnly ? navSeqRef.current : ++navSeqRef.current;
+    const refreshSeq = ++refreshSeqRef.current;
     if (!opts?.refreshOnly) {
       selectedPageIdRef.current = pageId;
     }
@@ -173,8 +177,12 @@ export const App: React.FC = () => {
       api.getPageDetail(pageId),
       api.getHistory({ pageId, limit: 80 }),
     ]);
-    // Ignore stale responses if the user navigated to a different page while this request was in flight
-    if (seq !== pageLoadSeqRef.current || selectedPageIdRef.current !== pageId) {
+    // Ignore stale responses if a newer navigation or newer refresh has superseded this request
+    if (
+      navSeq !== navSeqRef.current ||
+      refreshSeq !== refreshSeqRef.current ||
+      selectedPageIdRef.current !== pageId
+    ) {
       return null;
     }
     setPageDetail(detail);
@@ -205,12 +213,18 @@ export const App: React.FC = () => {
     [loadPage]
   );
 
-  // Initial route resolution
+  // Initial & browser history (Back/Forward) route resolution
   const resolveInitial = useCallback(async () => {
-    const seq = ++pageLoadSeqRef.current;
+    const navSeq = ++navSeqRef.current;
+    // Clear selectedPageIdRef immediately so in-flight uploads/SSE refreshes for the previous page
+    // cannot touch state or race with this pending history navigation!
+    selectedPageIdRef.current = null;
+    setActiveCommentId(null);
+    setDraftPin(null);
+
     const route = parseBrowserRoute();
     const ws = await loadWorkspace();
-    if (seq !== pageLoadSeqRef.current) return;
+    if (navSeq !== navSeqRef.current) return;
 
     let detail: PageDetail | null = null;
     try {
@@ -225,13 +239,13 @@ export const App: React.FC = () => {
     } catch {
       detail = null;
     }
-    if (seq !== pageLoadSeqRef.current) return;
+    if (navSeq !== navSeqRef.current) return;
 
     if (!detail) {
       for (const proj of ws.projects) {
         if (proj.pages.length > 0) {
           detail = await api.getPageDetail(proj.pages[0].id);
-          if (seq !== pageLoadSeqRef.current) return;
+          if (navSeq !== navSeqRef.current) return;
           const nextUrl = `/p/${encodeURIComponent(proj.slug)}/${proj.pages[0].path
             .split("/")
             .map(encodeURIComponent)
@@ -243,11 +257,12 @@ export const App: React.FC = () => {
     }
 
     if (detail) {
+      if (navSeq !== navSeqRef.current) return;
       selectedPageIdRef.current = detail.page.id;
       setPageDetail(detail);
       document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
       const hist = await api.getHistory({ pageId: detail.page.id, limit: 80 });
-      if (seq !== pageLoadSeqRef.current || selectedPageIdRef.current !== detail.page.id) return;
+      if (navSeq !== navSeqRef.current || selectedPageIdRef.current !== detail.page.id) return;
       setHistory(hist.events);
 
       // Focus specific comment or item from query string
@@ -287,7 +302,7 @@ export const App: React.FC = () => {
         void loadWorkspace().catch(() => {
           // ignore transient network errors
         });
-        const curPage = selectedPageIdRef.current || activePageIdRef.current;
+        const curPage = selectedPageIdRef.current;
         if (curPage) {
           void refreshPageIfActive(curPage).catch(() => {
             // page may have been deleted while offline
@@ -300,7 +315,7 @@ export const App: React.FC = () => {
           void loadWorkspace().catch(() => {
             // ignore transient network errors
           });
-          const curPage = selectedPageIdRef.current || activePageIdRef.current;
+          const curPage = selectedPageIdRef.current;
           if (curPage && (!data.pageId || data.pageId === curPage)) {
             void refreshPageIfActive(curPage).catch(() => {
               // page may have just been deleted
@@ -623,7 +638,7 @@ export const App: React.FC = () => {
             }}
             onDeleteProject={async (proj) => {
               if (pageDetail?.project.id === proj.id) {
-                pageLoadSeqRef.current++;
+                navSeqRef.current++;
                 selectedPageIdRef.current = null;
                 activePageIdRef.current = null;
               }
@@ -644,7 +659,7 @@ export const App: React.FC = () => {
             }}
             onDeletePage={async (pg) => {
               if (activePageId === pg.id) {
-                pageLoadSeqRef.current++;
+                navSeqRef.current++;
                 selectedPageIdRef.current = null;
                 activePageIdRef.current = null;
               }
