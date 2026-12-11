@@ -1,0 +1,872 @@
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ActorType, CommentStatus } from "../shared/types.js";
+import type { PinboardConfig } from "./config.js";
+import { computeDisplaySize, PinboardDB } from "./db.js";
+import { EventHub } from "./events.js";
+import { inferMimeAndExt, parseImageMetadata } from "./image-meta.js";
+import { autoLayoutPage, computeNextPlacement, fitSectionBounds, type LayoutMode } from "./layout.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+const MAX_BODY_BYTES = 80 * 1024 * 1024; // 80 MB for large high-res GIFs/screenshots
+
+async function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new HttpError(413, "Payload too large (max 80MB)");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+  const buf = await readBodyBuffer(req);
+  if (buf.length === 0) return {} as T;
+  try {
+    return JSON.parse(buf.toString("utf8")) as T;
+  } catch {
+    throw new HttpError(400, "Invalid JSON body");
+  }
+}
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+function resolveWebDistDir(): string {
+  // When running from dist/server.js, web dist is dist/web
+  const candidate1 = path.resolve(__dirname, "web");
+  if (fs.existsSync(path.join(candidate1, "index.html"))) return candidate1;
+  // When running from src/server/api.ts directly
+  const candidate2 = path.resolve(__dirname, "../../dist/web");
+  if (fs.existsSync(path.join(candidate2, "index.html"))) return candidate2;
+  return candidate1;
+}
+
+export interface PinboardServerHandle {
+  server: http.Server;
+  db: PinboardDB;
+  events: EventHub;
+  config: PinboardConfig;
+  close: () => Promise<void>;
+}
+
+export function createPinboardServer(config: PinboardConfig): PinboardServerHandle {
+  const db = new PinboardDB(config);
+  const events = new EventHub();
+  const webDistDir = resolveWebDistDir();
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      await handleRequest(req, res, db, events, config, webDistDir);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { error: err.message });
+      } else {
+        const message = err instanceof Error ? err.message : "Internal server error";
+        sendJson(res, 500, { error: message });
+      }
+    }
+  });
+
+  return {
+    server,
+    db,
+    events,
+    config,
+    close: async () => {
+      events.closeAll();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    },
+  };
+}
+
+function isLocalOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return (
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  db: PinboardDB,
+  events: EventHub,
+  config: PinboardConfig,
+  webDistDir: string
+): Promise<void> {
+  const method = (req.method || "GET").toUpperCase();
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const pathname = url.pathname;
+
+  // Restrict CORS strictly to localhost origins; block cross-origin browser access from external sites
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : null;
+  if (origin) {
+    if (isLocalOrigin(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Pinboard-Actor, X-Pinboard-Actor-Type");
+    } else if (pathname.startsWith("/api/") || method === "OPTIONS") {
+      throw new HttpError(403, "Cross-origin requests from non-localhost origins are forbidden");
+    }
+  }
+  if (method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // ---------- Health & SSE ----------
+  if (method === "GET" && pathname === "/api/health") {
+    sendJson(res, 200, {
+      ok: true,
+      name: "pinboard",
+      version: "0.1.0",
+      pid: process.pid,
+      port: config.port,
+      homeDir: config.homeDir,
+    });
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/events") {
+    events.subscribe(res);
+    return;
+  }
+
+  // ---------- Workspace Tree ----------
+  if (method === "GET" && pathname === "/api/workspace") {
+    sendJson(res, 200, db.getWorkspaceTree());
+    return;
+  }
+
+  // ---------- Resolve deep link ----------
+  if (method === "GET" && pathname === "/api/resolve") {
+    const projectParam = url.searchParams.get("project");
+    const pageParam = url.searchParams.get("page");
+    if (!projectParam) throw new HttpError(400, "Missing ?project= parameter");
+
+    if (!pageParam) {
+      const project = db.getProject(projectParam);
+      if (!project) throw new HttpError(404, `Project not found: ${projectParam}`);
+      const pages = db.listPages(project.id);
+      if (pages.length === 0) {
+        sendJson(res, 200, { project, page: null });
+        return;
+      }
+      const detail = db.getPageDetail(pages[0].id);
+      sendJson(res, 200, detail);
+      return;
+    }
+
+    const resolved = db.resolvePage(projectParam, pageParam);
+    if (!resolved) throw new HttpError(404, `Page not found: ${projectParam}/${pageParam}`);
+    const detail = db.getPageDetail(resolved.page.id);
+    sendJson(res, 200, detail);
+    return;
+  }
+
+  // ---------- Projects ----------
+  if (method === "GET" && pathname === "/api/projects") {
+    sendJson(res, 200, { projects: db.listProjects() });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/projects") {
+    const body = await readJsonBody<{
+      name?: string;
+      slug?: string;
+      repoPath?: string | null;
+      description?: string | null;
+      actor?: string;
+      actorType?: ActorType;
+    }>(req);
+    if (!body.name && !body.slug) throw new HttpError(400, "Project name or slug is required");
+    const project = db.ensureProject({
+      name: body.name || body.slug!,
+      slug: body.slug,
+      repoPath: body.repoPath,
+      description: body.description,
+      actor: body.actor,
+      actorType: body.actorType,
+    });
+    events.broadcast({ type: "workspace:changed", projectId: project.id });
+    sendJson(res, 200, { project });
+    return;
+  }
+
+  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+  if (projectMatch) {
+    const idOrSlug = decodeURIComponent(projectMatch[1]);
+    if (method === "GET") {
+      const project = db.getProject(idOrSlug);
+      if (!project) throw new HttpError(404, "Project not found");
+      sendJson(res, 200, { project, pages: db.listPages(project.id) });
+      return;
+    }
+    if (method === "PATCH") {
+      const body = await readJsonBody<{
+        name?: string;
+        repoPath?: string | null;
+        description?: string | null;
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      const project = db.updateProject(idOrSlug, body);
+      if (!project) throw new HttpError(404, "Project not found");
+      events.broadcast({ type: "workspace:changed", projectId: project.id });
+      sendJson(res, 200, { project });
+      return;
+    }
+    if (method === "DELETE") {
+      const ok = db.deleteProject(idOrSlug);
+      if (!ok) throw new HttpError(404, "Project not found");
+      events.broadcast({ type: "workspace:changed" });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  // ---------- Pages under Project ----------
+  const projectPagesMatch = pathname.match(/^\/api\/projects\/([^/]+)\/pages$/);
+  if (projectPagesMatch) {
+    const idOrSlug = decodeURIComponent(projectPagesMatch[1]);
+    const project = db.getProject(idOrSlug);
+    if (!project) throw new HttpError(404, `Project not found: ${idOrSlug}`);
+
+    if (method === "GET") {
+      sendJson(res, 200, { project, pages: db.listPages(project.id) });
+      return;
+    }
+
+    if (method === "POST") {
+      const body = await readJsonBody<{
+        title?: string;
+        slug?: string;
+        parentId?: string | null;
+        parentPath?: string | null;
+        description?: string | null;
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      if (!body.title && !body.slug) throw new HttpError(400, "Page title or slug is required");
+
+      let parentId = body.parentId ?? null;
+      if (!parentId && body.parentPath) {
+        const parentResolved = db.resolvePage(project.id, body.parentPath);
+        if (parentResolved) {
+          parentId = parentResolved.page.id;
+        } else {
+          // Auto-create parent path segments cleanly
+          const parentPage = db.ensurePage({
+            projectId: project.id,
+            title: body.parentPath.split("/").pop()!.replace(/[-_]+/g, " "),
+            slug: body.parentPath,
+            actor: body.actor,
+            actorType: body.actorType,
+          });
+          parentId = parentPage.id;
+        }
+      }
+
+      const page = db.ensurePage({
+        projectId: project.id,
+        title: body.title || body.slug!.split("/").pop()!,
+        slug: body.slug,
+        parentId,
+        description: body.description,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+      events.broadcast({ type: "workspace:changed", projectId: project.id, pageId: page.id });
+      sendJson(res, 200, { page, project });
+      return;
+    }
+  }
+
+  // ---------- Page Detail / Update / Delete / Auto-layout ----------
+  const pageMatch = pathname.match(/^\/api\/pages\/([^/]+)$/);
+  if (pageMatch) {
+    const pageId = decodeURIComponent(pageMatch[1]);
+    if (method === "GET") {
+      const detail = db.getPageDetail(pageId);
+      if (!detail) throw new HttpError(404, "Page not found");
+      sendJson(res, 200, detail);
+      return;
+    }
+    if (method === "PATCH") {
+      const body = await readJsonBody<{
+        title?: string;
+        description?: string | null;
+        parentId?: string | null;
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      const page = db.updatePage(pageId, body);
+      if (!page) throw new HttpError(404, "Page not found");
+      events.broadcast({ type: "workspace:changed", projectId: page.projectId, pageId: page.id });
+      sendJson(res, 200, { page });
+      return;
+    }
+    if (method === "DELETE") {
+      const existing = db.getPageById(pageId);
+      const ok = db.deletePage(pageId);
+      if (!ok) throw new HttpError(404, "Page not found");
+      events.broadcast({ type: "workspace:changed", projectId: existing?.projectId });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  const autoLayoutMatch = pathname.match(/^\/api\/pages\/([^/]+)\/auto-layout$/);
+  if (autoLayoutMatch && method === "POST") {
+    const pageId = decodeURIComponent(autoLayoutMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
+    autoLayoutPage(db, pageId, body.actor || "You", body.actorType || "human");
+    events.broadcast({ type: "page:changed", projectId: page.projectId, pageId: page.id });
+    sendJson(res, 200, db.getPageDetail(pageId));
+    return;
+  }
+
+  // ---------- Sections ----------
+  const pageSectionsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/sections$/);
+  if (pageSectionsMatch) {
+    const pageId = decodeURIComponent(pageSectionsMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+
+    if (method === "GET") {
+      sendJson(res, 200, { sections: db.listSections(pageId) });
+      return;
+    }
+    if (method === "POST") {
+      const body = await readJsonBody<{
+        title?: string;
+        slug?: string;
+        description?: string | null;
+        color?: string;
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      if (!body.title) throw new HttpError(400, "Section title is required");
+      const section = db.ensureSection({
+        pageId,
+        title: body.title,
+        slug: body.slug,
+        description: body.description,
+        color: body.color,
+        x: body.x,
+        y: body.y,
+        width: body.width,
+        height: body.height,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+      events.broadcast({ type: "page:changed", projectId: page.projectId, pageId });
+      sendJson(res, 200, { section });
+      return;
+    }
+  }
+
+  const sectionMatch = pathname.match(/^\/api\/sections\/([^/]+)$/);
+  if (sectionMatch) {
+    const sectionId = decodeURIComponent(sectionMatch[1]);
+    if (method === "PATCH") {
+      const body = await readJsonBody<{
+        title?: string;
+        description?: string | null;
+        color?: string;
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        moveChildrenBy?: { dx: number; dy: number };
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      const section = db.updateSection(sectionId, body);
+      if (!section) throw new HttpError(404, "Section not found");
+      events.broadcast({ type: "page:changed", pageId: section.pageId });
+      sendJson(res, 200, { section });
+      return;
+    }
+    if (method === "DELETE") {
+      const existing = db.getSection(sectionId);
+      const ok = db.deleteSection(sectionId);
+      if (!ok) throw new HttpError(404, "Section not found");
+      events.broadcast({ type: "page:changed", pageId: existing?.pageId });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  // ---------- Items: Upload image & Note ----------
+  const uploadMatch = pathname.match(/^\/api\/pages\/([^/]+)\/items\/upload$/);
+  if (uploadMatch && method === "POST") {
+    const pageId = decodeURIComponent(uploadMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+
+    const body = await readJsonBody<{
+      dataBase64?: string;
+      filename?: string;
+      mimeType?: string;
+      title?: string;
+      caption?: string | null;
+      sourcePath?: string | null;
+      badge?: string | null;
+      pairGroup?: string | null;
+      slotKey?: string | null;
+      replaceItemId?: string | null;
+      sectionId?: string | null;
+      sectionTitle?: string | null;
+      sectionColor?: string;
+      layout?: LayoutMode;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      revisionLabel?: string | null;
+      actor?: string;
+      actorType?: ActorType;
+    }>(req);
+
+    if (!body.dataBase64) throw new HttpError(400, "dataBase64 is required");
+    const cleanedB64 = body.dataBase64.replace(/^data:[^;]+;base64,/, "");
+    const buffer = Buffer.from(cleanedB64, "base64");
+    if (buffer.length === 0) throw new HttpError(400, "Empty file data");
+
+    const meta = parseImageMetadata(buffer, body.filename, body.mimeType);
+    const assetFilename = db.saveAssetFile(buffer, meta.ext);
+
+    let sectionId = body.sectionId ?? null;
+    if (!sectionId && body.sectionTitle) {
+      const sec = db.ensureSection({
+        pageId,
+        title: body.sectionTitle,
+        color: body.sectionColor,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+      sectionId = sec.id;
+    }
+
+    const displaySize = computeDisplaySize(meta.width, meta.height);
+    const width = body.width ?? displaySize.width;
+    const height = body.height ?? displaySize.height;
+
+    const existingForSlot =
+      body.replaceItemId
+        ? db.getItem(body.replaceItemId)
+        : body.slotKey
+          ? db.getItemBySlot(pageId, body.slotKey)
+          : null;
+
+    let x = body.x;
+    let y = body.y;
+    if (!existingForSlot && (x === undefined || y === undefined)) {
+      const pos = computeNextPlacement(db, pageId, sectionId, width, height, body.layout || "grid");
+      x = x ?? pos.x;
+      y = y ?? pos.y;
+    }
+
+    const title =
+      body.title ||
+      existingForSlot?.title ||
+      (body.filename ? path.basename(body.filename, path.extname(body.filename)) : "Visual");
+
+    const result = db.createOrUpdateImageItem({
+      pageId,
+      sectionId,
+      slotKey: body.slotKey,
+      replaceItemId: body.replaceItemId,
+      title,
+      caption: body.caption,
+      sourcePath: body.sourcePath,
+      badge: body.badge,
+      pairGroup: body.pairGroup,
+      x,
+      y,
+      width,
+      height,
+      assetFilename,
+      mimeType: meta.mimeType,
+      byteSize: buffer.length,
+      naturalWidth: meta.width,
+      naturalHeight: meta.height,
+      revisionLabel: body.revisionLabel,
+      actor: body.actor,
+      actorType: body.actorType,
+    });
+
+    if (sectionId) {
+      fitSectionBounds(db, sectionId);
+    }
+
+    events.broadcast({ type: "page:changed", projectId: page.projectId, pageId });
+    sendJson(res, result.created ? 201 : 200, result);
+    return;
+  }
+
+  const noteMatch = pathname.match(/^\/api\/pages\/([^/]+)\/items\/note$/);
+  if (noteMatch && method === "POST") {
+    const pageId = decodeURIComponent(noteMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+
+    const body = await readJsonBody<{
+      title?: string;
+      body?: string;
+      color?: string;
+      sectionId?: string | null;
+      sectionTitle?: string | null;
+      slotKey?: string | null;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      actor?: string;
+      actorType?: ActorType;
+    }>(req);
+
+    if (!body.title && !body.body) throw new HttpError(400, "Note title or body is required");
+
+    let sectionId = body.sectionId ?? null;
+    if (!sectionId && body.sectionTitle) {
+      const sec = db.ensureSection({
+        pageId,
+        title: body.sectionTitle,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+      sectionId = sec.id;
+    }
+
+    const width = body.width ?? 380;
+    const height = body.height ?? 220;
+    let x = body.x;
+    let y = body.y;
+    if (x === undefined || y === undefined) {
+      const pos = computeNextPlacement(db, pageId, sectionId, width, height, "row");
+      x = x ?? pos.x;
+      y = y ?? pos.y;
+    }
+
+    const item = db.createNoteItem({
+      pageId,
+      sectionId,
+      slotKey: body.slotKey,
+      title: body.title || "Review Note",
+      body: body.body || "",
+      color: body.color,
+      x,
+      y,
+      width,
+      height,
+      actor: body.actor,
+      actorType: body.actorType,
+    });
+
+    if (sectionId) {
+      fitSectionBounds(db, sectionId);
+    }
+
+    events.broadcast({ type: "page:changed", projectId: page.projectId, pageId });
+    sendJson(res, 201, { item });
+    return;
+  }
+
+  const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
+  if (itemMatch) {
+    const itemId = decodeURIComponent(itemMatch[1]);
+    if (method === "PATCH") {
+      const body = await readJsonBody<{
+        title?: string;
+        caption?: string | null;
+        sourcePath?: string | null;
+        badge?: string | null;
+        sectionId?: string | null;
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        currentRevisionId?: string | null;
+        noteBody?: string | null;
+        noteColor?: string | null;
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      const item = db.updateItem(itemId, body);
+      if (!item) throw new HttpError(404, "Item not found");
+      events.broadcast({ type: "page:changed", pageId: item.pageId });
+      sendJson(res, 200, { item });
+      return;
+    }
+    if (method === "DELETE") {
+      const existing = db.getItem(itemId);
+      const ok = db.deleteItem(itemId);
+      if (!ok) throw new HttpError(404, "Item not found");
+      events.broadcast({ type: "page:changed", pageId: existing?.pageId });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  // ---------- Comments & Replies ----------
+  if (method === "GET" && pathname === "/api/comments") {
+    const statusParam = (url.searchParams.get("status") || "open") as CommentStatus | "all";
+    const projectParam = url.searchParams.get("project") || undefined;
+    let projectId: string | undefined;
+    if (projectParam) {
+      const proj = db.getProject(projectParam);
+      if (!proj) throw new HttpError(404, `Project not found: ${projectParam}`);
+      projectId = proj.id;
+    }
+    const comments = db.listAllComments({ projectId, status: statusParam });
+    sendJson(res, 200, { comments });
+    return;
+  }
+
+  const pageCommentsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/comments$/);
+  if (pageCommentsMatch) {
+    const pageId = decodeURIComponent(pageCommentsMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+
+    if (method === "GET") {
+      const statusParam = (url.searchParams.get("status") || "all") as CommentStatus | "all";
+      const itemId = url.searchParams.get("itemId") || undefined;
+      const comments = db.listComments(pageId, { status: statusParam, itemId });
+      sendJson(res, 200, { page, comments });
+      return;
+    }
+
+    if (method === "POST") {
+      const body = await readJsonBody<{
+        itemId?: string | null;
+        revisionId?: string | null;
+        x?: number;
+        y?: number;
+        body?: string;
+        author?: string;
+        authorType?: ActorType;
+      }>(req);
+      if (!body.body || !body.body.trim()) throw new HttpError(400, "Comment body is required");
+      if (typeof body.x !== "number" || typeof body.y !== "number") {
+        throw new HttpError(400, "Numeric x and y coordinates are required");
+      }
+
+      const comment = db.createComment({
+        pageId,
+        itemId: body.itemId ?? null,
+        revisionId: body.revisionId ?? null,
+        x: body.x,
+        y: body.y,
+        body: body.body,
+        author: body.author,
+        authorType: body.authorType,
+      });
+      events.broadcast({ type: "comment:changed", projectId: page.projectId, pageId });
+      sendJson(res, 201, { comment });
+      return;
+    }
+  }
+
+  const commentMatch = pathname.match(/^\/api\/comments\/([^/]+)$/);
+  if (commentMatch) {
+    const commentId = decodeURIComponent(commentMatch[1]);
+    if (method === "GET") {
+      const comment = db.getComment(commentId);
+      if (!comment) throw new HttpError(404, "Comment not found");
+      sendJson(res, 200, { comment });
+      return;
+    }
+    if (method === "PATCH") {
+      const body = await readJsonBody<{
+        body?: string;
+        x?: number;
+        y?: number;
+        status?: CommentStatus;
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      const comment = db.updateComment(commentId, body);
+      if (!comment) throw new HttpError(404, "Comment not found");
+      events.broadcast({ type: "comment:changed", pageId: comment.pageId });
+      sendJson(res, 200, { comment });
+      return;
+    }
+    if (method === "DELETE") {
+      const existing = db.getComment(commentId);
+      const ok = db.deleteComment(commentId);
+      if (!ok) throw new HttpError(404, "Comment not found");
+      events.broadcast({ type: "comment:changed", pageId: existing?.pageId });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  const commentRepliesMatch = pathname.match(/^\/api\/comments\/([^/]+)\/replies$/);
+  if (commentRepliesMatch && method === "POST") {
+    const commentId = decodeURIComponent(commentRepliesMatch[1]);
+    const body = await readJsonBody<{
+      body?: string;
+      author?: string;
+      authorType?: ActorType;
+    }>(req);
+    if (!body.body || !body.body.trim()) throw new HttpError(400, "Reply body is required");
+    const result = db.addReply({
+      commentId,
+      body: body.body,
+      author: body.author,
+      authorType: body.authorType,
+    });
+    if (!result) throw new HttpError(404, "Comment not found");
+    events.broadcast({ type: "comment:changed", pageId: result.comment.pageId });
+    sendJson(res, 201, result);
+    return;
+  }
+
+  const replyMatch = pathname.match(/^\/api\/replies\/([^/]+)$/);
+  if (replyMatch) {
+    const replyId = decodeURIComponent(replyMatch[1]);
+    if (method === "PATCH") {
+      const body = await readJsonBody<{ body?: string; actor?: string; actorType?: ActorType }>(req);
+      if (!body.body || !body.body.trim()) throw new HttpError(400, "Reply body is required");
+      const comment = db.updateReply(replyId, {
+        body: body.body,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+      if (!comment) throw new HttpError(404, "Reply not found");
+      events.broadcast({ type: "comment:changed", pageId: comment.pageId });
+      sendJson(res, 200, { comment });
+      return;
+    }
+    if (method === "DELETE") {
+      const comment = db.deleteReply(replyId);
+      if (!comment) throw new HttpError(404, "Reply not found");
+      events.broadcast({ type: "comment:changed", pageId: comment.pageId });
+      sendJson(res, 200, { comment });
+      return;
+    }
+  }
+
+  // ---------- History ----------
+  if (method === "GET" && pathname === "/api/history") {
+    const projectId = url.searchParams.get("projectId") || undefined;
+    const pageId = url.searchParams.get("pageId") || undefined;
+    const limit = Number(url.searchParams.get("limit") || 100);
+    const eventsList = db.listHistory({ projectId, pageId, limit });
+    sendJson(res, 200, { events: eventsList });
+    return;
+  }
+
+  // ---------- Uploaded Media Assets ----------
+  if (method === "GET" && pathname.startsWith("/media/")) {
+    const filename = path.basename(decodeURIComponent(pathname.slice("/media/".length)));
+    const filePath = path.join(config.assetsDir, filename);
+    if (!filePath.startsWith(config.assetsDir) || !fs.existsSync(filePath)) {
+      throw new HttpError(404, "Asset not found");
+    }
+    const { mimeType } = inferMimeAndExt(filename);
+    const stat = fs.statSync(filePath);
+    const headers: Record<string, string | number> = {
+      "Content-Type": mimeType,
+      "Content-Length": stat.size,
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (mimeType === "image/svg+xml") {
+      headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    }
+    res.writeHead(200, headers);
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  // ---------- Static Frontend SPA ----------
+  if (method === "GET" && !pathname.startsWith("/api/")) {
+    const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    const candidate = path.resolve(webDistDir, relPath);
+    if (candidate.startsWith(webDistDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      const ext = path.extname(candidate).toLowerCase();
+      res.writeHead(200, {
+        "Content-Type": STATIC_MIME[ext] || "application/octet-stream",
+        "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+      });
+      fs.createReadStream(candidate).pipe(res);
+      return;
+    }
+
+    const indexPath = path.join(webDistDir, "index.html");
+    if (fs.existsSync(indexPath)) {
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+      fs.createReadStream(indexPath).pipe(res);
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Pinboard server running. Build the web UI with `pnpm build` first.");
+    return;
+  }
+
+  throw new HttpError(404, `Route not found: ${method} ${pathname}`);
+}

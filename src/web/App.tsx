@@ -1,0 +1,827 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Hand,
+  LayoutGrid,
+  MessageSquare,
+  MessageSquarePlus,
+  MousePointer2,
+  PanelLeft,
+  PanelRight,
+  StickyNote,
+  Upload,
+} from "lucide-react";
+import type {
+  CanvasItem,
+  CommentThread,
+  HistoryEvent,
+  Page,
+  PageDetail,
+  Project,
+  ServerEvent,
+  WorkspaceTree,
+} from "../shared/types.js";
+import { api } from "./api.js";
+import { CommentPopover, type DraftPin } from "./components/CommentPopover.js";
+import {
+  InfiniteCanvas,
+  type CanvasTool,
+  type InfiniteCanvasHandle,
+} from "./components/InfiniteCanvas.js";
+import { RightPanel } from "./components/RightPanel.js";
+import { Sidebar } from "./components/Sidebar.js";
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function parseBrowserRoute(): {
+  projectSlug?: string;
+  pagePath?: string;
+  pageId?: string;
+  commentId?: string;
+  itemId?: string;
+} {
+  const url = new URL(window.location.href);
+  const commentId = url.searchParams.get("comment") || undefined;
+  const itemId = url.searchParams.get("item") || undefined;
+  const pathname = url.pathname.replace(/\/+$/, "");
+
+  if (pathname.startsWith("/p/")) {
+    const rest = pathname.slice(3);
+    const parts = rest.split("/").map(decodeURIComponent).filter(Boolean);
+    const projectSlug = parts[0];
+    const pagePath = parts.slice(1).join("/") || undefined;
+    return { projectSlug, pagePath, commentId, itemId };
+  }
+  if (pathname.startsWith("/pages/")) {
+    const pageId = decodeURIComponent(pathname.slice(7).split("/")[0]);
+    return { pageId, commentId, itemId };
+  }
+  return { commentId, itemId };
+}
+
+export const App: React.FC = () => {
+  const canvasRef = useRef<InfiniteCanvasHandle | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const revisionTargetRef = useRef<CanvasItem | null>(null);
+
+  const [workspace, setWorkspace] = useState<WorkspaceTree | null>(null);
+  const [pageDetail, setPageDetail] = useState<PageDetail | null>(null);
+  const [history, setHistory] = useState<HistoryEvent[]>([]);
+  const [liveConnected, setLiveConnected] = useState(false);
+
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [tool, setTool] = useState<CanvasTool>("comment");
+  const [hidePins, setHidePins] = useState(false);
+  const [showResolvedPins] = useState(false);
+
+  const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
+  const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [draftPin, setDraftPin] = useState<DraftPin | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // Modals
+  const [projectModal, setProjectModal] = useState(false);
+  const [pageModal, setPageModal] = useState<{ project: Project } | null>(null);
+  const [noteModal, setNoteModal] = useState(false);
+
+  // Form states
+  const [formName, setFormName] = useState("");
+  const [formExtra, setFormExtra] = useState("");
+
+  const toast = useCallback((msg: string) => {
+    setToastMsg(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = setTimeout(() => setToastMsg(null), 2600);
+    return () => clearTimeout(t);
+  }, [toastMsg]);
+
+  const activePageId = pageDetail?.page.id || null;
+  const activePageIdRef = useRef<string | null>(null);
+  activePageIdRef.current = activePageId;
+
+  const loadWorkspace = useCallback(async () => {
+    const ws = await api.getWorkspace();
+    setWorkspace(ws);
+    return ws;
+  }, []);
+
+  const loadPage = useCallback(async (pageId: string) => {
+    const [detail, hist] = await Promise.all([
+      api.getPageDetail(pageId),
+      api.getHistory({ pageId, limit: 80 }),
+    ]);
+    setPageDetail(detail);
+    setHistory(hist.events);
+    document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
+    return detail;
+  }, []);
+
+  const navigateToPage = useCallback(
+    async (project: Project, page: Page, pushHistory = true) => {
+      if (pushHistory) {
+        const nextUrl = `/p/${encodeURIComponent(project.slug)}/${page.path
+          .split("/")
+          .map(encodeURIComponent)
+          .join("/")}`;
+        window.history.pushState(null, "", nextUrl);
+      }
+      setActiveCommentId(null);
+      setDraftPin(null);
+      await loadPage(page.id);
+    },
+    [loadPage]
+  );
+
+  // Initial route resolution
+  const resolveInitial = useCallback(async () => {
+    const route = parseBrowserRoute();
+    const ws = await loadWorkspace();
+
+    let detail: PageDetail | null = null;
+    try {
+      if (route.projectSlug) {
+        const res = await api.resolveDeepLink(route.projectSlug, route.pagePath);
+        if ("page" in res && res.page) {
+          detail = res as PageDetail;
+        }
+      } else if (route.pageId) {
+        detail = await api.getPageDetail(route.pageId);
+      }
+    } catch {
+      detail = null;
+    }
+
+    if (!detail) {
+      for (const proj of ws.projects) {
+        if (proj.pages.length > 0) {
+          detail = await api.getPageDetail(proj.pages[0].id);
+          const nextUrl = `/p/${encodeURIComponent(proj.slug)}/${proj.pages[0].path
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}`;
+          window.history.replaceState(null, "", nextUrl);
+          break;
+        }
+      }
+    }
+
+    if (detail) {
+      setPageDetail(detail);
+      document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
+      const hist = await api.getHistory({ pageId: detail.page.id, limit: 80 });
+      setHistory(hist.events);
+
+      // Focus specific comment or item from query string
+      if (route.commentId) {
+        const target = detail.comments.find((c) => c.id === route.commentId);
+        if (target) {
+          setTimeout(() => canvasRef.current?.focusComment(target), 80);
+        }
+      } else if (route.itemId) {
+        const target = detail.items.find((i) => i.id === route.itemId);
+        if (target) {
+          setTimeout(() => canvasRef.current?.focusItem(target), 80);
+        }
+      }
+    }
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    void resolveInitial();
+    const onPop = () => void resolveInitial();
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [resolveInitial]);
+
+  // Live SSE sync (browser updates immediately when AI uploads or replies!)
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let closed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource("/api/events");
+      es.addEventListener("connected", () => setLiveConnected(true));
+      es.addEventListener("update", (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as ServerEvent;
+          void loadWorkspace();
+          const curPage = activePageIdRef.current;
+          if (curPage && (!data.pageId || data.pageId === curPage)) {
+            void loadPage(curPage);
+          }
+        } catch {
+          // ignore
+        }
+      });
+      es.onerror = () => {
+        setLiveConnected(false);
+        es?.close();
+        if (!closed) {
+          retryTimer = setTimeout(connect, 2000);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      es?.close();
+    };
+  }, [loadWorkspace, loadPage]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select")) return;
+
+      if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        canvasRef.current?.zoomIn();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "-") {
+        e.preventDefault();
+        canvasRef.current?.zoomOut();
+      } else if (e.shiftKey && e.key === "!") {
+        e.preventDefault();
+        canvasRef.current?.fitAll();
+      } else if (e.shiftKey && e.key === ")") {
+        e.preventDefault();
+        canvasRef.current?.resetZoom();
+      } else if (e.shiftKey && (e.key === "P" || e.key === "p")) {
+        e.preventDefault();
+        setHidePins((v) => !v);
+      } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === "c" || e.key === "C") setTool("comment");
+        else if (e.key === "v" || e.key === "V") setTool("select");
+        else if (e.key === "h" || e.key === "H") setTool("hand");
+        else if (e.key === "Escape") {
+          setLightbox(null);
+          setActiveCommentId(null);
+          setDraftPin(null);
+          setProjectModal(false);
+          setPageModal(null);
+          setNoteModal(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const activeComment =
+    pageDetail && activeCommentId
+      ? pageDetail.comments.find((c) => c.id === activeCommentId) || null
+      : null;
+
+  const handleUploadFiles = async (
+    files: File[],
+    opts?: { worldPos?: { x: number; y: number }; replaceItem?: CanvasItem | null }
+  ) => {
+    if (!activePageId || files.length === 0) return;
+    let xOffset = 0;
+    for (const file of files) {
+      const dataBase64 = await fileToBase64(file);
+      await api.uploadImage(activePageId, {
+        dataBase64,
+        filename: file.name,
+        mimeType: file.type,
+        replaceItemId: opts?.replaceItem?.id,
+        revisionLabel: opts?.replaceItem ? "Manual upload" : undefined,
+        x: opts?.worldPos ? opts.worldPos.x + xOffset : undefined,
+        y: opts?.worldPos ? opts.worldPos.y : undefined,
+      });
+      xOffset += 48;
+    }
+    await loadPage(activePageId);
+    toast(
+      opts?.replaceItem
+        ? `Uploaded new revision for "${opts.replaceItem.title}"`
+        : `Uploaded ${files.length} image${files.length === 1 ? "" : "s"}`
+    );
+  };
+
+  const openCommentCount = pageDetail?.comments.filter((c) => c.status === "open").length ?? 0;
+
+  return (
+    <div className="app-shell">
+      {/* Hidden file picker for manual upload & revision upload */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const files = Array.from(e.target.files || []);
+          const target = revisionTargetRef.current;
+          revisionTargetRef.current = null;
+          e.target.value = "";
+          if (files.length > 0) {
+            void handleUploadFiles(target ? [files[0]] : files, { replaceItem: target });
+          }
+        }}
+      />
+
+      {/* Top Bar */}
+      <header className="topbar">
+        <div className="topbar-left">
+          <button
+            className={`icon-btn ${leftOpen ? "active" : ""}`}
+            title="Toggle sidebar"
+            onClick={() => setLeftOpen((v) => !v)}
+          >
+            <PanelLeft size={16} />
+          </button>
+
+          {pageDetail ? (
+            <nav className="breadcrumbs" aria-label="Breadcrumb">
+              <span className="crumb-btn" style={{ cursor: "default", color: "var(--ink-secondary)" }}>
+                {pageDetail.project.name}
+              </span>
+              <ChevronRight size={13} className="crumb-sep" />
+              <span className="crumb-btn current" title={pageDetail.page.title}>
+                {pageDetail.page.title}
+              </span>
+            </nav>
+          ) : (
+            <span style={{ fontSize: 13, color: "var(--muted)", fontWeight: 500 }}>
+              Select or create a project page
+            </span>
+          )}
+        </div>
+
+        {/* Center Figma-style Tool Switcher */}
+        <div className="topbar-center">
+          <div className="tool-group">
+            <button
+              className={`tool-btn ${tool === "comment" ? "active comment-active" : ""}`}
+              title="Comment pin mode (C)"
+              onClick={() => setTool("comment")}
+            >
+              <MessageSquarePlus size={14} />
+              Comment
+              <span className="kbd">C</span>
+            </button>
+            <button
+              className={`tool-btn ${tool === "select" ? "active" : ""}`}
+              title="Select & arrange items (V)"
+              onClick={() => setTool("select")}
+            >
+              <MousePointer2 size={14} />
+              Move
+              <span className="kbd">V</span>
+            </button>
+            <button
+              className={`tool-btn ${tool === "hand" ? "active" : ""}`}
+              title="Pan canvas (H or hold Space)"
+              onClick={() => setTool("hand")}
+            >
+              <Hand size={14} />
+              Pan
+              <span className="kbd">H</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Right Actions */}
+        <div className="topbar-right">
+          {pageDetail && (
+            <>
+              <button
+                className="btn"
+                title="Upload screenshots"
+                onClick={() => {
+                  revisionTargetRef.current = null;
+                  fileInputRef.current?.click();
+                }}
+              >
+                <Upload size={13} />
+                Upload
+              </button>
+              <button
+                className="btn"
+                title="Add sticky note"
+                onClick={() => {
+                  setFormName("Review Notes");
+                  setFormExtra("");
+                  setNoteModal(true);
+                }}
+              >
+                <StickyNote size={13} />
+                Note
+              </button>
+              <button
+                className="icon-btn"
+                title="Auto-layout canvas"
+                onClick={async () => {
+                  await api.autoLayoutPage(pageDetail.page.id);
+                  await loadPage(pageDetail.page.id);
+                  setTimeout(() => canvasRef.current?.fitAll(), 40);
+                  toast("Tidied canvas layout");
+                }}
+              >
+                <LayoutGrid size={15} />
+              </button>
+              <button
+                className={`icon-btn ${hidePins ? "active" : ""}`}
+                title={hidePins ? "Show pins (Shift+P)" : "Hide pins (Shift+P)"}
+                onClick={() => setHidePins((v) => !v)}
+              >
+                {hidePins ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </>
+          )}
+
+          <button
+            className={`btn ${rightOpen ? "active" : ""}`}
+            title="Toggle comments & history panel"
+            onClick={() => setRightOpen((v) => !v)}
+          >
+            <MessageSquare size={13} />
+            <span className={`count-pill ${openCommentCount === 0 ? "zero" : ""}`}>
+              {openCommentCount}
+            </span>
+            <PanelRight size={14} />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Body */}
+      <div className="workspace-body">
+        {leftOpen && (
+          <Sidebar
+            workspace={workspace}
+            activePageId={activePageId}
+            liveConnected={liveConnected}
+            onSelectPage={(proj, pg) => void navigateToPage(proj, pg)}
+            onCreateProject={() => {
+              setFormName("");
+              setFormExtra("");
+              setProjectModal(true);
+            }}
+            onCreatePage={(project) => {
+              setFormName("");
+              setFormExtra("");
+              setPageModal({ project });
+            }}
+            onDeleteProject={async (proj) => {
+              await api.deleteProject(proj.id);
+              const ws = await loadWorkspace();
+              if (pageDetail?.project.id === proj.id) {
+                setPageDetail(null);
+                if (ws.projects[0]?.pages[0]) {
+                  await navigateToPage(ws.projects[0], ws.projects[0].pages[0]);
+                }
+              }
+              toast(`Deleted project "${proj.name}"`);
+            }}
+            onDeletePage={async (pg) => {
+              await api.deletePage(pg.id);
+              await loadWorkspace();
+              if (activePageId === pg.id) {
+                setPageDetail(null);
+              }
+              toast(`Deleted page "${pg.title}"`);
+            }}
+          />
+        )}
+
+        {/* Canvas Area */}
+        <main style={{ flex: 1, minWidth: 0, position: "relative", display: "flex" }}>
+          {pageDetail ? (
+            <>
+              <InfiniteCanvas
+                ref={canvasRef}
+                pageId={pageDetail.page.id}
+                sections={pageDetail.sections}
+                items={pageDetail.items}
+                comments={pageDetail.comments}
+                tool={tool}
+                hidePins={hidePins}
+                showResolvedPins={showResolvedPins}
+                activeCommentId={activeCommentId}
+                draftPin={draftPin}
+                onSelectComment={(c, anchor) => {
+                  setActiveCommentId(c ? c.id : null);
+                  if (anchor) setPopoverAnchor(anchor);
+                }}
+                onDraftPin={(d) => setDraftPin(d)}
+                onMoveComment={async (commentId, x, y) => {
+                  await api.updateComment(commentId, { x, y });
+                  await loadPage(pageDetail.page.id);
+                }}
+                onMoveItem={async (itemId, x, y) => {
+                  await api.updateItem(itemId, { x, y });
+                  await loadPage(pageDetail.page.id);
+                }}
+                onMoveSection={async (sectionId, x, y, dx, dy) => {
+                  await api.updateSection(sectionId, { x, y, moveChildrenBy: { dx, dy } });
+                  await loadPage(pageDetail.page.id);
+                }}
+                onSwitchRevision={async (itemId, revisionId) => {
+                  await api.updateItem(itemId, { currentRevisionId: revisionId });
+                  await loadPage(pageDetail.page.id);
+                }}
+                onDeleteItem={async (itemId) => {
+                  await api.deleteItem(itemId);
+                  await loadPage(pageDetail.page.id);
+                  toast("Deleted item");
+                }}
+                onUploadRevision={(item) => {
+                  revisionTargetRef.current = item;
+                  fileInputRef.current?.click();
+                }}
+                onDropFiles={(files, worldPos) => void handleUploadFiles(files, { worldPos })}
+                onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
+                onAnchorChange={(a) => setPopoverAnchor(a)}
+              />
+
+              {pageDetail.items.length === 0 && pageDetail.sections.length === 0 && (
+                <div className="canvas-empty">
+                  <div className="empty-card">
+                    <h2>{pageDetail.page.title}</h2>
+                    <p>
+                      Drag &amp; drop screenshots onto this canvas, click <strong>Upload</strong>, or
+                      let an AI agent push visuals directly from the terminal:
+                    </p>
+                    <pre className="empty-cmd">
+                      {`pinboard upload ./shot.png \\
+  --project ${pageDetail.project.slug} \\
+  --page ${pageDetail.page.path}`}
+                    </pre>
+                    <button
+                      className="btn primary"
+                      onClick={() => {
+                        revisionTargetRef.current = null;
+                        fileInputRef.current?.click();
+                      }}
+                    >
+                      <Upload size={14} /> Upload images
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <CommentPopover
+                draftPin={draftPin}
+                activeComment={activeComment}
+                anchorScreen={popoverAnchor}
+                items={pageDetail.items}
+                onClose={() => {
+                  setDraftPin(null);
+                  setActiveCommentId(null);
+                }}
+                onCreateComment={async (body) => {
+                  if (!draftPin) return;
+                  const { comment } = await api.createComment(pageDetail.page.id, {
+                    itemId: draftPin.itemId,
+                    revisionId: draftPin.revisionId,
+                    x: draftPin.x,
+                    y: draftPin.y,
+                    body,
+                  });
+                  setDraftPin(null);
+                  setActiveCommentId(comment.id);
+                  await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+                }}
+                onReply={async (commentId, body) => {
+                  await api.addReply(commentId, body);
+                  await loadPage(pageDetail.page.id);
+                }}
+                onUpdateComment={async (commentId, patch) => {
+                  await api.updateComment(commentId, patch);
+                  if (patch.status === "resolved") setActiveCommentId(null);
+                  await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+                }}
+                onDeleteComment={async (commentId) => {
+                  await api.deleteComment(commentId);
+                  setActiveCommentId(null);
+                  await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+                }}
+                onDeleteReply={async (replyId) => {
+                  await api.deleteReply(replyId);
+                  await loadPage(pageDetail.page.id);
+                }}
+              />
+            </>
+          ) : (
+            <div className="canvas-stage">
+              <div className="canvas-empty">
+                <div className="empty-card">
+                  <h2>Welcome to Pinboard</h2>
+                  <p>
+                    Your local infinite canvas for visual reviews with Antigravity, Codex, and other
+                    local AIs. Create a project or ask your AI to upload screenshots using the{" "}
+                    <code>pinboard</code> skill.
+                  </p>
+                  <button
+                    className="btn primary"
+                    onClick={() => {
+                      setFormName("");
+                      setFormExtra("");
+                      setProjectModal(true);
+                    }}
+                  >
+                    Create first project
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* Right Comments & History Panel */}
+        {rightOpen && pageDetail && (
+          <RightPanel
+            comments={pageDetail.comments}
+            history={history}
+            activeCommentId={activeCommentId}
+            onSelectComment={(c) => {
+              setDraftPin(null);
+              canvasRef.current?.focusComment(c);
+            }}
+            onToggleResolve={async (c) => {
+              await api.updateComment(c.id, {
+                status: c.status === "resolved" ? "open" : "resolved",
+              });
+              await Promise.all([loadPage(pageDetail.page.id), loadWorkspace()]);
+            }}
+          />
+        )}
+      </div>
+
+      {/* Create Project Modal */}
+      {projectModal && (
+        <div className="modal-backdrop" onClick={() => setProjectModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">New Project</div>
+            <div className="modal-body">
+              <div className="field">
+                <label>Project / Repo Name</label>
+                <input
+                  autoFocus
+                  placeholder="e.g. my-web-app"
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>Local Repo Path (optional)</label>
+                <input
+                  placeholder="/path/to/my-web-app"
+                  value={formExtra}
+                  onChange={(e) => setFormExtra(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setProjectModal(false)}>
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={!formName.trim()}
+                onClick={async () => {
+                  const { project } = await api.createProject({
+                    name: formName.trim(),
+                    repoPath: formExtra.trim() || undefined,
+                  });
+                  const { page } = await api.createPage(project.id, { title: "Overview" });
+                  setProjectModal(false);
+                  await loadWorkspace();
+                  await navigateToPage(project, page);
+                }}
+              >
+                Create Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create Page Modal */}
+      {pageModal && (
+        <div className="modal-backdrop" onClick={() => setPageModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">New Page in {pageModal.project.name}</div>
+            <div className="modal-body">
+              <div className="field">
+                <label>Title</label>
+                <input
+                  autoFocus
+                  placeholder="e.g. PR #206 Redesign or Admin Panel"
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>Description (optional)</label>
+                <input
+                  placeholder="Short context for this review board"
+                  value={formExtra}
+                  onChange={(e) => setFormExtra(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setPageModal(null)}>
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={!formName.trim()}
+                onClick={async () => {
+                  const { page } = await api.createPage(pageModal.project.id, {
+                    title: formName.trim(),
+                    description: formExtra.trim() || undefined,
+                  });
+                  const proj = pageModal.project;
+                  setPageModal(null);
+                  await loadWorkspace();
+                  await navigateToPage(proj, page);
+                }}
+              >
+                Create Page
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add Note Modal */}
+      {noteModal && pageDetail && (
+        <div className="modal-backdrop" onClick={() => setNoteModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">Add Sticky Note</div>
+            <div className="modal-body">
+              <div className="field">
+                <label>Title</label>
+                <input
+                  autoFocus
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>Content</label>
+                <textarea
+                  rows={5}
+                  placeholder="Context, questions, or review instructions..."
+                  value={formExtra}
+                  onChange={(e) => setFormExtra(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setNoteModal(false)}>
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={!formName.trim() && !formExtra.trim()}
+                onClick={async () => {
+                  await api.createNote(pageDetail.page.id, {
+                    title: formName.trim() || "Note",
+                    body: formExtra.trim(),
+                  });
+                  setNoteModal(false);
+                  await loadPage(pageDetail.page.id);
+                }}
+              >
+                Add Note
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Lightbox */}
+      {lightbox && (
+        <div className="lightbox" onClick={() => setLightbox(null)}>
+          <img src={lightbox.src} alt={lightbox.caption} />
+          <div className="lightbox-caption">{lightbox.caption} (click anywhere or press Esc to close)</div>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+};

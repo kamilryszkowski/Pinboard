@@ -1,0 +1,1673 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  ActorType,
+  CanvasItem,
+  CommentReply,
+  CommentStatus,
+  CommentThread,
+  HistoryEvent,
+  ItemKind,
+  ItemRevision,
+  Page,
+  PageDetail,
+  Project,
+  Section,
+  WorkspaceTree,
+} from "../shared/types.js";
+import { ensureDataDirs, type PinboardConfig } from "./config.js";
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+export function slugify(input: string): string {
+  const s = input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return s || "untitled";
+}
+
+export function computeDisplaySize(naturalWidth: number, naturalHeight: number, maxWidth = 720, maxHeight = 680): {
+  width: number;
+  height: number;
+} {
+  const nw = Math.max(1, naturalWidth || 800);
+  const nh = Math.max(1, naturalHeight || 600);
+  const scale = Math.min(1, maxWidth / nw, maxHeight / nh);
+  return {
+    width: Math.max(180, Math.round(nw * scale)),
+    height: Math.max(120, Math.round(nh * scale)),
+  };
+}
+
+export class PinboardDB {
+  readonly db: DatabaseSync;
+  readonly config: PinboardConfig;
+
+  constructor(config: PinboardConfig) {
+    this.config = config;
+    ensureDataDirs(config);
+    this.db = new DatabaseSync(config.dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.initSchema();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        repo_path TEXT,
+        description TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pages (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        parent_id TEXT REFERENCES pages(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_project_parent_slug
+        ON pages(project_id, COALESCE(parent_id, ''), slug);
+
+      CREATE TABLE IF NOT EXISTS sections (
+        id TEXT PRIMARY KEY,
+        page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        color TEXT NOT NULL DEFAULT '#2563EB',
+        x REAL NOT NULL DEFAULT 0,
+        y REAL NOT NULL DEFAULT 0,
+        width REAL NOT NULL DEFAULT 900,
+        height REAL NOT NULL DEFAULT 600,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sections_page_slug
+        ON sections(page_id, slug);
+
+      CREATE TABLE IF NOT EXISTS items (
+        id TEXT PRIMARY KEY,
+        page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        section_id TEXT REFERENCES sections(id) ON DELETE SET NULL,
+        slot_key TEXT,
+        kind TEXT NOT NULL DEFAULT 'image',
+        title TEXT NOT NULL,
+        caption TEXT,
+        source_path TEXT,
+        badge TEXT,
+        pair_group TEXT,
+        x REAL NOT NULL DEFAULT 0,
+        y REAL NOT NULL DEFAULT 0,
+        width REAL NOT NULL DEFAULT 600,
+        height REAL NOT NULL DEFAULT 420,
+        current_revision_id TEXT,
+        note_body TEXT,
+        note_color TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_items_page_slot_key
+        ON items(page_id, slot_key) WHERE slot_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS item_revisions (
+        id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        asset_filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL,
+        natural_width INTEGER NOT NULL,
+        natural_height INTEGER NOT NULL,
+        label TEXT,
+        uploaded_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS comments (
+        id TEXT PRIMARY KEY,
+        page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
+        revision_id TEXT,
+        number INTEGER NOT NULL,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        author TEXT NOT NULL,
+        author_type TEXT NOT NULL DEFAULT 'human',
+        body TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolved_by TEXT,
+        resolved_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS comment_replies (
+        id TEXT PRIMARY KEY,
+        comment_id TEXT NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+        author TEXT NOT NULL,
+        author_type TEXT NOT NULL DEFAULT 'human',
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS history_events (
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        page_id TEXT,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        actor_type TEXT NOT NULL DEFAULT 'human',
+        summary TEXT NOT NULL,
+        payload_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_history_page_created ON history_events(page_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_history_project_created ON history_events(project_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_comments_page ON comments(page_id, number ASC);
+      CREATE INDEX IF NOT EXISTS idx_items_page ON items(page_id);
+    `);
+  }
+
+  // ---------- History ----------
+
+  recordHistory(input: {
+    projectId?: string | null;
+    pageId?: string | null;
+    entityType: HistoryEvent["entityType"];
+    entityId: string;
+    action: string;
+    actor?: string;
+    actorType?: ActorType;
+    summary: string;
+    payload?: Record<string, unknown> | null;
+  }): HistoryEvent {
+    const id = makeId("evt");
+    const createdAt = nowIso();
+    const actor = input.actor || "You";
+    const actorType: ActorType = input.actorType || "human";
+    const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO history_events
+         (id, project_id, page_id, entity_type, entity_id, action, actor, actor_type, summary, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId ?? null,
+        input.pageId ?? null,
+        input.entityType,
+        input.entityId,
+        input.action,
+        actor,
+        actorType,
+        input.summary,
+        payloadJson,
+        createdAt
+      );
+
+    return {
+      id,
+      projectId: input.projectId ?? null,
+      pageId: input.pageId ?? null,
+      entityType: input.entityType,
+      entityId: input.entityId,
+      action: input.action,
+      actor,
+      actorType,
+      summary: input.summary,
+      payload: input.payload ?? null,
+      createdAt,
+    };
+  }
+
+  listHistory(opts?: { projectId?: string; pageId?: string; limit?: number }): HistoryEvent[] {
+    const limit = Math.max(1, Math.min(500, opts?.limit ?? 100));
+    let rows: Record<string, unknown>[];
+    if (opts?.pageId) {
+      rows = this.db
+        .prepare(`SELECT * FROM history_events WHERE page_id = ? ORDER BY created_at DESC LIMIT ?`)
+        .all(opts.pageId, limit) as Record<string, unknown>[];
+    } else if (opts?.projectId) {
+      rows = this.db
+        .prepare(`SELECT * FROM history_events WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`)
+        .all(opts.projectId, limit) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare(`SELECT * FROM history_events ORDER BY created_at DESC LIMIT ?`)
+        .all(limit) as Record<string, unknown>[];
+    }
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: r.project_id ? String(r.project_id) : null,
+      pageId: r.page_id ? String(r.page_id) : null,
+      entityType: String(r.entity_type) as HistoryEvent["entityType"],
+      entityId: String(r.entity_id),
+      action: String(r.action),
+      actor: String(r.actor),
+      actorType: String(r.actor_type) as ActorType,
+      summary: String(r.summary),
+      payload: r.payload_json ? JSON.parse(String(r.payload_json)) : null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // ---------- Projects ----------
+
+  private mapProject(row: Record<string, unknown>): Project {
+    return {
+      id: String(row.id),
+      slug: String(row.slug),
+      name: String(row.name),
+      repoPath: row.repo_path ? String(row.repo_path) : null,
+      description: row.description ? String(row.description) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      pageCount: row.page_count !== undefined ? Number(row.page_count) : undefined,
+      openCommentCount: row.open_comment_count !== undefined ? Number(row.open_comment_count) : undefined,
+    };
+  }
+
+  listProjects(): Project[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.*,
+          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
+          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
+         FROM projects p
+         ORDER BY p.updated_at DESC, p.name ASC`
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapProject(r));
+  }
+
+  getProject(idOrSlug: string): Project | null {
+    const row = this.db
+      .prepare(
+        `SELECT p.*,
+          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
+          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
+         FROM projects p
+         WHERE p.id = ? OR p.slug = ?`
+      )
+      .get(idOrSlug, idOrSlug) as Record<string, unknown> | undefined;
+    return row ? this.mapProject(row) : null;
+  }
+
+  ensureProject(input: {
+    name: string;
+    slug?: string;
+    repoPath?: string | null;
+    description?: string | null;
+    actor?: string;
+    actorType?: ActorType;
+  }): Project {
+    const slug = slugify(input.slug || input.name);
+    const existing = this.getProject(slug);
+    if (existing) {
+      const needsUpdate =
+        (input.repoPath && input.repoPath !== existing.repoPath) ||
+        (input.description && input.description !== existing.description);
+      if (needsUpdate) {
+        return this.updateProject(existing.id, {
+          repoPath: input.repoPath ?? existing.repoPath,
+          description: input.description ?? existing.description,
+          actor: input.actor,
+          actorType: input.actorType,
+        })!;
+      }
+      return existing;
+    }
+
+    const id = makeId("proj");
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, slug, name, repo_path, description, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, slug, input.name.trim(), input.repoPath ?? null, input.description ?? null, ts, ts);
+
+    this.recordHistory({
+      projectId: id,
+      entityType: "project",
+      entityId: id,
+      action: "created",
+      actor: input.actor,
+      actorType: input.actorType,
+      summary: `Created project "${input.name.trim()}"`,
+      payload: { slug, repoPath: input.repoPath ?? null },
+    });
+
+    return this.getProject(id)!;
+  }
+
+  updateProject(
+    idOrSlug: string,
+    patch: {
+      name?: string;
+      repoPath?: string | null;
+      description?: string | null;
+      actor?: string;
+      actorType?: ActorType;
+    }
+  ): Project | null {
+    const existing = this.getProject(idOrSlug);
+    if (!existing) return null;
+    const name = patch.name !== undefined ? patch.name.trim() : existing.name;
+    const repoPath = patch.repoPath !== undefined ? patch.repoPath : existing.repoPath;
+    const description = patch.description !== undefined ? patch.description : existing.description;
+    const ts = nowIso();
+
+    this.db
+      .prepare(`UPDATE projects SET name = ?, repo_path = ?, description = ?, updated_at = ? WHERE id = ?`)
+      .run(name, repoPath, description, ts, existing.id);
+
+    this.recordHistory({
+      projectId: existing.id,
+      entityType: "project",
+      entityId: existing.id,
+      action: "updated",
+      actor: patch.actor,
+      actorType: patch.actorType,
+      summary: `Updated project "${name}"`,
+      payload: { name, repoPath, description },
+    });
+
+    return this.getProject(existing.id);
+  }
+
+  deleteProject(idOrSlug: string, actor?: string, actorType?: ActorType): boolean {
+    const existing = this.getProject(idOrSlug);
+    if (!existing) return false;
+    this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(existing.id);
+    this.recordHistory({
+      projectId: existing.id,
+      entityType: "project",
+      entityId: existing.id,
+      action: "deleted",
+      actor,
+      actorType,
+      summary: `Deleted project "${existing.name}"`,
+      payload: { slug: existing.slug },
+    });
+    return true;
+  }
+
+  // ---------- Pages & Subpages ----------
+
+  private buildPagePaths(rows: Record<string, unknown>[]): Page[] {
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const r of rows) byId.set(String(r.id), r);
+
+    const pathCache = new Map<string, string>();
+    const computePath = (id: string, seen = new Set<string>()): string => {
+      if (pathCache.has(id)) return pathCache.get(id)!;
+      const row = byId.get(id);
+      if (!row) return "";
+      if (seen.has(id)) return String(row.slug);
+      seen.add(id);
+      const parentId = row.parent_id ? String(row.parent_id) : null;
+      const p = parentId && byId.has(parentId) ? `${computePath(parentId, seen)}/${String(row.slug)}` : String(row.slug);
+      pathCache.set(id, p);
+      return p;
+    };
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      parentId: r.parent_id ? String(r.parent_id) : null,
+      slug: String(r.slug),
+      path: computePath(String(r.id)),
+      title: String(r.title),
+      description: r.description ? String(r.description) : null,
+      sortOrder: Number(r.sort_order ?? 0),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      openCommentCount: r.open_comment_count !== undefined ? Number(r.open_comment_count) : undefined,
+      itemCount: r.item_count !== undefined ? Number(r.item_count) : undefined,
+    }));
+  }
+
+  listPages(projectId: string): Page[] {
+    const rows = this.db
+      .prepare(
+        `SELECT pg.*,
+          (SELECT COUNT(*) FROM comments c WHERE c.page_id = pg.id AND c.status = 'open') AS open_comment_count,
+          (SELECT COUNT(*) FROM items i WHERE i.page_id = pg.id) AS item_count
+         FROM pages pg
+         WHERE pg.project_id = ?
+         ORDER BY pg.updated_at DESC, pg.created_at DESC`
+      )
+      .all(projectId) as Record<string, unknown>[];
+    return this.buildPagePaths(rows);
+  }
+
+  getWorkspaceTree(): WorkspaceTree {
+    const projects = this.listProjects();
+    return {
+      projects: projects.map((proj) => ({
+        ...proj,
+        pages: this.listPages(proj.id),
+      })),
+    };
+  }
+
+  getPageById(pageId: string): Page | null {
+    const row = this.db.prepare(`SELECT project_id FROM pages WHERE id = ?`).get(pageId) as
+      | { project_id: string }
+      | undefined;
+    if (!row) return null;
+    const pages = this.listPages(row.project_id);
+    return pages.find((p) => p.id === pageId) || null;
+  }
+
+  resolvePage(projectIdOrSlug: string, pageIdOrPath: string): { project: Project; page: Page } | null {
+    const project = this.getProject(projectIdOrSlug);
+    if (!project) return null;
+    const pages = this.listPages(project.id);
+    const cleaned = pageIdOrPath.replace(/^\/+|\/+$/g, "");
+    const page =
+      pages.find((p) => p.id === cleaned) ||
+      pages.find((p) => p.path === cleaned) ||
+      pages.find((p) => p.slug === cleaned);
+    if (!page) return null;
+    return { project, page };
+  }
+
+  ensurePage(input: {
+    projectId: string;
+    title: string;
+    slug?: string;
+    parentId?: string | null;
+    description?: string | null;
+    actor?: string;
+    actorType?: ActorType;
+  }): Page {
+    const pages = this.listPages(input.projectId);
+    const parentId = input.parentId ?? null;
+    const rawSlug = (input.slug || input.title).replace(/\//g, "-");
+    const slug = slugify(rawSlug);
+    const existing = pages.find((p) => (p.parentId ?? null) === parentId && p.slug === slug);
+    if (existing) {
+      if (input.description && input.description !== existing.description) {
+        return this.updatePage(existing.id, {
+          description: input.description,
+          actor: input.actor,
+          actorType: input.actorType,
+        })!;
+      }
+      return existing;
+    }
+
+    const id = makeId("page");
+    const ts = nowIso();
+    const maxSortRow = this.db
+      .prepare(`SELECT COALESCE(MAX(sort_order), -1) AS m FROM pages WHERE project_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '')`)
+      .get(input.projectId, parentId) as { m: number };
+    const sortOrder = Number(maxSortRow.m) + 1;
+
+    this.db
+      .prepare(
+        `INSERT INTO pages (id, project_id, parent_id, slug, title, description, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.projectId, parentId, slug, input.title.trim(), input.description ?? null, sortOrder, ts, ts);
+
+    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, input.projectId);
+
+    this.recordHistory({
+      projectId: input.projectId,
+      pageId: id,
+      entityType: "page",
+      entityId: id,
+      action: "created",
+      actor: input.actor,
+      actorType: input.actorType,
+      summary: `Created page "${input.title.trim()}"`,
+      payload: { slug, parentId },
+    });
+
+    return this.getPageById(id)!;
+  }
+
+  updatePage(
+    pageId: string,
+    patch: {
+      title?: string;
+      description?: string | null;
+      parentId?: string | null;
+      actor?: string;
+      actorType?: ActorType;
+    }
+  ): Page | null {
+    const existing = this.getPageById(pageId);
+    if (!existing) return null;
+    const title = patch.title !== undefined ? patch.title.trim() : existing.title;
+    const description = patch.description !== undefined ? patch.description : existing.description;
+    const parentId = patch.parentId !== undefined ? patch.parentId : existing.parentId;
+    const ts = nowIso();
+
+    this.db
+      .prepare(`UPDATE pages SET title = ?, description = ?, parent_id = ?, updated_at = ? WHERE id = ?`)
+      .run(title, description, parentId, ts, existing.id);
+
+    this.recordHistory({
+      projectId: existing.projectId,
+      pageId: existing.id,
+      entityType: "page",
+      entityId: existing.id,
+      action: "updated",
+      actor: patch.actor,
+      actorType: patch.actorType,
+      summary: `Updated page "${title}"`,
+      payload: { title, description, parentId },
+    });
+
+    return this.getPageById(existing.id);
+  }
+
+  deletePage(pageId: string, actor?: string, actorType?: ActorType): boolean {
+    const existing = this.getPageById(pageId);
+    if (!existing) return false;
+    this.db.prepare(`DELETE FROM pages WHERE id = ?`).run(existing.id);
+    this.recordHistory({
+      projectId: existing.projectId,
+      pageId: existing.id,
+      entityType: "page",
+      entityId: existing.id,
+      action: "deleted",
+      actor,
+      actorType,
+      summary: `Deleted page "${existing.title}"`,
+      payload: { path: existing.path },
+    });
+    return true;
+  }
+
+  // ---------- Sections ----------
+
+  private mapSection(row: Record<string, unknown>): Section {
+    return {
+      id: String(row.id),
+      pageId: String(row.page_id),
+      slug: String(row.slug),
+      title: String(row.title),
+      description: row.description ? String(row.description) : null,
+      color: String(row.color || "#2563EB"),
+      x: Number(row.x),
+      y: Number(row.y),
+      width: Number(row.width),
+      height: Number(row.height),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listSections(pageId: string): Section[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM sections WHERE page_id = ? ORDER BY y ASC, x ASC, created_at ASC`)
+      .all(pageId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSection(r));
+  }
+
+  getSection(sectionId: string): Section | null {
+    const row = this.db.prepare(`SELECT * FROM sections WHERE id = ?`).get(sectionId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSection(row) : null;
+  }
+
+  ensureSection(input: {
+    pageId: string;
+    title: string;
+    slug?: string;
+    description?: string | null;
+    color?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    actor?: string;
+    actorType?: ActorType;
+  }): Section {
+    const page = this.getPageById(input.pageId);
+    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    const slug = slugify(input.slug || input.title);
+    const existingRow = this.db
+      .prepare(`SELECT * FROM sections WHERE page_id = ? AND slug = ?`)
+      .get(input.pageId, slug) as Record<string, unknown> | undefined;
+    if (existingRow) {
+      return this.mapSection(existingRow);
+    }
+
+    const existingSections = this.listSections(input.pageId);
+    const palette = ["#2563EB", "#7C3AED", "#0D9488", "#D97706", "#DB2777", "#4F46E5"];
+    const color = input.color || palette[existingSections.length % palette.length];
+
+    // Place below existing sections if coordinates not specified
+    let defaultY = 80;
+    if (existingSections.length > 0) {
+      const maxBottom = Math.max(...existingSections.map((s) => s.y + s.height));
+      defaultY = maxBottom + 120;
+    }
+
+    const id = makeId("sec");
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO sections (id, page_id, slug, title, description, color, x, y, width, height, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.pageId,
+        slug,
+        input.title.trim(),
+        input.description ?? null,
+        color,
+        input.x ?? 80,
+        input.y ?? defaultY,
+        input.width ?? 960,
+        input.height ?? 560,
+        ts,
+        ts
+      );
+
+    this.recordHistory({
+      projectId: page.projectId,
+      pageId: page.id,
+      entityType: "section",
+      entityId: id,
+      action: "created",
+      actor: input.actor,
+      actorType: input.actorType,
+      summary: `Created section "${input.title.trim()}"`,
+      payload: { slug, color },
+    });
+
+    return this.getSection(id)!;
+  }
+
+  updateSection(
+    sectionId: string,
+    patch: {
+      title?: string;
+      description?: string | null;
+      color?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      moveChildrenBy?: { dx: number; dy: number };
+      actor?: string;
+      actorType?: ActorType;
+    }
+  ): Section | null {
+    const existing = this.getSection(sectionId);
+    if (!existing) return null;
+    const page = this.getPageById(existing.pageId);
+    const ts = nowIso();
+    const title = patch.title !== undefined ? patch.title.trim() : existing.title;
+    const description = patch.description !== undefined ? patch.description : existing.description;
+    const color = patch.color !== undefined ? patch.color : existing.color;
+    const x = patch.x !== undefined ? patch.x : existing.x;
+    const y = patch.y !== undefined ? patch.y : existing.y;
+    const width = patch.width !== undefined ? Math.max(240, patch.width) : existing.width;
+    const height = patch.height !== undefined ? Math.max(180, patch.height) : existing.height;
+
+    this.db
+      .prepare(
+        `UPDATE sections SET title = ?, description = ?, color = ?, x = ?, y = ?, width = ?, height = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(title, description, color, x, y, width, height, ts, existing.id);
+
+    if (patch.moveChildrenBy && (patch.moveChildrenBy.dx !== 0 || patch.moveChildrenBy.dy !== 0)) {
+      this.db
+        .prepare(`UPDATE items SET x = x + ?, y = y + ?, updated_at = ? WHERE section_id = ?`)
+        .run(patch.moveChildrenBy.dx, patch.moveChildrenBy.dy, ts, existing.id);
+    }
+
+    const action = patch.x !== undefined || patch.y !== undefined ? "moved" : "updated";
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "section",
+      entityId: existing.id,
+      action,
+      actor: patch.actor,
+      actorType: patch.actorType,
+      summary: action === "moved" ? `Moved section "${title}"` : `Updated section "${title}"`,
+      payload: { x, y, width, height, title },
+    });
+
+    return this.getSection(existing.id);
+  }
+
+  deleteSection(sectionId: string, actor?: string, actorType?: ActorType): boolean {
+    const existing = this.getSection(sectionId);
+    if (!existing) return false;
+    const page = this.getPageById(existing.pageId);
+    this.db.prepare(`DELETE FROM sections WHERE id = ?`).run(existing.id);
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "section",
+      entityId: existing.id,
+      action: "deleted",
+      actor,
+      actorType,
+      summary: `Deleted section "${existing.title}"`,
+    });
+    return true;
+  }
+
+  // ---------- Items & Revisions ----------
+
+  private mapRevision(row: Record<string, unknown>): ItemRevision {
+    const filename = String(row.asset_filename);
+    return {
+      id: String(row.id),
+      itemId: String(row.item_id),
+      version: Number(row.version),
+      assetFilename: filename,
+      assetUrl: `/media/${filename}`,
+      mimeType: String(row.mime_type),
+      byteSize: Number(row.byte_size),
+      naturalWidth: Number(row.natural_width),
+      naturalHeight: Number(row.natural_height),
+      label: row.label ? String(row.label) : null,
+      uploadedBy: String(row.uploaded_by),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listItems(pageId: string): CanvasItem[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM items WHERE page_id = ? ORDER BY created_at ASC`)
+      .all(pageId) as Record<string, unknown>[];
+    if (!rows.length) return [];
+
+    const revRows = this.db
+      .prepare(
+        `SELECT r.* FROM item_revisions r
+         JOIN items i ON i.id = r.item_id
+         WHERE i.page_id = ?
+         ORDER BY r.version ASC`
+      )
+      .all(pageId) as Record<string, unknown>[];
+
+    const revMap = new Map<string, ItemRevision[]>();
+    for (const r of revRows) {
+      const rev = this.mapRevision(r);
+      const list = revMap.get(rev.itemId) || [];
+      list.push(rev);
+      revMap.set(rev.itemId, list);
+    }
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      pageId: String(r.page_id),
+      sectionId: r.section_id ? String(r.section_id) : null,
+      slotKey: r.slot_key ? String(r.slot_key) : null,
+      kind: String(r.kind) as ItemKind,
+      title: String(r.title),
+      caption: r.caption ? String(r.caption) : null,
+      sourcePath: r.source_path ? String(r.source_path) : null,
+      badge: r.badge ? String(r.badge) : null,
+      pairGroup: r.pair_group ? String(r.pair_group) : null,
+      x: Number(r.x),
+      y: Number(r.y),
+      width: Number(r.width),
+      height: Number(r.height),
+      currentRevisionId: r.current_revision_id ? String(r.current_revision_id) : null,
+      noteBody: r.note_body ? String(r.note_body) : null,
+      noteColor: r.note_color ? String(r.note_color) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      revisions: revMap.get(String(r.id)) || [],
+    }));
+  }
+
+  getItem(itemId: string): CanvasItem | null {
+    const row = this.db.prepare(`SELECT page_id FROM items WHERE id = ?`).get(itemId) as
+      | { page_id: string }
+      | undefined;
+    if (!row) return null;
+    return this.listItems(row.page_id).find((i) => i.id === itemId) || null;
+  }
+
+  getItemBySlot(pageId: string, slotKey: string): CanvasItem | null {
+    const row = this.db
+      .prepare(`SELECT id FROM items WHERE page_id = ? AND slot_key = ?`)
+      .get(pageId, slotKey) as { id: string } | undefined;
+    if (!row) return null;
+    return this.getItem(row.id);
+  }
+
+  saveAssetFile(buffer: Buffer, ext: string): string {
+    const hash = crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 12);
+    const unique = crypto.randomBytes(4).toString("hex");
+    const safeExt = ext.startsWith(".") ? ext : `.${ext}`;
+    const filename = `${hash}-${unique}${safeExt}`;
+    const dest = path.join(this.config.assetsDir, filename);
+    fs.writeFileSync(dest, buffer);
+    return filename;
+  }
+
+  createOrUpdateImageItem(input: {
+    pageId: string;
+    sectionId?: string | null;
+    slotKey?: string | null;
+    replaceItemId?: string | null;
+    title: string;
+    caption?: string | null;
+    sourcePath?: string | null;
+    badge?: string | null;
+    pairGroup?: string | null;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    assetFilename: string;
+    mimeType: string;
+    byteSize: number;
+    naturalWidth: number;
+    naturalHeight: number;
+    revisionLabel?: string | null;
+    actor?: string;
+    actorType?: ActorType;
+  }): { item: CanvasItem; revision: ItemRevision; created: boolean } {
+    const page = this.getPageById(input.pageId);
+    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+
+    const actor = input.actor || "AI";
+    const actorType: ActorType = input.actorType || "ai";
+    const ts = nowIso();
+
+    let existing: CanvasItem | null = null;
+    if (input.replaceItemId) {
+      existing = this.getItem(input.replaceItemId);
+    } else if (input.slotKey) {
+      existing = this.getItemBySlot(input.pageId, input.slotKey);
+    }
+
+    if (existing) {
+      const nextVersion =
+        existing.revisions.reduce((m, r) => Math.max(m, r.version), 0) + 1;
+      const revId = makeId("rev");
+      this.db
+        .prepare(
+          `INSERT INTO item_revisions
+           (id, item_id, version, asset_filename, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          revId,
+          existing.id,
+          nextVersion,
+          input.assetFilename,
+          input.mimeType,
+          input.byteSize,
+          input.naturalWidth,
+          input.naturalHeight,
+          input.revisionLabel ?? null,
+          actor,
+          ts
+        );
+
+      // Keep same x/y and preserve display width, adjusting height to new aspect ratio
+      const aspect = input.naturalHeight / Math.max(1, input.naturalWidth);
+      const newHeight = Math.max(120, Math.round(existing.width * aspect));
+
+      this.db
+        .prepare(
+          `UPDATE items
+           SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
+               badge = COALESCE(?, badge), section_id = COALESCE(?, section_id),
+               height = ?, current_revision_id = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.title || existing.title,
+          input.caption ?? null,
+          input.sourcePath ?? null,
+          input.badge ?? null,
+          input.sectionId ?? null,
+          newHeight,
+          revId,
+          ts,
+          existing.id
+        );
+
+      this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+      this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+      this.recordHistory({
+        projectId: page.projectId,
+        pageId: page.id,
+        entityType: "revision",
+        entityId: revId,
+        action: "revision_added",
+        actor,
+        actorType,
+        summary: `Uploaded v${nextVersion} for "${input.title || existing.title}"`,
+        payload: { itemId: existing.id, version: nextVersion, label: input.revisionLabel ?? null },
+      });
+
+      const updatedItem = this.getItem(existing.id)!;
+      const revision = updatedItem.revisions.find((r) => r.id === revId)!;
+      return { item: updatedItem, revision, created: false };
+    }
+
+    // Create new item + v1 revision
+    const display = computeDisplaySize(input.naturalWidth, input.naturalHeight);
+    const width = input.width ?? display.width;
+    const height = input.height ?? display.height;
+
+    const itemId = makeId("item");
+    const revId = makeId("rev");
+
+    this.db
+      .prepare(
+        `INSERT INTO items
+         (id, page_id, section_id, slot_key, kind, title, caption, source_path, badge, pair_group,
+          x, y, width, height, current_revision_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        itemId,
+        input.pageId,
+        input.sectionId ?? null,
+        input.slotKey ?? null,
+        input.title.trim(),
+        input.caption ?? null,
+        input.sourcePath ?? null,
+        input.badge ?? null,
+        input.pairGroup ?? null,
+        input.x ?? 80,
+        input.y ?? 140,
+        width,
+        height,
+        revId,
+        ts,
+        ts
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO item_revisions
+         (id, item_id, version, asset_filename, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        revId,
+        itemId,
+        input.assetFilename,
+        input.mimeType,
+        input.byteSize,
+        input.naturalWidth,
+        input.naturalHeight,
+        input.revisionLabel ?? "Initial upload",
+        actor,
+        ts
+      );
+
+    this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+    this.recordHistory({
+      projectId: page.projectId,
+      pageId: page.id,
+      entityType: "item",
+      entityId: itemId,
+      action: "created",
+      actor,
+      actorType,
+      summary: `Uploaded "${input.title.trim()}"`,
+      payload: {
+        slotKey: input.slotKey ?? null,
+        sourcePath: input.sourcePath ?? null,
+        badge: input.badge ?? null,
+        dimensions: `${input.naturalWidth}x${input.naturalHeight}`,
+      },
+    });
+
+    const item = this.getItem(itemId)!;
+    const revision = item.revisions[0]!;
+    return { item, revision, created: true };
+  }
+
+  createNoteItem(input: {
+    pageId: string;
+    sectionId?: string | null;
+    slotKey?: string | null;
+    title: string;
+    body: string;
+    color?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    actor?: string;
+    actorType?: ActorType;
+  }): CanvasItem {
+    const page = this.getPageById(input.pageId);
+    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+
+    const ts = nowIso();
+    if (input.slotKey) {
+      const existing = this.getItemBySlot(input.pageId, input.slotKey);
+      if (existing) {
+        return this.updateItem(existing.id, {
+          title: input.title,
+          noteBody: input.body,
+          noteColor: input.color ?? existing.noteColor ?? "#FEF9C3",
+          actor: input.actor,
+          actorType: input.actorType,
+        })!;
+      }
+    }
+
+    const id = makeId("item");
+    this.db
+      .prepare(
+        `INSERT INTO items
+         (id, page_id, section_id, slot_key, kind, title, x, y, width, height, note_body, note_color, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'note', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.pageId,
+        input.sectionId ?? null,
+        input.slotKey ?? null,
+        input.title.trim(),
+        input.x ?? 80,
+        input.y ?? 80,
+        input.width ?? 360,
+        input.height ?? 220,
+        input.body,
+        input.color || "#FEF9C3",
+        ts,
+        ts
+      );
+
+    this.recordHistory({
+      projectId: page.projectId,
+      pageId: page.id,
+      entityType: "item",
+      entityId: id,
+      action: "created",
+      actor: input.actor,
+      actorType: input.actorType,
+      summary: `Added note "${input.title.trim()}"`,
+      payload: { kind: "note" },
+    });
+
+    return this.getItem(id)!;
+  }
+
+  updateItem(
+    itemId: string,
+    patch: {
+      title?: string;
+      caption?: string | null;
+      sourcePath?: string | null;
+      badge?: string | null;
+      sectionId?: string | null;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      currentRevisionId?: string | null;
+      noteBody?: string | null;
+      noteColor?: string | null;
+      actor?: string;
+      actorType?: ActorType;
+      silentHistory?: boolean;
+    }
+  ): CanvasItem | null {
+    const existing = this.getItem(itemId);
+    if (!existing) return null;
+    const page = this.getPageById(existing.pageId);
+    const ts = nowIso();
+
+    const title = patch.title !== undefined ? patch.title.trim() : existing.title;
+    const caption = patch.caption !== undefined ? patch.caption : existing.caption;
+    const sourcePath = patch.sourcePath !== undefined ? patch.sourcePath : existing.sourcePath;
+    const badge = patch.badge !== undefined ? patch.badge : existing.badge;
+    const sectionId = patch.sectionId !== undefined ? patch.sectionId : existing.sectionId;
+    const x = patch.x !== undefined ? patch.x : existing.x;
+    const y = patch.y !== undefined ? patch.y : existing.y;
+    const width = patch.width !== undefined ? Math.max(120, patch.width) : existing.width;
+    const height = patch.height !== undefined ? Math.max(80, patch.height) : existing.height;
+    const currentRevisionId =
+      patch.currentRevisionId !== undefined ? patch.currentRevisionId : existing.currentRevisionId;
+    const noteBody = patch.noteBody !== undefined ? patch.noteBody : existing.noteBody;
+    const noteColor = patch.noteColor !== undefined ? patch.noteColor : existing.noteColor;
+
+    this.db
+      .prepare(
+        `UPDATE items
+         SET title = ?, caption = ?, source_path = ?, badge = ?, section_id = ?,
+             x = ?, y = ?, width = ?, height = ?, current_revision_id = ?,
+             note_body = ?, note_color = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        title,
+        caption,
+        sourcePath,
+        badge,
+        sectionId,
+        x,
+        y,
+        width,
+        height,
+        currentRevisionId,
+        noteBody,
+        noteColor,
+        ts,
+        existing.id
+      );
+
+    if (!patch.silentHistory) {
+      const movedOnly =
+        (patch.x !== undefined || patch.y !== undefined) &&
+        patch.title === undefined &&
+        patch.noteBody === undefined;
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: existing.pageId,
+        entityType: "item",
+        entityId: existing.id,
+        action: movedOnly ? "moved" : "updated",
+        actor: patch.actor,
+        actorType: patch.actorType,
+        summary: movedOnly ? `Moved "${title}"` : `Updated "${title}"`,
+        payload: { x, y, width, height },
+      });
+    }
+
+    return this.getItem(existing.id);
+  }
+
+  deleteItem(itemId: string, actor?: string, actorType?: ActorType): boolean {
+    const existing = this.getItem(itemId);
+    if (!existing) return false;
+    const page = this.getPageById(existing.pageId);
+    this.db.prepare(`DELETE FROM items WHERE id = ?`).run(existing.id);
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "item",
+      entityId: existing.id,
+      action: "deleted",
+      actor,
+      actorType,
+      summary: `Deleted "${existing.title}"`,
+      payload: { kind: existing.kind, sourcePath: existing.sourcePath },
+    });
+    return true;
+  }
+
+  // ---------- Comments & Replies ----------
+
+  private mapReply(row: Record<string, unknown>): CommentReply {
+    return {
+      id: String(row.id),
+      commentId: String(row.comment_id),
+      author: String(row.author),
+      authorType: String(row.author_type) as ActorType,
+      body: String(row.body),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listComments(pageId: string, opts?: { status?: CommentStatus | "all"; itemId?: string }): CommentThread[] {
+    const status = opts?.status || "all";
+    const items = this.listItems(pageId);
+    const itemMap = new Map<string, CanvasItem>(items.map((i) => [i.id, i]));
+
+    let sql = `SELECT * FROM comments WHERE page_id = ?`;
+    const params: (string | number)[] = [pageId];
+    if (status !== "all") {
+      sql += ` AND status = ?`;
+      params.push(status);
+    }
+    if (opts?.itemId) {
+      sql += ` AND item_id = ?`;
+      params.push(opts.itemId);
+    }
+    sql += ` ORDER BY number ASC`;
+
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+    if (!rows.length) return [];
+
+    const replyRows = this.db
+      .prepare(
+        `SELECT r.* FROM comment_replies r
+         JOIN comments c ON c.id = r.comment_id
+         WHERE c.page_id = ?
+         ORDER BY r.created_at ASC`
+      )
+      .all(pageId) as Record<string, unknown>[];
+
+    const replyMap = new Map<string, CommentReply[]>();
+    for (const r of replyRows) {
+      const rep = this.mapReply(r);
+      const list = replyMap.get(rep.commentId) || [];
+      list.push(rep);
+      replyMap.set(rep.commentId, list);
+    }
+
+    return rows.map((r) => {
+      const itemId = r.item_id ? String(r.item_id) : null;
+      const item = itemId ? itemMap.get(itemId) : undefined;
+      const revId = r.revision_id ? String(r.revision_id) : null;
+      const rev =
+        item?.revisions.find((rv) => rv.id === revId) ||
+        item?.revisions.find((rv) => rv.id === item.currentRevisionId) ||
+        item?.revisions[item.revisions.length - 1];
+
+      const x = Number(r.x);
+      const y = Number(r.y);
+      const pixelX = rev ? Math.round((x / 100) * rev.naturalWidth) : null;
+      const pixelY = rev ? Math.round((y / 100) * rev.naturalHeight) : null;
+
+      return {
+        id: String(r.id),
+        pageId: String(r.page_id),
+        itemId,
+        revisionId: revId,
+        number: Number(r.number),
+        x,
+        y,
+        pixelX,
+        pixelY,
+        itemTitle: item?.title ?? null,
+        itemSourcePath: item?.sourcePath ?? null,
+        itemBadge: item?.badge ?? null,
+        author: String(r.author),
+        authorType: String(r.author_type) as ActorType,
+        body: String(r.body),
+        status: String(r.status) as CommentStatus,
+        resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
+        resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+        replies: replyMap.get(String(r.id)) || [],
+      };
+    });
+  }
+
+  listAllComments(opts?: { projectId?: string; status?: CommentStatus | "all" }): Array<
+    CommentThread & { projectSlug: string; projectName: string; pageSlug: string; pagePath: string; pageTitle: string }
+  > {
+    const projects = opts?.projectId
+      ? [this.getProject(opts.projectId)].filter((p): p is Project => !!p)
+      : this.listProjects();
+
+    const results: Array<
+      CommentThread & { projectSlug: string; projectName: string; pageSlug: string; pagePath: string; pageTitle: string }
+    > = [];
+
+    for (const proj of projects) {
+      const pages = this.listPages(proj.id);
+      for (const pg of pages) {
+        const list = this.listComments(pg.id, { status: opts?.status || "open" });
+        for (const c of list) {
+          results.push({
+            ...c,
+            projectSlug: proj.slug,
+            projectName: proj.name,
+            pageSlug: pg.slug,
+            pagePath: pg.path,
+            pageTitle: pg.title,
+          });
+        }
+      }
+    }
+
+    results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return results;
+  }
+
+  getComment(commentId: string): CommentThread | null {
+    const row = this.db.prepare(`SELECT page_id FROM comments WHERE id = ?`).get(commentId) as
+      | { page_id: string }
+      | undefined;
+    if (!row) return null;
+    return this.listComments(row.page_id).find((c) => c.id === commentId) || null;
+  }
+
+  createComment(input: {
+    pageId: string;
+    itemId?: string | null;
+    revisionId?: string | null;
+    x: number;
+    y: number;
+    body: string;
+    author?: string;
+    authorType?: ActorType;
+  }): CommentThread {
+    const page = this.getPageById(input.pageId);
+    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+
+    const maxNumRow = this.db
+      .prepare(`SELECT COALESCE(MAX(number), 0) AS m FROM comments WHERE page_id = ?`)
+      .get(input.pageId) as { m: number };
+    const number = Number(maxNumRow.m) + 1;
+
+    let revisionId = input.revisionId ?? null;
+    let itemTitle: string | null = null;
+    if (input.itemId) {
+      const item = this.getItem(input.itemId);
+      if (item) {
+        itemTitle = item.title;
+        if (!revisionId) revisionId = item.currentRevisionId;
+      }
+    }
+
+    const id = makeId("cmt");
+    const ts = nowIso();
+    const author = input.author || "You";
+    const authorType: ActorType = input.authorType || "human";
+
+    this.db
+      .prepare(
+        `INSERT INTO comments
+         (id, page_id, item_id, revision_id, number, x, y, author, author_type, body, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
+      )
+      .run(
+        id,
+        input.pageId,
+        input.itemId ?? null,
+        revisionId,
+        number,
+        Number(input.x.toFixed(2)),
+        Number(input.y.toFixed(2)),
+        author,
+        authorType,
+        input.body.trim(),
+        ts,
+        ts
+      );
+
+    this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+    this.recordHistory({
+      projectId: page.projectId,
+      pageId: page.id,
+      entityType: "comment",
+      entityId: id,
+      action: "created",
+      actor: author,
+      actorType: authorType,
+      summary: `Pinned #${number}${itemTitle ? ` on "${itemTitle}"` : ""}: ${input.body.trim().slice(0, 80)}`,
+      payload: { number, itemId: input.itemId ?? null, x: input.x, y: input.y, body: input.body.trim() },
+    });
+
+    return this.getComment(id)!;
+  }
+
+  updateComment(
+    commentId: string,
+    patch: {
+      body?: string;
+      x?: number;
+      y?: number;
+      status?: CommentStatus;
+      actor?: string;
+      actorType?: ActorType;
+    }
+  ): CommentThread | null {
+    const existing = this.getComment(commentId);
+    if (!existing) return null;
+    const page = this.getPageById(existing.pageId);
+    const ts = nowIso();
+    const actor = patch.actor || "You";
+    const actorType: ActorType = patch.actorType || "human";
+
+    const body = patch.body !== undefined ? patch.body.trim() : existing.body;
+    const x = patch.x !== undefined ? Number(patch.x.toFixed(2)) : existing.x;
+    const y = patch.y !== undefined ? Number(patch.y.toFixed(2)) : existing.y;
+    const status = patch.status !== undefined ? patch.status : existing.status;
+
+    let resolvedBy = existing.resolvedBy;
+    let resolvedAt = existing.resolvedAt;
+    if (patch.status === "resolved" && existing.status !== "resolved") {
+      resolvedBy = actor;
+      resolvedAt = ts;
+    } else if (patch.status === "open" && existing.status !== "open") {
+      resolvedBy = null;
+      resolvedAt = null;
+    }
+
+    this.db
+      .prepare(
+        `UPDATE comments
+         SET body = ?, x = ?, y = ?, status = ?, resolved_by = ?, resolved_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(body, x, y, status, resolvedBy, resolvedAt, ts, existing.id);
+
+    let action = "updated";
+    let summary = `Edited comment #${existing.number}`;
+    if (patch.status === "resolved" && existing.status !== "resolved") {
+      action = "resolved";
+      summary = `Resolved comment #${existing.number}`;
+    } else if (patch.status === "open" && existing.status !== "open") {
+      action = "reopened";
+      summary = `Reopened comment #${existing.number}`;
+    } else if ((patch.x !== undefined || patch.y !== undefined) && patch.body === undefined) {
+      action = "moved";
+      summary = `Moved pin #${existing.number}`;
+    }
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "comment",
+      entityId: existing.id,
+      action,
+      actor,
+      actorType,
+      summary,
+      payload: { number: existing.number, before: existing.body, after: body, status, x, y },
+    });
+
+    return this.getComment(existing.id);
+  }
+
+  deleteComment(commentId: string, actor?: string, actorType?: ActorType): boolean {
+    const existing = this.getComment(commentId);
+    if (!existing) return false;
+    const page = this.getPageById(existing.pageId);
+    this.db.prepare(`DELETE FROM comments WHERE id = ?`).run(existing.id);
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "comment",
+      entityId: existing.id,
+      action: "deleted",
+      actor,
+      actorType,
+      summary: `Deleted comment #${existing.number}`,
+      payload: { number: existing.number, body: existing.body, replies: existing.replies },
+    });
+    return true;
+  }
+
+  addReply(input: {
+    commentId: string;
+    body: string;
+    author?: string;
+    authorType?: ActorType;
+  }): { comment: CommentThread; reply: CommentReply } | null {
+    const existing = this.getComment(input.commentId);
+    if (!existing) return null;
+    const page = this.getPageById(existing.pageId);
+
+    const id = makeId("rep");
+    const ts = nowIso();
+    const author = input.author || "You";
+    const authorType: ActorType = input.authorType || "human";
+
+    this.db
+      .prepare(
+        `INSERT INTO comment_replies (id, comment_id, author, author_type, body, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, existing.id, author, authorType, input.body.trim(), ts, ts);
+
+    this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, existing.id);
+    if (page) {
+      this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+      this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+    }
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "reply",
+      entityId: id,
+      action: "replied",
+      actor: author,
+      actorType: authorType,
+      summary: `Replied on #${existing.number}: ${input.body.trim().slice(0, 80)}`,
+      payload: { commentId: existing.id, number: existing.number, body: input.body.trim() },
+    });
+
+    const updated = this.getComment(existing.id)!;
+    const reply = updated.replies.find((r) => r.id === id)!;
+    return { comment: updated, reply };
+  }
+
+  updateReply(
+    replyId: string,
+    patch: { body: string; actor?: string; actorType?: ActorType }
+  ): CommentThread | null {
+    const row = this.db.prepare(`SELECT * FROM comment_replies WHERE id = ?`).get(replyId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const comment = this.getComment(String(row.comment_id));
+    if (!comment) return null;
+    const page = this.getPageById(comment.pageId);
+    const ts = nowIso();
+
+    this.db
+      .prepare(`UPDATE comment_replies SET body = ?, updated_at = ? WHERE id = ?`)
+      .run(patch.body.trim(), ts, replyId);
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: comment.pageId,
+      entityType: "reply",
+      entityId: replyId,
+      action: "updated",
+      actor: patch.actor,
+      actorType: patch.actorType,
+      summary: `Edited reply on #${comment.number}`,
+      payload: { before: String(row.body), after: patch.body.trim() },
+    });
+
+    return this.getComment(comment.id);
+  }
+
+  deleteReply(replyId: string, actor?: string, actorType?: ActorType): CommentThread | null {
+    const row = this.db.prepare(`SELECT * FROM comment_replies WHERE id = ?`).get(replyId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const comment = this.getComment(String(row.comment_id));
+    if (!comment) return null;
+    const page = this.getPageById(comment.pageId);
+
+    this.db.prepare(`DELETE FROM comment_replies WHERE id = ?`).run(replyId);
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: comment.pageId,
+      entityType: "reply",
+      entityId: replyId,
+      action: "deleted",
+      actor,
+      actorType,
+      summary: `Deleted reply on #${comment.number}`,
+      payload: { body: String(row.body) },
+    });
+
+    return this.getComment(comment.id);
+  }
+
+  // ---------- Full Page Detail ----------
+
+  getPageDetail(pageId: string): PageDetail | null {
+    const page = this.getPageById(pageId);
+    if (!page) return null;
+    const project = this.getProject(page.projectId);
+    if (!project) return null;
+    const allPages = this.listPages(project.id);
+    const byId = new Map<string, Page>(allPages.map((p) => [p.id, p]));
+
+    const ancestors: Page[] = [];
+    let cur = page.parentId ? byId.get(page.parentId) : undefined;
+    const seen = new Set<string>([page.id]);
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      ancestors.unshift(cur);
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+
+    const children = allPages.filter((p) => p.parentId === page.id);
+
+    return {
+      project,
+      page,
+      ancestors,
+      children,
+      sections: this.listSections(page.id),
+      items: this.listItems(page.id),
+      comments: this.listComments(page.id),
+    };
+  }
+}

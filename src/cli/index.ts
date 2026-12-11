@@ -1,0 +1,1290 @@
+import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js";
+import type {
+  ActorType,
+  CanvasItem,
+  CommentThread,
+  HistoryEvent,
+  Page,
+  PageDetail,
+  Project,
+  Section,
+  WorkspaceTree,
+} from "../shared/types.js";
+import { apiRequest, checkHealth, ensureServerRunning, stopServer } from "./client.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+interface ParsedArgs {
+  positionals: string[];
+  flags: Record<string, string | boolean | string[]>;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean | string[]> = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      let key: string;
+      let val: string | boolean;
+      if (eq !== -1) {
+        key = token.slice(2, eq);
+        val = token.slice(eq + 1);
+      } else {
+        key = token.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          val = next;
+          i++;
+        } else {
+          val = true;
+        }
+      }
+      if (key in flags) {
+        const existing = flags[key];
+        if (Array.isArray(existing)) existing.push(String(val));
+        else flags[key] = [String(existing), String(val)];
+      } else {
+        flags[key] = val;
+      }
+    } else if (token.startsWith("-") && token.length === 2) {
+      const shortMap: Record<string, string> = {
+        p: "project",
+        g: "page",
+        s: "section",
+        t: "title",
+        m: "body",
+        j: "json",
+        h: "help",
+      };
+      const key = shortMap[token[1]] || token[1];
+      if (key === "json" || key === "help") {
+        flags[key] = true;
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+  return { positionals, flags };
+}
+
+function getStr(flags: ParsedArgs["flags"], ...keys: string[]): string | undefined {
+  for (const k of keys) {
+    const v = flags[k];
+    if (typeof v === "string") return v;
+    if (Array.isArray(v) && v.length > 0) return v[v.length - 1];
+  }
+  return undefined;
+}
+
+function getBool(flags: ParsedArgs["flags"], ...keys: string[]): boolean {
+  return keys.some((k) => flags[k] === true || flags[k] === "true");
+}
+
+function runGit(args: string[], cwd = process.cwd()): string | null {
+  try {
+    const out = execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+interface RepoContext {
+  name: string;
+  slug: string;
+  repoPath: string; // canonical main repo root (shared across worktrees)
+  worktreePath: string; // current worktree checkout root
+  gitDir: string | null; // per-worktree git dir (e.g. .git/worktrees/<name>)
+  branch: string | null; // current branch (null if detached or not git)
+}
+
+interface WorktreeBinding {
+  project: string;
+  page: string;
+  branch?: string | null;
+  updatedAt: string;
+}
+
+function slugifyLocal(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "untitled"
+  );
+}
+
+function detectRepoContext(): RepoContext {
+  const worktreeTop = runGit(["rev-parse", "--show-toplevel"]);
+  if (!worktreeTop) {
+    const cwd = process.cwd();
+    const name = path.basename(cwd) || "workspace";
+    return {
+      name,
+      slug: slugifyLocal(name),
+      repoPath: cwd,
+      worktreePath: cwd,
+      gitDir: null,
+      branch: null,
+    };
+  }
+
+  const gitDirRaw = runGit(["rev-parse", "--git-dir"], worktreeTop);
+  const gitCommonRaw = runGit(["rev-parse", "--git-common-dir"], worktreeTop);
+  const gitDir = gitDirRaw ? path.resolve(worktreeTop, gitDirRaw) : null;
+  const gitCommonDir = gitCommonRaw ? path.resolve(worktreeTop, gitCommonRaw) : gitDir;
+
+  // Canonical repo root is the parent of the shared .git directory across all worktrees!
+  let canonicalRepoPath = worktreeTop;
+  if (gitCommonDir && path.basename(gitCommonDir) === ".git") {
+    canonicalRepoPath = path.dirname(gitCommonDir);
+  }
+
+  // Prefer canonical folder name, falling back to origin remote repo name if needed
+  let name = path.basename(canonicalRepoPath);
+  if (!name || name === ".git") {
+    const remoteUrl = runGit(["remote", "get-url", "origin"], worktreeTop);
+    if (remoteUrl) {
+      const m = remoteUrl.match(/([^/:]+?)(?:\.git)?$/);
+      if (m) name = m[1];
+    }
+  }
+
+  const rawBranch = runGit(["rev-parse", "--abbrev-ref", "HEAD"], worktreeTop);
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
+
+  return {
+    name: name || "workspace",
+    slug: slugifyLocal(name || "workspace"),
+    repoPath: canonicalRepoPath,
+    worktreePath: worktreeTop,
+    gitDir,
+    branch,
+  };
+}
+
+function getBindingFile(ctx: RepoContext): string | null {
+  return ctx.gitDir ? path.join(ctx.gitDir, "pinboard.json") : null;
+}
+
+function readWorktreeBinding(ctx: RepoContext): WorktreeBinding | null {
+  const file = getBindingFile(ctx);
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as WorktreeBinding;
+    if (parsed && parsed.project && parsed.page) return parsed;
+  } catch {
+    // ignore corrupt binding
+  }
+  return null;
+}
+
+function writeWorktreeBinding(ctx: RepoContext, projectSlug: string, pageSlug: string): void {
+  const file = getBindingFile(ctx);
+  if (!file) return;
+  try {
+    const payload: WorktreeBinding = {
+      project: projectSlug,
+      page: pageSlug,
+      branch: ctx.branch,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2));
+  } catch {
+    // non-fatal if git dir is read-only
+  }
+}
+
+function parsePinboardUrl(rawUrl: string): { project?: string; page?: string; commentId?: string } {
+  try {
+    const u = new URL(rawUrl);
+    const commentId = u.searchParams.get("comment") || undefined;
+    const pathname = u.pathname.replace(/\/+$/, "");
+    if (pathname.startsWith("/p/")) {
+      const parts = pathname.slice(3).split("/").map(decodeURIComponent).filter(Boolean);
+      return {
+        project: parts[0],
+        page: parts.slice(1).join("/") || undefined,
+        commentId,
+      };
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return {};
+}
+
+function isFeatureBranch(branch: string | null): branch is string {
+  if (!branch) return false;
+  return !["main", "master", "develop", "dev", "HEAD"].includes(branch);
+}
+
+function getActor(flags: ParsedArgs["flags"]): { actor: string; actorType: ActorType } {
+  const actor =
+    getStr(flags, "author", "actor") ||
+    process.env.PINBOARD_ACTOR ||
+    "AI";
+  const rawType = getStr(flags, "actor-type") || process.env.PINBOARD_ACTOR_TYPE;
+  const actorType: ActorType =
+    rawType === "human" || rawType === "ai"
+      ? rawType
+      : actor.toLowerCase() === "you" || actor.toLowerCase() === "human"
+        ? "human"
+        : "ai";
+  return { actor, actorType };
+}
+
+function buildPageUrl(config: PinboardConfig, project: Project, page: Page, query?: Record<string, string>): string {
+  const base = getBaseUrl(config);
+  const encodedPath = page.path
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+  const url = new URL(`${base}/p/${encodeURIComponent(project.slug)}/${encodedPath}`);
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v) url.searchParams.set(k, v);
+    }
+  }
+  return url.toString();
+}
+
+async function ensureProjectAndPage(
+  config: PinboardConfig,
+  flags: ParsedArgs["flags"],
+  opts?: { requirePage?: boolean; bindWorktree?: boolean }
+): Promise<{ project: Project; page?: Page }> {
+  const ctx = detectRepoContext();
+  const binding = readWorktreeBinding(ctx);
+  const urlParsed = getStr(flags, "url") ? parsePinboardUrl(getStr(flags, "url")!) : {};
+
+  const projectInput = getStr(flags, "project") || urlParsed.project || (!getStr(flags, "page") && binding?.project) || undefined;
+  const repoPath = getStr(flags, "repo-path") || (!projectInput || projectInput === ctx.slug || projectInput === ctx.name ? ctx.repoPath : undefined);
+  const { actor, actorType } = getActor(flags);
+
+  const { project } = await apiRequest<{ project: Project }>(config, "/api/projects", {
+    method: "POST",
+    body: JSON.stringify({
+      name: projectInput || ctx.name,
+      slug: projectInput || undefined,
+      repoPath,
+      actor,
+      actorType,
+    }),
+  });
+
+  let pageInput = getStr(flags, "page") || urlParsed.page;
+  if (!pageInput && opts?.requirePage) {
+    // 1. Prefer this worktree's bound page (if same project)
+    if (binding && binding.project === project.slug) {
+      pageInput = binding.page;
+    } else if (isFeatureBranch(ctx.branch)) {
+      // 2. Otherwise default cleanly to the current feature branch name
+      pageInput = slugifyLocal(ctx.branch);
+    }
+  }
+
+  if (!pageInput) {
+    if (opts?.requirePage) {
+      throw new Error(
+        "Missing --page <slug> (pass --page <name>, --url <pinboard-url>, or run from a feature branch/bound worktree)"
+      );
+    }
+    return { project };
+  }
+
+  const parentPath = getStr(flags, "parent");
+  const pageTitle =
+    getStr(flags, "page-title") ||
+    pageInput
+      .split("/")
+      .pop()!
+      .replace(/[-_]+/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+
+  const { page } = await apiRequest<{ page: Page; project: Project }>(
+    config,
+    `/api/projects/${encodeURIComponent(project.id)}/pages`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        title: pageTitle,
+        slug: pageInput,
+        parentPath: parentPath || null,
+        description: getStr(flags, "page-description") || null,
+        actor,
+        actorType,
+      }),
+    }
+  );
+
+  // Persist worktree -> page binding inside this worktree's private .git dir (only if targeting this repo)
+  if (opts?.bindWorktree !== false && project.slug === ctx.slug) {
+    writeWorktreeBinding(ctx, project.slug, page.slug);
+  }
+
+  return { project, page };
+}
+
+function output(asJson: boolean, data: unknown, humanText: string): void {
+  if (asJson) {
+    console.log(JSON.stringify(data, null, 2));
+  } else {
+    console.log(humanText);
+  }
+}
+
+function printHelp(): void {
+  console.log(`Pinboard — Local Figma-like visual review canvas for humans & AI agents
+
+Usage:
+  pinboard <command> [options]
+
+Server & Browser:
+  pinboard status                         Show local server status & URL
+  pinboard context [--json]               Show detected repo, worktree, branch & bound page
+  pinboard start                          Start background Pinboard server
+  pinboard stop                           Stop background Pinboard server
+  pinboard open [--project p --page pg]   Open Pinboard (or a specific page) in browser
+
+Projects, Pages & Sections:
+  pinboard project list [--json]
+  pinboard project ensure [--project <name>] [--repo-path <path>] [--json]
+  pinboard page list [--project <p>] [--json]
+  pinboard page ensure --page <path> [--project <p>] [--parent <parent>] [--page-title <t>] [--json]
+  pinboard section ensure --page <path> --title <name> [--color <#hex>] [--project <p>] [--json]
+
+Uploading Visuals & Notes (auto-starts server):
+  pinboard upload <file...> --page <path> [options]
+    --project <name>          Project/repo name (auto-detected from git repo if omitted)
+    --page <slug-or-path>     Page or nested subpage path (e.g. "redesign/admin-panel")
+    --parent <parent-path>    Optional parent page path
+    --section <name>          Group inside a titled Figma-style section
+    --title <label>           Display title for the visual
+    --caption <text>          Caption shown below the image
+    --source-path <rel>       Repo-relative file path for reference
+    --badge <tag>             Badge pill (e.g. BEFORE, AFTER, DESKTOP, MOBILE, GIF)
+    --before <file>           Upload a side-by-side Before/After pair (pass After as positional file)
+    --slot <key>              Stable slot key — re-uploading adds v2/v3 onto the same card!
+    --replace <itemId>        Add a new revision onto an existing item ID
+    --revision-label <text>   Label for this revision (e.g. "Fixed spacing")
+    --layout <mode>           grid | row | column | compare (default: grid)
+    --auto-layout             Tidy entire page layout after upload
+    --author <name>           Actor name (default: "AI" or $PINBOARD_ACTOR)
+    --json                    Structured JSON output
+
+  pinboard batch --manifest <file.json | -> [--project <p>] [--page <pg>] [--json]
+    Upload a full organized review board (notes, sections, pairs, visuals) in one command.
+
+  pinboard note add --page <path> --title <t> --body <text> [--project <p>] [--section <s>] [--slot <k>] [--color <#hex>]
+
+Comments & Feedback Loop:
+  pinboard comments list [--page <slug> | --url <url>] [--project <p>] [--all] [--status open|resolved|all] [--json]
+  pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> --body <text> [--author <name>]
+  pinboard comments reply <commentId> --body <text> [--author <name>] [--resolve]
+  pinboard comments resolve <commentId> [--author <name>]
+  pinboard comments reopen <commentId> [--author <name>]
+  pinboard comments edit <commentId> --body <text> [--author <name>]
+  pinboard comments delete <commentId>
+
+History, Export & Skills:
+  pinboard history [--project <p>] [--page <pg>] [--limit 50] [--json]
+  pinboard export --page <path> [--project <p>] [--format markdown|json]
+  pinboard install-skills                 Install SKILL.md for Antigravity & Codex + global CLI link
+`);
+}
+
+interface BatchManifest {
+  project?: string;
+  repoPath?: string;
+  page?: string;
+  pageTitle?: string;
+  parent?: string;
+  pageDescription?: string;
+  author?: string;
+  autoLayout?: boolean;
+  notes?: Array<{
+    title: string;
+    body: string;
+    section?: string;
+    slotKey?: string;
+    color?: string;
+  }>;
+  sections?: Array<{
+    title: string;
+    description?: string;
+    color?: string;
+  }>;
+  items?: Array<{
+    file?: string;
+    beforeFile?: string;
+    afterFile?: string;
+    title: string;
+    caption?: string;
+    sourcePath?: string;
+    section?: string;
+    badge?: string;
+    slotKey?: string;
+    revisionLabel?: string;
+  }>;
+}
+
+async function uploadSingleFile(
+  config: PinboardConfig,
+  pageId: string,
+  filePath: string,
+  opts: {
+    title?: string;
+    caption?: string;
+    sourcePath?: string;
+    badge?: string;
+    pairGroup?: string;
+    slotKey?: string;
+    replaceItemId?: string;
+    sectionTitle?: string;
+    layout?: string;
+    revisionLabel?: string;
+    actor: string;
+    actorType: ActorType;
+  }
+): Promise<{ item: CanvasItem; created: boolean }> {
+  const abs = path.resolve(filePath);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`File not found: ${abs}`);
+  }
+  const buf = fs.readFileSync(abs);
+  const dataBase64 = buf.toString("base64");
+
+  return apiRequest<{ item: CanvasItem; created: boolean }>(
+    config,
+    `/api/pages/${encodeURIComponent(pageId)}/items/upload`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        dataBase64,
+        filename: path.basename(abs),
+        title: opts.title ?? (opts.slotKey || opts.replaceItemId ? undefined : path.basename(abs, path.extname(abs))),
+        caption: opts.caption ?? null,
+        sourcePath: opts.sourcePath ?? null,
+        badge: opts.badge ?? null,
+        pairGroup: opts.pairGroup ?? null,
+        slotKey: opts.slotKey ?? null,
+        replaceItemId: opts.replaceItemId ?? null,
+        sectionTitle: opts.sectionTitle ?? null,
+        layout: opts.layout || "grid",
+        revisionLabel: opts.revisionLabel ?? null,
+        actor: opts.actor,
+        actorType: opts.actorType,
+      }),
+    }
+  );
+}
+
+export async function main(argv: string[]): Promise<void> {
+  const { positionals, flags } = parseArgs(argv);
+  const asJson = getBool(flags, "json");
+  const config = getConfig({
+    port: getStr(flags, "port") ? Number(getStr(flags, "port")) : undefined,
+    homeDir: getStr(flags, "home"),
+  });
+
+  const cmd = positionals[0];
+  const sub = positionals[1];
+
+  if (!cmd || cmd === "help" || getBool(flags, "help")) {
+    printHelp();
+    return;
+  }
+
+  try {
+    // ---------- Server & Browser ----------
+    if (cmd === "status") {
+      const health = await checkHealth(config);
+      const url = getBaseUrl(config);
+      output(
+        asJson,
+        { running: !!health, url, health, homeDir: config.homeDir },
+        health
+          ? `Pinboard running at ${url} (pid ${health.pid}, data: ${health.homeDir})`
+          : `Pinboard is not running (expected ${url}). Run \`pinboard start\` or any upload command to auto-start.`
+      );
+      return;
+    }
+
+    if (cmd === "context") {
+      const ctx = detectRepoContext();
+      const binding = readWorktreeBinding(ctx);
+      const base = getBaseUrl(config);
+      const boundUrl = binding
+        ? `${base}/p/${encodeURIComponent(binding.project)}/${encodeURIComponent(binding.page)}`
+        : null;
+      const suggestedPage = binding?.page || (isFeatureBranch(ctx.branch) ? slugifyLocal(ctx.branch) : null);
+      output(
+        asJson,
+        {
+          repo: ctx.name,
+          projectSlug: ctx.slug,
+          repoPath: ctx.repoPath,
+          worktreePath: ctx.worktreePath,
+          branch: ctx.branch,
+          binding,
+          suggestedPage,
+          boundUrl,
+        },
+        [
+          `Repo:      ${ctx.name} (${ctx.slug})`,
+          `Worktree:  ${ctx.worktreePath}`,
+          `Branch:    ${ctx.branch || "(none)"}`,
+          `Bound:     ${binding ? `${binding.project} / ${binding.page} (${boundUrl})` : "(not bound yet)"}`,
+        ].join("\n")
+      );
+      return;
+    }
+
+    if (cmd === "start" || cmd === "ensure") {
+      const res = await ensureServerRunning(config);
+      output(
+        asJson,
+        res,
+        res.started
+          ? `Started Pinboard server at ${res.url} (pid ${res.health.pid})`
+          : `Pinboard already running at ${res.url} (pid ${res.health.pid})`
+      );
+      return;
+    }
+
+    if (cmd === "stop") {
+      const res = await stopServer(config);
+      output(
+        asJson,
+        res,
+        res.stopped ? `Stopped Pinboard server (pid ${res.pid})` : "Pinboard server was not running"
+      );
+      return;
+    }
+
+    if (cmd === "open") {
+      await ensureServerRunning(config);
+      let url = getBaseUrl(config);
+      if (getStr(flags, "project") || getStr(flags, "page")) {
+        const { project, page } = await ensureProjectAndPage(config, flags);
+        if (page) url = buildPageUrl(config, project, page);
+        else url = `${getBaseUrl(config)}/p/${encodeURIComponent(project.slug)}`;
+      }
+      const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+      const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+      spawn(opener, args, { detached: true, stdio: "ignore" }).unref();
+      output(asJson, { url }, `Opened ${url}`);
+      return;
+    }
+
+    if (cmd === "install-skills") {
+      const script = path.resolve(__dirname, "../scripts/install-skills.mjs");
+      execFileSync(process.execPath, [script], { stdio: "inherit" });
+      return;
+    }
+
+    // ---------- Projects ----------
+    if (cmd === "project" || cmd === "projects") {
+      if (sub === "list" || !sub) {
+        const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+        const lines = ws.projects.length
+          ? ws.projects.map(
+              (p) =>
+                `- ${p.name} (${p.slug}) — ${p.pages.length} page(s), ${p.openCommentCount ?? 0} open comment(s)`
+            )
+          : ["No projects yet."];
+        output(asJson, ws, lines.join("\n"));
+        return;
+      }
+      if (sub === "ensure" || sub === "create") {
+        const { project } = await ensureProjectAndPage(config, flags);
+        output(asJson, { project }, `Project ready: ${project.name} (${project.slug})`);
+        return;
+      }
+      throw new Error(`Unknown project subcommand: ${sub}`);
+    }
+
+    // ---------- Pages ----------
+    if (cmd === "page" || cmd === "pages") {
+      if (sub === "list" || !sub) {
+        const { project } = await ensureProjectAndPage(config, flags);
+        const res = await apiRequest<{ project: Project; pages: Page[] }>(
+          config,
+          `/api/projects/${encodeURIComponent(project.id)}/pages`
+        );
+        const lines = res.pages.length
+          ? res.pages.map(
+              (pg) =>
+                `- ${pg.path} ("${pg.title}") · ${pg.itemCount ?? 0} item(s) · ${
+                  pg.openCommentCount ?? 0
+                } open comment(s) · ${buildPageUrl(config, project, pg)}`
+            )
+          : [`No pages in ${project.name}.`];
+        output(asJson, res, lines.join("\n"));
+        return;
+      }
+      if (sub === "ensure" || sub === "create") {
+        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const url = buildPageUrl(config, project, page!);
+        output(asJson, { project, page, url }, `Page ready: ${url}`);
+        return;
+      }
+      if (sub === "auto-layout") {
+        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const { actor, actorType } = getActor(flags);
+        const detail = await apiRequest<PageDetail>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`,
+          {
+            method: "POST",
+            body: JSON.stringify({ actor, actorType }),
+          }
+        );
+        const url = buildPageUrl(config, project, page!);
+        output(asJson, { url, detail }, `Auto-laid out ${url}`);
+        return;
+      }
+      throw new Error(`Unknown page subcommand: ${sub}`);
+    }
+
+    // ---------- Sections ----------
+    if (cmd === "section" || cmd === "sections") {
+      if (sub === "ensure" || sub === "create") {
+        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const title = getStr(flags, "title") || positionals[2];
+        if (!title) throw new Error("Missing --title <section name>");
+        const { actor, actorType } = getActor(flags);
+        const { section } = await apiRequest<{ section: Section }>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/sections`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              title,
+              description: getStr(flags, "description") || null,
+              color: getStr(flags, "color"),
+              actor,
+              actorType,
+            }),
+          }
+        );
+        const url = buildPageUrl(config, project, page!);
+        output(asJson, { section, url }, `Section ready: "${section.title}" on ${url}`);
+        return;
+      }
+      throw new Error(`Unknown section subcommand: ${sub}`);
+    }
+
+    // ---------- Upload ----------
+    if (cmd === "upload") {
+      const files = positionals.slice(1);
+      const beforeFile = getStr(flags, "before");
+      if (files.length === 0) {
+        throw new Error("Provide one or more image file paths to upload (e.g. `pinboard upload ./shot.png --page review`)");
+      }
+
+      const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+      const { actor, actorType } = getActor(flags);
+      const sectionTitle = getStr(flags, "section");
+      const layout = getStr(flags, "layout") || (beforeFile ? "compare" : "grid");
+      const uploaded: CanvasItem[] = [];
+
+      if (beforeFile) {
+        // Side-by-side Before / After comparison pair!
+        const afterFile = files[0];
+        const baseTitle =
+          getStr(flags, "title") || path.basename(afterFile, path.extname(afterFile));
+        const slotBase = getStr(flags, "slot");
+        const pairGroup = slotBase || `pair_${crypto.randomBytes(4).toString("hex")}`;
+
+        const resBefore = await uploadSingleFile(config, page!.id, beforeFile, {
+          title: baseTitle,
+          caption: getStr(flags, "before-caption"),
+          sourcePath: getStr(flags, "source-path"),
+          badge: "BEFORE",
+          pairGroup,
+          slotKey: slotBase ? `${slotBase}--before` : undefined,
+          sectionTitle,
+          layout: "compare",
+          revisionLabel: getStr(flags, "revision-label"),
+          actor,
+          actorType,
+        });
+        const resAfter = await uploadSingleFile(config, page!.id, afterFile, {
+          title: baseTitle,
+          caption: getStr(flags, "caption"),
+          sourcePath: getStr(flags, "source-path"),
+          badge: "AFTER",
+          pairGroup,
+          slotKey: slotBase ? `${slotBase}--after` : undefined,
+          sectionTitle,
+          layout: "compare",
+          revisionLabel: getStr(flags, "revision-label"),
+          actor,
+          actorType,
+        });
+        uploaded.push(resBefore.item, resAfter.item);
+      } else {
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const res = await uploadSingleFile(config, page!.id, f, {
+            title: files.length === 1 ? getStr(flags, "title") : undefined,
+            caption: getStr(flags, "caption"),
+            sourcePath: getStr(flags, "source-path"),
+            badge: getStr(flags, "badge"),
+            slotKey: files.length === 1 ? getStr(flags, "slot") : undefined,
+            replaceItemId: files.length === 1 ? getStr(flags, "replace") : undefined,
+            sectionTitle,
+            layout,
+            revisionLabel: getStr(flags, "revision-label"),
+            actor,
+            actorType,
+          });
+          uploaded.push(res.item);
+        }
+      }
+
+      if (getBool(flags, "auto-layout") || beforeFile) {
+        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
+          method: "POST",
+          body: JSON.stringify({ actor, actorType }),
+        });
+      }
+
+      const url = buildPageUrl(
+        config,
+        project,
+        page!,
+        uploaded.length === 1 ? { item: uploaded[0].id } : undefined
+      );
+      output(
+        asJson,
+        { project, page, url, items: uploaded },
+        `Uploaded ${uploaded.length} visual(s) to "${page!.title}".\nOpen in browser: ${url}`
+      );
+      return;
+    }
+
+    // ---------- Batch Manifest Upload ----------
+    if (cmd === "batch") {
+      const manifestArg = getStr(flags, "manifest") || positionals[1];
+      if (!manifestArg) {
+        throw new Error("Provide --manifest <file.json> (or --manifest - for stdin)");
+      }
+      const rawText =
+        manifestArg === "-"
+          ? fs.readFileSync(0, "utf8")
+          : fs.readFileSync(path.resolve(manifestArg), "utf8");
+      const manifest = JSON.parse(rawText) as BatchManifest;
+      const baseDir = manifestArg === "-" ? process.cwd() : path.dirname(path.resolve(manifestArg));
+
+      const mergedFlags: ParsedArgs["flags"] = { ...flags };
+      if (!mergedFlags.project && manifest.project) mergedFlags.project = manifest.project;
+      if (!mergedFlags["repo-path"] && manifest.repoPath) mergedFlags["repo-path"] = manifest.repoPath;
+      if (!mergedFlags.page && manifest.page) mergedFlags.page = manifest.page;
+      if (!mergedFlags["page-title"] && manifest.pageTitle) mergedFlags["page-title"] = manifest.pageTitle;
+      if (!mergedFlags.parent && manifest.parent) mergedFlags.parent = manifest.parent;
+      if (!mergedFlags["page-description"] && manifest.pageDescription) {
+        mergedFlags["page-description"] = manifest.pageDescription;
+      }
+      if (!mergedFlags.author && manifest.author) mergedFlags.author = manifest.author;
+
+      const { project, page } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
+      const { actor, actorType } = getActor(mergedFlags);
+
+      // 1. Sections
+      for (const sec of manifest.sections || []) {
+        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: sec.title,
+            description: sec.description ?? null,
+            color: sec.color,
+            actor,
+            actorType,
+          }),
+        });
+      }
+
+      // 2. Notes
+      const createdItems: CanvasItem[] = [];
+      for (const note of manifest.notes || []) {
+        const res = await apiRequest<{ item: CanvasItem }>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              title: note.title,
+              body: note.body,
+              sectionTitle: note.section ?? null,
+              slotKey: note.slotKey ?? null,
+              color: note.color,
+              actor,
+              actorType,
+            }),
+          }
+        );
+        createdItems.push(res.item);
+      }
+
+      // 3. Visual items (single or before/after pairs)
+      for (const entry of manifest.items || []) {
+        if (entry.beforeFile && entry.afterFile) {
+          const pairGroup = entry.slotKey || `pair_${crypto.randomBytes(4).toString("hex")}`;
+          const bRes = await uploadSingleFile(
+            config,
+            page!.id,
+            path.resolve(baseDir, entry.beforeFile),
+            {
+              title: entry.title,
+              sourcePath: entry.sourcePath,
+              badge: "BEFORE",
+              pairGroup,
+              slotKey: entry.slotKey ? `${entry.slotKey}--before` : undefined,
+              sectionTitle: entry.section,
+              layout: "compare",
+              revisionLabel: entry.revisionLabel,
+              actor,
+              actorType,
+            }
+          );
+          const aRes = await uploadSingleFile(
+            config,
+            page!.id,
+            path.resolve(baseDir, entry.afterFile),
+            {
+              title: entry.title,
+              caption: entry.caption,
+              sourcePath: entry.sourcePath,
+              badge: "AFTER",
+              pairGroup,
+              slotKey: entry.slotKey ? `${entry.slotKey}--after` : undefined,
+              sectionTitle: entry.section,
+              layout: "compare",
+              revisionLabel: entry.revisionLabel,
+              actor,
+              actorType,
+            }
+          );
+          createdItems.push(bRes.item, aRes.item);
+        } else if (entry.file) {
+          const res = await uploadSingleFile(config, page!.id, path.resolve(baseDir, entry.file), {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            slotKey: entry.slotKey,
+            sectionTitle: entry.section,
+            revisionLabel: entry.revisionLabel,
+            actor,
+            actorType,
+          });
+          createdItems.push(res.item);
+        }
+      }
+
+      if (manifest.autoLayout !== false) {
+        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
+          method: "POST",
+          body: JSON.stringify({ actor, actorType }),
+        });
+      }
+
+      const url = buildPageUrl(config, project, page!);
+      output(
+        asJson,
+        { project, page, url, count: createdItems.length, items: createdItems },
+        `Published ${createdItems.length} item(s) to "${page!.title}".\nOpen in browser: ${url}`
+      );
+      return;
+    }
+
+    // ---------- Note ----------
+    if (cmd === "note" || cmd === "notes") {
+      if (sub === "add" || sub === "create" || !sub) {
+        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const { actor, actorType } = getActor(flags);
+        const title = getStr(flags, "title") || "Review Brief";
+        const body = getStr(flags, "body");
+        if (!body) throw new Error("Missing --body <markdown/text>");
+        const res = await apiRequest<{ item: CanvasItem }>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              title,
+              body,
+              sectionTitle: getStr(flags, "section") ?? null,
+              slotKey: getStr(flags, "slot") ?? null,
+              color: getStr(flags, "color"),
+              actor,
+              actorType,
+            }),
+          }
+        );
+        const url = buildPageUrl(config, project, page!);
+        output(asJson, { item: res.item, url }, `Added note "${title}" on ${url}`);
+        return;
+      }
+      throw new Error(`Unknown note subcommand: ${sub}`);
+    }
+
+    // ---------- Comments CRUD ----------
+    if (cmd === "comments" || cmd === "comment") {
+      if (sub === "list" || !sub) {
+        const status = getStr(flags, "status") || "open";
+        const urlFlag = getStr(flags, "url");
+        const urlParsed = urlFlag ? parsePinboardUrl(urlFlag) : {};
+        const explicitPage = getStr(flags, "page") || urlParsed.page;
+        const explicitProject = getStr(flags, "project") || urlParsed.project;
+        const allFlag = getBool(flags, "all");
+
+        // Determine scoped page: explicit --page/--url, OR this worktree's bound page, OR matching feature branch
+        let scopedFlags: ParsedArgs["flags"] | null = null;
+        if (explicitPage) {
+          scopedFlags = { ...flags, page: explicitPage };
+          if (explicitProject) scopedFlags.project = explicitProject;
+        } else if (!allFlag) {
+          const ctx = detectRepoContext();
+          const binding = readWorktreeBinding(ctx);
+          if (binding && (!explicitProject || slugifyLocal(explicitProject) === binding.project)) {
+            scopedFlags = { ...flags, project: binding.project, page: binding.page };
+          } else if (isFeatureBranch(ctx.branch) && (!explicitProject || slugifyLocal(explicitProject) === ctx.slug)) {
+            const branchSlug = slugifyLocal(ctx.branch);
+            const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+            const proj = ws.projects.find((p) => p.slug === ctx.slug || p.repoPath === ctx.repoPath);
+            const matchingPage = proj?.pages.find((pg) => pg.slug === branchSlug);
+            if (proj && matchingPage) {
+              scopedFlags = { ...flags, project: proj.slug, page: matchingPage.slug };
+            }
+          }
+        }
+
+        if (scopedFlags) {
+          const { project, page } = await ensureProjectAndPage(config, scopedFlags, {
+            requirePage: true,
+            bindWorktree: false,
+          });
+          const itemId = getStr(flags, "item");
+          const q = new URLSearchParams({ status });
+          if (itemId) q.set("itemId", itemId);
+          const res = await apiRequest<{ page: Page; comments: CommentThread[] }>(
+            config,
+            `/api/pages/${encodeURIComponent(page!.id)}/comments?${q.toString()}`
+          );
+          const url = buildPageUrl(config, project, page!);
+
+          const lines: string[] = [
+            `Comments on ${project.name} / ${page!.title} (${status}: ${res.comments.length})`,
+            `URL: ${url}`,
+            "",
+          ];
+          for (const c of res.comments) {
+            const loc = c.itemTitle
+              ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
+                  c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
+                }`
+              : `Canvas @ (${c.x}, ${c.y})`;
+            const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
+            lines.push(`#${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
+            lines.push(`  ${c.author}: ${c.body}`);
+            for (const r of c.replies) {
+              lines.push(`  ↳ ${r.author}: ${r.body}`);
+            }
+            lines.push("");
+          }
+          output(asJson, { project, page, url, comments: res.comments }, lines.join("\n").trimEnd());
+          return;
+        }
+
+        // Unscoped query (--all, or fresh thread with no worktree binding)
+        const q = new URLSearchParams({ status });
+        if (!allFlag) {
+          if (explicitProject) {
+            q.set("project", explicitProject);
+          } else {
+            const ctx = detectRepoContext();
+            const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+            const match = ws.projects.find((p) => p.slug === ctx.slug || p.repoPath === ctx.repoPath);
+            if (match) q.set("project", match.slug);
+          }
+        }
+        const res = await apiRequest<{
+          comments: Array<
+            CommentThread & {
+              projectSlug: string;
+              projectName: string;
+              pageSlug: string;
+              pagePath: string;
+              pageTitle: string;
+            }
+          >;
+        }>(config, `/api/comments?${q.toString()}`);
+
+        const enriched = res.comments.map((c) => ({
+          ...c,
+          url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${c.pagePath
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}?comment=${encodeURIComponent(c.id)}`,
+        }));
+
+        // Guard against stepping on another parallel thread's canvas when multiple pages have comments!
+        const distinctPages = new Map<
+          string,
+          { projectSlug: string; projectName: string; pageSlug: string; pageTitle: string; count: number; url: string }
+        >();
+        for (const c of enriched) {
+          const key = `${c.projectSlug}/${c.pageSlug}`;
+          const existing = distinctPages.get(key);
+          if (existing) existing.count++;
+          else {
+            distinctPages.set(key, {
+              projectSlug: c.projectSlug,
+              projectName: c.projectName,
+              pageSlug: c.pageSlug,
+              pageTitle: c.pageTitle,
+              count: 1,
+              url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${encodeURIComponent(c.pageSlug)}`,
+            });
+          }
+        }
+
+        if (!allFlag && distinctPages.size > 1) {
+          const pagesSummary = Array.from(distinctPages.values());
+          const msg =
+            "Multiple pages have matching comments and this worktree is not bound to a specific page. Pass --page <slug> (or --url <url>, or --all) to avoid mixing canvases.";
+          const lines = [
+            msg,
+            "",
+            ...pagesSummary.map(
+              (p) => `- ${p.projectName} / ${p.pageTitle} (--project ${p.projectSlug} --page ${p.pageSlug}): ${p.count} comment(s) — ${p.url}`
+            ),
+          ];
+          output(asJson, { ambiguous: true, message: msg, pages: pagesSummary, comments: [] }, lines.join("\n"));
+          return;
+        }
+
+        const lines: string[] = [`Comments (${status}: ${enriched.length})`, ""];
+        for (const c of enriched) {
+          const loc = c.itemTitle
+            ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
+                c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
+              }`
+            : `Canvas @ (${c.x}, ${c.y})`;
+          const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
+          lines.push(`[${c.projectName} / ${c.pageTitle}] #${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
+          lines.push(`  ${c.author}: ${c.body}`);
+          for (const r of c.replies) {
+            lines.push(`  ↳ ${r.author}: ${r.body}`);
+          }
+          lines.push(`  ${c.url}`);
+          lines.push("");
+        }
+        output(asJson, { comments: enriched }, lines.join("\n").trimEnd());
+        return;
+      }
+
+      if (sub === "add" || sub === "create") {
+        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const body = getStr(flags, "body");
+        if (!body) throw new Error("Missing --body <text>");
+        const x = Number(getStr(flags, "x") ?? 50);
+        const y = Number(getStr(flags, "y") ?? 50);
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ comment: CommentThread }>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/comments`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              itemId: getStr(flags, "item") ?? null,
+              x,
+              y,
+              body,
+              author: actor,
+              authorType: actorType,
+            }),
+          }
+        );
+        const url = buildPageUrl(config, project, page!, { comment: res.comment.id });
+        output(asJson, { comment: res.comment, url }, `Created comment #${res.comment.number} (${res.comment.id})\n${url}`);
+        return;
+      }
+
+      if (sub === "reply") {
+        const commentId = positionals[2] || getStr(flags, "id");
+        const body = getStr(flags, "body");
+        if (!commentId) throw new Error("Provide comment ID: `pinboard comments reply <commentId> --body \"...\"`");
+        if (!body) throw new Error("Missing --body <text>");
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ comment: CommentThread }>(
+          config,
+          `/api/comments/${encodeURIComponent(commentId)}/replies`,
+          {
+            method: "POST",
+            body: JSON.stringify({ body, author: actor, authorType: actorType }),
+          }
+        );
+        let finalComment = res.comment;
+        if (getBool(flags, "resolve")) {
+          const resolved = await apiRequest<{ comment: CommentThread }>(
+            config,
+            `/api/comments/${encodeURIComponent(commentId)}`,
+            {
+              method: "PATCH",
+              body: JSON.stringify({ status: "resolved", actor, actorType }),
+            }
+          );
+          finalComment = resolved.comment;
+        }
+        output(
+          asJson,
+          { comment: finalComment },
+          `Replied to comment #${finalComment.number} (${finalComment.id})${
+            finalComment.status === "resolved" ? " and marked resolved" : ""
+          }`
+        );
+        return;
+      }
+
+      if (sub === "resolve" || sub === "reopen") {
+        const commentId = positionals[2] || getStr(flags, "id");
+        if (!commentId) throw new Error(`Provide comment ID: \`pinboard comments ${sub} <commentId>\``);
+        const { actor, actorType } = getActor(flags);
+        const status = sub === "resolve" ? "resolved" : "open";
+        const res = await apiRequest<{ comment: CommentThread }>(
+          config,
+          `/api/comments/${encodeURIComponent(commentId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ status, actor, actorType }),
+          }
+        );
+        output(
+          asJson,
+          res,
+          `${sub === "resolve" ? "Resolved" : "Reopened"} comment #${res.comment.number} (${res.comment.id})`
+        );
+        return;
+      }
+
+      if (sub === "edit") {
+        const commentId = positionals[2] || getStr(flags, "id");
+        const body = getStr(flags, "body");
+        if (!commentId || !body) {
+          throw new Error("Usage: `pinboard comments edit <commentId> --body \"...\"`");
+        }
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ comment: CommentThread }>(
+          config,
+          `/api/comments/${encodeURIComponent(commentId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ body, actor, actorType }),
+          }
+        );
+        output(asJson, res, `Updated comment #${res.comment.number} (${res.comment.id})`);
+        return;
+      }
+
+      if (sub === "delete") {
+        const commentId = positionals[2] || getStr(flags, "id");
+        if (!commentId) throw new Error("Provide comment ID: `pinboard comments delete <commentId>`");
+        const res = await apiRequest<{ ok: boolean }>(
+          config,
+          `/api/comments/${encodeURIComponent(commentId)}`,
+          { method: "DELETE" }
+        );
+        output(asJson, res, `Deleted comment ${commentId}`);
+        return;
+      }
+
+      throw new Error(`Unknown comments subcommand: ${sub}`);
+    }
+
+    // ---------- History ----------
+    if (cmd === "history") {
+      const limit = getStr(flags, "limit") || "50";
+      const q = new URLSearchParams({ limit });
+      if (getStr(flags, "page")) {
+        const { page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        q.set("pageId", page!.id);
+      } else if (getStr(flags, "project")) {
+        const { project } = await ensureProjectAndPage(config, flags);
+        q.set("projectId", project.id);
+      }
+      const res = await apiRequest<{ events: HistoryEvent[] }>(config, `/api/history?${q.toString()}`);
+      const lines = res.events.map(
+        (ev) => `[${ev.createdAt}] (${ev.actor}/${ev.actorType}) ${ev.summary}`
+      );
+      output(asJson, res, lines.length ? lines.join("\n") : "No history events.");
+      return;
+    }
+
+    // ---------- Export ----------
+    if (cmd === "export") {
+      const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+      const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+      const url = buildPageUrl(config, project, page!);
+      const fmt = getStr(flags, "format") || (asJson ? "json" : "markdown");
+      if (fmt === "json") {
+        console.log(JSON.stringify({ url, ...detail }, null, 2));
+        return;
+      }
+      const lines = [
+        `# ${project.name} — ${page!.title}`,
+        `URL: ${url}`,
+        "",
+        `## Visuals (${detail.items.length})`,
+        ...detail.items.map((i) => `- **${i.title}**${i.badge ? ` [${i.badge}]` : ""}${i.sourcePath ? ` (\`${i.sourcePath}\`)` : ""}`),
+        "",
+        `## Comments (${detail.comments.length})`,
+        ...detail.comments.flatMap((c) => [
+          `- **#${c.number} [${c.status}]** ${c.itemTitle || "Canvas"} @ ${c.x}%, ${c.y}% — ${c.author}: ${c.body}`,
+          ...c.replies.map((r) => `  - ${r.author}: ${r.body}`),
+        ]),
+      ];
+      console.log(lines.join("\n"));
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Run \`pinboard --help\` for usage.`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (asJson) {
+      console.error(JSON.stringify({ error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exitCode = 1;
+  }
+}

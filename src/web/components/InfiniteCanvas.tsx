@@ -1,0 +1,1020 @@
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
+import type { CanvasItem, CommentThread, Section } from "../../shared/types.js";
+import type { DraftPin } from "./CommentPopover.js";
+
+export type CanvasTool = "comment" | "select" | "hand";
+
+export interface Camera {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export interface InfiniteCanvasHandle {
+  fitAll: () => void;
+  focusComment: (comment: CommentThread) => void;
+  focusItem: (item: CanvasItem) => void;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  resetZoom: () => void;
+}
+
+interface InfiniteCanvasProps {
+  pageId: string;
+  sections: Section[];
+  items: CanvasItem[];
+  comments: CommentThread[];
+  tool: CanvasTool;
+  hidePins: boolean;
+  showResolvedPins: boolean;
+  activeCommentId: string | null;
+  draftPin: DraftPin | null;
+  onSelectComment: (comment: CommentThread | null, screenAnchor?: { x: number; y: number }) => void;
+  onDraftPin: (draft: DraftPin | null) => void;
+  onMoveComment: (commentId: string, x: number, y: number) => void;
+  onMoveItem: (itemId: string, x: number, y: number) => void;
+  onMoveSection: (sectionId: string, x: number, y: number, dx: number, dy: number) => void;
+  onSwitchRevision: (itemId: string, revisionId: string) => void;
+  onDeleteItem: (itemId: string) => void;
+  onUploadRevision: (item: CanvasItem) => void;
+  onDropFiles: (files: File[], worldPos: { x: number; y: number }) => void;
+  onOpenLightbox: (src: string, caption: string) => void;
+  onAnchorChange: (anchor: { x: number; y: number } | null) => void;
+}
+
+const MIN_ZOOM = 0.08;
+const MAX_ZOOM = 6;
+const CARD_HEADER_OFFSET = 32; // visual offset from card top to image frame top
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function formatKb(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasProps>(
+  (
+    {
+      pageId,
+      sections,
+      items,
+      comments,
+      tool,
+      hidePins,
+      showResolvedPins,
+      activeCommentId,
+      draftPin,
+      onSelectComment,
+      onDraftPin,
+      onMoveComment,
+      onMoveItem,
+      onMoveSection,
+      onSwitchRevision,
+      onDeleteItem,
+      onUploadRevision,
+      onDropFiles,
+      onOpenLightbox,
+      onAnchorChange,
+    },
+    ref
+  ) => {
+    const stageRef = useRef<HTMLDivElement | null>(null);
+    const [cam, setCam] = useState<Camera>({ x: 60, y: 60, zoom: 0.85 });
+    const camRef = useRef(cam);
+    camRef.current = cam;
+
+    const [stageSize, setStageSize] = useState({ w: 1200, h: 800 });
+    const [spacePressed, setSpacePressed] = useState(false);
+    const [isPanning, setIsPanning] = useState(false);
+    const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+    const [dragOver, setDragOver] = useState(false);
+
+    // Local transient offsets during drag for zero-lag 60fps interaction
+    const [itemDrag, setItemDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
+    const [sectionDrag, setSectionDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
+    const [pinDrag, setPinDrag] = useState<{ id: string; x: number; y: number } | null>(null);
+
+    const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+
+    // Track stage size
+    useEffect(() => {
+      const el = stageRef.current;
+      if (!el) return;
+      const update = () => setStageSize({ w: el.clientWidth, h: el.clientHeight });
+      update();
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
+    // Track Spacebar for Figma-style temporary hand pan
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.code === "Space" && !(e.target as HTMLElement)?.matches("input,textarea,select")) {
+          e.preventDefault();
+          setSpacePressed(true);
+        }
+      };
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.code === "Space") setSpacePressed(false);
+      };
+      window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("keyup", onKeyUp);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("keyup", onKeyUp);
+      };
+    }, []);
+
+    const computeBounds = useCallback(() => {
+      const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+      for (const s of sections) boxes.push({ x: s.x, y: s.y, w: s.width, h: s.height });
+      for (const it of items) {
+        boxes.push({ x: it.x, y: it.y, w: it.width, h: it.height + 64 });
+      }
+      if (boxes.length === 0) return null;
+      const minX = Math.min(...boxes.map((b) => b.x));
+      const minY = Math.min(...boxes.map((b) => b.y));
+      const maxX = Math.max(...boxes.map((b) => b.x + b.w));
+      const maxY = Math.max(...boxes.map((b) => b.y + b.h));
+      return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+    }, [sections, items]);
+
+    const fitAll = useCallback(() => {
+      const el = stageRef.current;
+      const w = el?.clientWidth || stageSize.w;
+      const h = el?.clientHeight || stageSize.h;
+      const bounds = computeBounds();
+      if (!bounds) {
+        setCam({ x: 80, y: 80, zoom: 1 });
+        return;
+      }
+      const pad = 72;
+      const zoom = clamp(
+        Math.min((w - pad * 2) / Math.max(1, bounds.width), (h - pad * 2) / Math.max(1, bounds.height), 1.1),
+        MIN_ZOOM,
+        MAX_ZOOM
+      );
+      const x = (w - bounds.width * zoom) / 2 - bounds.minX * zoom;
+      const y = (h - bounds.height * zoom) / 2 - bounds.minY * zoom;
+      setCam({ x, y, zoom });
+    }, [computeBounds, stageSize.w, stageSize.h]);
+
+    // Auto-fit when switching to a new page with content
+    const lastFittedPageRef = useRef<string | null>(null);
+    useEffect(() => {
+      if (pageId && pageId !== lastFittedPageRef.current && (items.length > 0 || sections.length > 0)) {
+        lastFittedPageRef.current = pageId;
+        fitAll();
+      }
+    }, [pageId, items.length, sections.length, fitAll]);
+
+    const getCommentWorldPos = useCallback(
+      (c: CommentThread): { wx: number; wy: number } => {
+        if (c.itemId) {
+          const it = itemMap.get(c.itemId);
+          if (it) {
+            const dx =
+              (itemDrag?.id === it.id ? itemDrag.dx : 0) +
+              (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dx : 0);
+            const dy =
+              (itemDrag?.id === it.id ? itemDrag.dy : 0) +
+              (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
+            const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
+            const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+            return {
+              wx: it.x + dx + (px / 100) * it.width,
+              wy: it.y + dy + CARD_HEADER_OFFSET + (py / 100) * it.height,
+            };
+          }
+        }
+        return { wx: c.x, wy: c.y };
+      },
+      [itemMap, itemDrag, sectionDrag, pinDrag]
+    );
+
+    const worldToScreen = useCallback((wx: number, wy: number, camera = camRef.current) => {
+      const rect = stageRef.current?.getBoundingClientRect();
+      return {
+        x: (rect?.left || 0) + wx * camera.zoom + camera.x,
+        y: (rect?.top || 0) + wy * camera.zoom + camera.y,
+      };
+    }, []);
+
+    // Keep popover anchor synced as user pans/zooms
+    useEffect(() => {
+      if (!activeCommentId) return;
+      const c = comments.find((x) => x.id === activeCommentId);
+      if (!c) return;
+      const { wx, wy } = getCommentWorldPos(c);
+      onAnchorChange(worldToScreen(wx, wy, cam));
+    }, [activeCommentId, comments, cam, getCommentWorldPos, worldToScreen, onAnchorChange]);
+
+    const focusComment = useCallback(
+      (c: CommentThread) => {
+        const el = stageRef.current;
+        const w = el?.clientWidth || stageSize.w;
+        const h = el?.clientHeight || stageSize.h;
+        const { wx, wy } = getCommentWorldPos(c);
+        const targetZoom = clamp(Math.max(camRef.current.zoom, 0.95), 0.75, 1.5);
+        const nextCam: Camera = {
+          zoom: targetZoom,
+          x: w * 0.44 - wx * targetZoom,
+          y: h * 0.48 - wy * targetZoom,
+        };
+        setCam(nextCam);
+        const rect = el?.getBoundingClientRect();
+        onSelectComment(c, {
+          x: (rect?.left || 0) + wx * nextCam.zoom + nextCam.x,
+          y: (rect?.top || 0) + wy * nextCam.zoom + nextCam.y,
+        });
+      },
+      [getCommentWorldPos, stageSize.w, stageSize.h, onSelectComment]
+    );
+
+    const focusItem = useCallback(
+      (it: CanvasItem) => {
+        const el = stageRef.current;
+        const w = el?.clientWidth || stageSize.w;
+        const h = el?.clientHeight || stageSize.h;
+        const pad = 100;
+        const zoom = clamp(
+          Math.min((w - pad * 2) / Math.max(1, it.width), (h - pad * 2) / Math.max(1, it.height + 64), 1.4),
+          0.25,
+          2.0
+        );
+        setCam({
+          zoom,
+          x: (w - it.width * zoom) / 2 - it.x * zoom,
+          y: (h - (it.height + 64) * zoom) / 2 - it.y * zoom,
+        });
+        setSelectedItemId(it.id);
+      },
+      [stageSize.w, stageSize.h]
+    );
+
+    const zoomAroundCenter = useCallback((factor: number) => {
+      const el = stageRef.current;
+      const cx = (el?.clientWidth || 1000) / 2;
+      const cy = (el?.clientHeight || 700) / 2;
+      setCam((prev) => {
+        const nextZoom = clamp(prev.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+        const wx = (cx - prev.x) / prev.zoom;
+        const wy = (cy - prev.y) / prev.zoom;
+        return {
+          zoom: nextZoom,
+          x: cx - wx * nextZoom,
+          y: cy - wy * nextZoom,
+        };
+      });
+    }, []);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        fitAll,
+        focusComment,
+        focusItem,
+        zoomIn: () => zoomAroundCenter(1.25),
+        zoomOut: () => zoomAroundCenter(0.8),
+        resetZoom: () => {
+          const el = stageRef.current;
+          const cx = (el?.clientWidth || 1000) / 2;
+          const cy = (el?.clientHeight || 700) / 2;
+          setCam((prev) => {
+            const wx = (cx - prev.x) / prev.zoom;
+            const wy = (cy - prev.y) / prev.zoom;
+            return { zoom: 1, x: cx - wx, y: cy - wy };
+          });
+        },
+      }),
+      [fitAll, focusComment, focusItem, zoomAroundCenter]
+    );
+
+    // Non-passive wheel handler for smooth Figma trackpad pan + pinch zoom
+    useEffect(() => {
+      const el = stageRef.current;
+      if (!el) return;
+      const onWheel = (e: WheelEvent) => {
+        e.preventDefault();
+        const rect = el.getBoundingClientRect();
+        const lx = e.clientX - rect.left;
+        const ly = e.clientY - rect.top;
+
+        if (e.ctrlKey || e.metaKey) {
+          // Trackpad pinch or Cmd/Ctrl + wheel zoom around cursor
+          const factor = Math.exp(-e.deltaY * 0.008);
+          setCam((prev) => {
+            const nextZoom = clamp(prev.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+            const wx = (lx - prev.x) / prev.zoom;
+            const wy = (ly - prev.y) / prev.zoom;
+            return {
+              zoom: nextZoom,
+              x: lx - wx * nextZoom,
+              y: ly - wy * nextZoom,
+            };
+          });
+        } else {
+          // Smooth two-finger pan
+          setCam((prev) => ({
+            ...prev,
+            x: prev.x - e.deltaX,
+            y: prev.y - e.deltaY,
+          }));
+        }
+      };
+
+      el.addEventListener("wheel", onWheel, { passive: false });
+      return () => el.removeEventListener("wheel", onWheel);
+    }, []);
+
+    // Pan gesture on canvas background / middle mouse / Space+drag / Hand tool
+    const startPan = (e: React.PointerEvent) => {
+      e.preventDefault();
+      setIsPanning(true);
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origX = camRef.current.x;
+      const origY = camRef.current.y;
+
+      const onMove = (ev: PointerEvent) => {
+        setCam((prev) => ({
+          ...prev,
+          x: origX + (ev.clientX - startX),
+          y: origY + (ev.clientY - startY),
+        }));
+      };
+      const onUp = () => {
+        setIsPanning(false);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+
+    const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      // Middle click or Space or Hand tool -> pan
+      if (e.button === 1 || spacePressed || tool === "hand") {
+        startPan(e);
+        return;
+      }
+      if (e.button !== 0) return;
+
+      // Left click on empty background: drag to pan, or click to clear selection
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origX = camRef.current.x;
+      const origY = camRef.current.y;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+        moved = true;
+        setIsPanning(true);
+        setCam((prev) => ({
+          ...prev,
+          x: origX + (ev.clientX - startX),
+          y: origY + (ev.clientY - startY),
+        }));
+      };
+      const onUp = (ev: PointerEvent) => {
+        setIsPanning(false);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (!moved) {
+          setSelectedItemId(null);
+          if (activeCommentId || draftPin) {
+            onSelectComment(null);
+            onDraftPin(null);
+          } else if (tool === "comment" && ev.altKey) {
+            // Alt+click on blank canvas drops a free canvas pin
+            const rect = stageRef.current!.getBoundingClientRect();
+            const wx = (ev.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
+            const wy = (ev.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
+            onDraftPin({
+              itemId: null,
+              revisionId: null,
+              x: wx,
+              y: wy,
+              screenX: ev.clientX,
+              screenY: ev.clientY,
+            });
+          }
+        }
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+
+    const startItemDrag = (e: React.PointerEvent, item: CanvasItem) => {
+      if (e.button !== 0 || spacePressed || tool === "hand") return;
+      e.stopPropagation();
+      setSelectedItemId(item.id);
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = (ev.clientX - startX) / camRef.current.zoom;
+        const dy = (ev.clientY - startY) / camRef.current.zoom;
+        if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+        moved = true;
+        setItemDrag({ id: item.id, dx, dy });
+      };
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (moved) {
+          const dx = (ev.clientX - startX) / camRef.current.zoom;
+          const dy = (ev.clientY - startY) / camRef.current.zoom;
+          setItemDrag(null);
+          onMoveItem(item.id, Math.round(item.x + dx), Math.round(item.y + dy));
+        }
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+
+    const startSectionDrag = (e: React.PointerEvent, sec: Section) => {
+      if (e.button !== 0 || spacePressed || tool === "hand") return;
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = (ev.clientX - startX) / camRef.current.zoom;
+        const dy = (ev.clientY - startY) / camRef.current.zoom;
+        if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+        moved = true;
+        setSectionDrag({ id: sec.id, dx, dy });
+      };
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (moved) {
+          const dx = Math.round((ev.clientX - startX) / camRef.current.zoom);
+          const dy = Math.round((ev.clientY - startY) / camRef.current.zoom);
+          setSectionDrag(null);
+          onMoveSection(sec.id, Math.round(sec.x + dx), Math.round(sec.y + dy), dx, dy);
+        }
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+
+    const handleImageClick = (e: React.MouseEvent<HTMLDivElement>, item: CanvasItem, revUrl: string) => {
+      if (spacePressed || tool === "hand") return;
+      e.stopPropagation();
+      if (tool === "select") {
+        setSelectedItemId(item.id);
+        return;
+      }
+      // Comment mode -> drop pin at normalized 0..100% coordinates
+      const rect = e.currentTarget.getBoundingClientRect();
+      const x = clamp(((e.clientX - rect.left) / rect.width) * 100, 0.5, 99.5);
+      const y = clamp(((e.clientY - rect.top) / rect.height) * 100, 0.5, 99.5);
+      onSelectComment(null);
+      onDraftPin({
+        itemId: item.id,
+        revisionId: item.currentRevisionId,
+        x: Number(x.toFixed(2)),
+        y: Number(y.toFixed(2)),
+        screenX: e.clientX,
+        screenY: e.clientY,
+      });
+    };
+
+    const startPinInteraction = (
+      e: React.PointerEvent,
+      c: CommentThread,
+      frameEl: HTMLElement | null
+    ) => {
+      if (e.button !== 0 || spacePressed || tool === "hand") return;
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+        moved = true;
+        if (c.itemId && frameEl) {
+          const rect = frameEl.getBoundingClientRect();
+          const nx = clamp(((ev.clientX - rect.left) / rect.width) * 100, 0.5, 99.5);
+          const ny = clamp(((ev.clientY - rect.top) / rect.height) * 100, 0.5, 99.5);
+          setPinDrag({ id: c.id, x: Number(nx.toFixed(2)), y: Number(ny.toFixed(2)) });
+        } else if (stageRef.current) {
+          const rect = stageRef.current.getBoundingClientRect();
+          const wx = (ev.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
+          const wy = (ev.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
+          setPinDrag({ id: c.id, x: Math.round(wx), y: Math.round(wy) });
+        }
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (moved) {
+          setPinDrag((current) => {
+            if (current && current.id === c.id) {
+              onMoveComment(c.id, current.x, current.y);
+            }
+            return null;
+          });
+        } else {
+          onDraftPin(null);
+          if (activeCommentId === c.id) {
+            onSelectComment(null);
+          } else {
+            onSelectComment(c, { x: ev.clientX, y: ev.clientY });
+          }
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+
+    // Visible comments
+    const visibleComments = useMemo(
+      () =>
+        hidePins
+          ? []
+          : comments.filter((c) => showResolvedPins || c.status !== "resolved" || c.id === activeCommentId),
+      [comments, hidePins, showResolvedPins, activeCommentId]
+    );
+
+    const commentsByItem = useMemo(() => {
+      const m = new Map<string, CommentThread[]>();
+      for (const c of visibleComments) {
+        if (!c.itemId) continue;
+        const list = m.get(c.itemId) || [];
+        list.push(c);
+        m.set(c.itemId, list);
+      }
+      return m;
+    }, [visibleComments]);
+
+    const freeComments = useMemo(
+      () => visibleComments.filter((c) => !c.itemId),
+      [visibleComments]
+    );
+
+    // Grid dot pattern scales cleanly with zoom
+    const gridStep = Math.max(12, 24 * cam.zoom);
+    const pinScale = 1 / cam.zoom;
+
+    // Minimap geometry
+    const minimapData = useMemo(() => {
+      const bounds = computeBounds();
+      const vpMinX = -cam.x / cam.zoom;
+      const vpMinY = -cam.y / cam.zoom;
+      const vpW = stageSize.w / cam.zoom;
+      const vpH = stageSize.h / cam.zoom;
+
+      const minX = Math.min(bounds ? bounds.minX - 200 : -400, vpMinX);
+      const minY = Math.min(bounds ? bounds.minY - 200 : -300, vpMinY);
+      const maxX = Math.max(bounds ? bounds.maxX + 200 : 1400, vpMinX + vpW);
+      const maxY = Math.max(bounds ? bounds.maxY + 200 : 1000, vpMinY + vpH);
+      const w = Math.max(1, maxX - minX);
+      const h = Math.max(1, maxY - minY);
+
+      return { minX, minY, w, h, vpMinX, vpMinY, vpW, vpH };
+    }, [computeBounds, cam, stageSize]);
+
+    const handleMinimapClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const rx = (e.clientX - rect.left) / rect.width;
+      const ry = (e.clientY - rect.top) / rect.height;
+      const targetWx = minimapData.minX + rx * minimapData.w;
+      const targetWy = minimapData.minY + ry * minimapData.h;
+      setCam((prev) => ({
+        ...prev,
+        x: stageSize.w / 2 - targetWx * prev.zoom,
+        y: stageSize.h / 2 - targetWy * prev.zoom,
+      }));
+    };
+
+    const stageClass = [
+      "canvas-stage",
+      tool === "comment" && !spacePressed ? "tool-comment" : "",
+      tool === "hand" || spacePressed ? "tool-hand" : "",
+      isPanning ? "panning-active" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    return (
+      <div
+        ref={stageRef}
+        className={stageClass}
+        style={{
+          backgroundImage: `radial-gradient(circle, var(--canvas-dot) 1.15px, transparent 1.15px)`,
+          backgroundSize: `${gridStep}px ${gridStep}px`,
+          backgroundPosition: `${cam.x % gridStep}px ${cam.y % gridStep}px`,
+        }}
+        onPointerDown={handleStagePointerDown}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (e.dataTransfer.types.includes("Files")) setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+          if (files.length === 0) return;
+          const rect = stageRef.current!.getBoundingClientRect();
+          const wx = (e.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
+          const wy = (e.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
+          onDropFiles(files, { x: Math.round(wx), y: Math.round(wy) });
+        }}
+      >
+        {/* World Layer */}
+        <div
+          className="canvas-world"
+          style={{
+            transform: `translate3d(${cam.x}px, ${cam.y}px, 0) scale(${cam.zoom})`,
+          }}
+        >
+          {/* Sections */}
+          {sections.map((sec) => {
+            const sdx = sectionDrag?.id === sec.id ? sectionDrag.dx : 0;
+            const sdy = sectionDrag?.id === sec.id ? sectionDrag.dy : 0;
+            return (
+              <div
+                key={sec.id}
+                className="canvas-section"
+                style={{
+                  left: sec.x + sdx,
+                  top: sec.y + sdy,
+                  width: sec.width,
+                  height: sec.height,
+                  borderColor: `${sec.color}44`,
+                  background: `${sec.color}0a`,
+                }}
+              >
+                <div
+                  className="section-header"
+                  onPointerDown={(e) => startSectionDrag(e, sec)}
+                  title="Drag section header to move section and its items"
+                >
+                  <span className="section-pill" style={{ background: sec.color }}>
+                    {sec.title}
+                  </span>
+                  {sec.description && <span className="section-desc">{sec.description}</span>}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Items (Images & Notes) */}
+          {items.map((item) => {
+            const dx =
+              (itemDrag?.id === item.id ? itemDrag.dx : 0) +
+              (sectionDrag && item.sectionId === sectionDrag.id ? sectionDrag.dx : 0);
+            const dy =
+              (itemDrag?.id === item.id ? itemDrag.dy : 0) +
+              (sectionDrag && item.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
+
+            if (item.kind === "note") {
+              return (
+                <div
+                  key={item.id}
+                  className="note-card"
+                  style={{
+                    left: item.x + dx,
+                    top: item.y + dy,
+                    width: item.width,
+                    minHeight: item.height,
+                    background: item.noteColor || "#FEF9C3",
+                  }}
+                  onPointerDown={(e) => startItemDrag(e, item)}
+                >
+                  <div className="note-header">
+                    <span className="note-title">{item.title}</span>
+                    <button
+                      className="mini-icon-btn"
+                      title="Delete note"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (confirm(`Delete note "${item.title}"?`)) onDeleteItem(item.id);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                  <div className="note-body" onPointerDown={(e) => e.stopPropagation()}>
+                    {item.noteBody}
+                  </div>
+                </div>
+              );
+            }
+
+            const activeRev =
+              item.revisions.find((r) => r.id === item.currentRevisionId) ||
+              item.revisions[item.revisions.length - 1];
+            const itemComments = commentsByItem.get(item.id) || [];
+            const badgeClass =
+              item.badge?.toLowerCase() === "before"
+                ? "before"
+                : item.badge?.toLowerCase() === "after"
+                  ? "after"
+                  : "";
+
+            return (
+              <div
+                key={item.id}
+                className={`canvas-card ${selectedItemId === item.id ? "selected" : ""}`}
+                style={{
+                  left: item.x + dx,
+                  top: item.y + dy,
+                  width: item.width,
+                }}
+              >
+                <div
+                  className="card-header"
+                  onPointerDown={(e) => startItemDrag(e, item)}
+                  title="Drag to move on canvas"
+                >
+                  <div className="card-title-row">
+                    {item.badge && <span className={`card-badge ${badgeClass}`}>{item.badge}</span>}
+                    <span className="card-title" title={item.title}>
+                      {item.title}
+                    </span>
+                  </div>
+                  <div className="card-meta" onPointerDown={(e) => e.stopPropagation()}>
+                    {item.revisions.length > 1 && activeRev && (
+                      <select
+                        className="rev-select"
+                        value={activeRev.id}
+                        title="Switch visual revision"
+                        onChange={(e) => onSwitchRevision(item.id, e.target.value)}
+                      >
+                        {item.revisions.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            v{r.version}
+                            {r.label ? ` · ${r.label}` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {activeRev && (
+                      <span>
+                        {activeRev.naturalWidth}×{activeRev.naturalHeight} · {formatKb(activeRev.byteSize)}
+                      </span>
+                    )}
+                    <div className="card-actions">
+                      {activeRev && (
+                        <button
+                          className="card-action-btn"
+                          title="Inspect full size"
+                          onClick={() => onOpenLightbox(activeRev.assetUrl, item.title)}
+                        >
+                          <Maximize2 size={12} />
+                        </button>
+                      )}
+                      <button
+                        className="card-action-btn"
+                        title="Upload new revision (v2+)"
+                        onClick={() => onUploadRevision(item)}
+                      >
+                        <Upload size={12} />
+                      </button>
+                      <button
+                        className="card-action-btn"
+                        title="Delete item"
+                        onClick={() => {
+                          if (confirm(`Delete "${item.title}" and its comments?`)) onDeleteItem(item.id);
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="card-frame"
+                  style={{ width: item.width, height: item.height }}
+                  onPointerDown={(e) => {
+                    if (tool === "select") startItemDrag(e, item);
+                  }}
+                  onClick={(e) => activeRev && handleImageClick(e, item, activeRev.assetUrl)}
+                >
+                  <div className="card-image-clip">
+                    {activeRev && <img src={activeRev.assetUrl} alt={item.title} draggable={false} />}
+                  </div>
+
+                  {/* Pins anchored to this item */}
+                  {itemComments.map((c) => {
+                    const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
+                    const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+                    return (
+                      <div
+                        key={c.id}
+                        className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
+                          c.authorType === "ai" ? "ai" : ""
+                        } ${c.id === activeCommentId ? "active" : ""}`}
+                        style={{
+                          left: `${px}%`,
+                          top: `${py}%`,
+                          transform: `translate(0, -100%) scale(${pinScale})`,
+                        }}
+                        title={`#${c.number} (${c.author}): ${c.body}`}
+                        onPointerDown={(e) =>
+                          startPinInteraction(e, c, e.currentTarget.parentElement)
+                        }
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {c.number}
+                        {c.replies.length > 0 && (
+                          <span className="pin-reply-dot">{c.replies.length}</span>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Draft pin preview */}
+                  {draftPin && draftPin.itemId === item.id && (
+                    <div
+                      className="pin-marker draft"
+                      style={{
+                        left: `${draftPin.x}%`,
+                        top: `${draftPin.y}%`,
+                        transform: `translate(0, -100%) scale(${pinScale})`,
+                      }}
+                    >
+                      +
+                    </div>
+                  )}
+                </div>
+
+                {(item.sourcePath || item.caption) && (
+                  <div className="card-footer">
+                    {item.sourcePath && (
+                      <div className="card-path" title={item.sourcePath}>
+                        {item.sourcePath}
+                      </div>
+                    )}
+                    {item.caption && <div className="card-caption">{item.caption}</div>}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Free canvas pins (not attached to an item) */}
+          {freeComments.map((c) => {
+            const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
+            const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+            return (
+              <div
+                key={c.id}
+                className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
+                  c.authorType === "ai" ? "ai" : ""
+                } ${c.id === activeCommentId ? "active" : ""}`}
+                style={{
+                  left: px,
+                  top: py,
+                  transform: `translate(0, -100%) scale(${pinScale})`,
+                }}
+                title={`#${c.number}: ${c.body}`}
+                onPointerDown={(e) => startPinInteraction(e, c, null)}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {c.number}
+              </div>
+            );
+          })}
+
+          {draftPin && !draftPin.itemId && (
+            <div
+              className="pin-marker draft"
+              style={{
+                left: draftPin.x,
+                top: draftPin.y,
+                transform: `translate(0, -100%) scale(${pinScale})`,
+              }}
+            >
+              +
+            </div>
+          )}
+        </div>
+
+        {/* Drag & Drop Overlay */}
+        {dragOver && <div className="drop-overlay">Drop PNG, JPG, GIF, WebP, or SVG to upload onto canvas</div>}
+
+        {/* Zoom Controls HUD */}
+        <div
+          className="zoom-hud"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button className="icon-btn" title="Zoom out (⌘-)" onClick={() => zoomAroundCenter(0.8)}>
+            <Minus size={14} />
+          </button>
+          <button
+            className="zoom-label"
+            title="Reset to 100% (Shift+0)"
+            onClick={() => {
+              const cx = stageSize.w / 2;
+              const cy = stageSize.h / 2;
+              setCam((prev) => {
+                const wx = (cx - prev.x) / prev.zoom;
+                const wy = (cy - prev.y) / prev.zoom;
+                return { zoom: 1, x: cx - wx, y: cy - wy };
+              });
+            }}
+          >
+            {Math.round(cam.zoom * 100)}%
+          </button>
+          <button className="icon-btn" title="Zoom in (⌘+)" onClick={() => zoomAroundCenter(1.25)}>
+            <Plus size={14} />
+          </button>
+          <button className="icon-btn" title="Fit all to view (Shift+1)" onClick={fitAll}>
+            <Scan size={14} />
+          </button>
+        </div>
+
+        {/* Interactive Minimap */}
+        {(items.length > 0 || sections.length > 0) && (
+          <div
+            className="minimap"
+            title="Click to jump viewport"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={handleMinimapClick}
+          >
+            <svg viewBox={`${minimapData.minX} ${minimapData.minY} ${minimapData.w} ${minimapData.h}`}>
+              {sections.map((s) => (
+                <rect
+                  key={s.id}
+                  x={s.x}
+                  y={s.y}
+                  width={s.width}
+                  height={s.height}
+                  rx={24}
+                  fill={`${s.color}22`}
+                  stroke={`${s.color}88`}
+                  strokeWidth={Math.max(8, minimapData.w * 0.004)}
+                />
+              ))}
+              {items.map((it) => (
+                <rect
+                  key={it.id}
+                  x={it.x}
+                  y={it.y}
+                  width={it.width}
+                  height={it.height}
+                  rx={12}
+                  fill={it.kind === "note" ? "#fde047" : "#94a3b8"}
+                  opacity={0.85}
+                />
+              ))}
+              {comments
+                .filter((c) => c.status === "open")
+                .map((c) => {
+                  const { wx, wy } = getCommentWorldPos(c);
+                  return (
+                    <circle
+                      key={c.id}
+                      cx={wx}
+                      cy={wy}
+                      r={Math.max(22, minimapData.w * 0.012)}
+                      fill="#e5482e"
+                    />
+                  );
+                })}
+              <rect
+                x={minimapData.vpMinX}
+                y={minimapData.vpMinY}
+                width={minimapData.vpW}
+                height={minimapData.vpH}
+                fill="rgba(37, 99, 235, 0.12)"
+                stroke="#2563eb"
+                strokeWidth={Math.max(10, minimapData.w * 0.006)}
+              />
+            </svg>
+          </div>
+        )}
+      </div>
+    );
+  }
+);

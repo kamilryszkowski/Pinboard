@@ -1,0 +1,216 @@
+import type {
+  ActorType,
+  CanvasItem,
+  CommentStatus,
+  CommentThread,
+  HistoryEvent,
+  Page,
+  PageDetail,
+  Project,
+  Section,
+  WorkspaceTree,
+} from "../shared/types.js";
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+const getHumanActor = () => {
+  try {
+    return localStorage.getItem("pinboard_user") || "You";
+  } catch {
+    return "You";
+  }
+};
+
+export const api = {
+  getWorkspace: () => req<WorkspaceTree>("/api/workspace"),
+
+  resolveDeepLink: (project: string, page?: string) => {
+    const q = new URLSearchParams({ project });
+    if (page) q.set("page", page);
+    return req<PageDetail | { project: Project; page: null }>(`/api/resolve?${q.toString()}`);
+  },
+
+  getPageDetail: (pageId: string) => req<PageDetail>(`/api/pages/${encodeURIComponent(pageId)}`),
+
+  createProject: (input: { name: string; repoPath?: string; description?: string }) =>
+    req<{ project: Project }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  deleteProject: (idOrSlug: string) =>
+    req<{ ok: boolean }>(`/api/projects/${encodeURIComponent(idOrSlug)}`, { method: "DELETE" }),
+
+  createPage: (
+    projectId: string,
+    input: { title: string; parentId?: string | null; description?: string }
+  ) =>
+    req<{ page: Page; project: Project }>(`/api/projects/${encodeURIComponent(projectId)}/pages`, {
+      method: "POST",
+      body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  renamePage: (pageId: string, title: string) =>
+    req<{ page: Page }>(`/api/pages/${encodeURIComponent(pageId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  deletePage: (pageId: string) =>
+    req<{ ok: boolean }>(`/api/pages/${encodeURIComponent(pageId)}`, { method: "DELETE" }),
+
+  autoLayoutPage: (pageId: string) =>
+    req<PageDetail>(`/api/pages/${encodeURIComponent(pageId)}/auto-layout`, {
+      method: "POST",
+      body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  createSection: (pageId: string, input: { title: string; color?: string; x?: number; y?: number }) =>
+    req<{ section: Section }>(`/api/pages/${encodeURIComponent(pageId)}/sections`, {
+      method: "POST",
+      body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  updateSection: (
+    sectionId: string,
+    patch: {
+      title?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      moveChildrenBy?: { dx: number; dy: number };
+    }
+  ) =>
+    req<{ section: Section }>(`/api/sections/${encodeURIComponent(sectionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...patch, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  deleteSection: (sectionId: string) =>
+    req<{ ok: boolean }>(`/api/sections/${encodeURIComponent(sectionId)}`, { method: "DELETE" }),
+
+  uploadImage: (
+    pageId: string,
+    input: {
+      dataBase64: string;
+      filename: string;
+      mimeType?: string;
+      title?: string;
+      caption?: string;
+      sourcePath?: string;
+      badge?: string;
+      sectionTitle?: string;
+      replaceItemId?: string;
+      revisionLabel?: string;
+      x?: number;
+      y?: number;
+    }
+  ) =>
+    req<{ item: CanvasItem; created: boolean }>(`/api/pages/${encodeURIComponent(pageId)}/items/upload`, {
+      method: "POST",
+      body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  createNote: (
+    pageId: string,
+    input: { title: string; body: string; color?: string; x?: number; y?: number }
+  ) =>
+    req<{ item: CanvasItem }>(`/api/pages/${encodeURIComponent(pageId)}/items/note`, {
+      method: "POST",
+      body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  updateItem: (
+    itemId: string,
+    patch: {
+      title?: string;
+      caption?: string | null;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      currentRevisionId?: string | null;
+      noteBody?: string | null;
+      noteColor?: string | null;
+    }
+  ) =>
+    req<{ item: CanvasItem }>(`/api/items/${encodeURIComponent(itemId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...patch, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  deleteItem: (itemId: string) =>
+    req<{ ok: boolean }>(`/api/items/${encodeURIComponent(itemId)}`, { method: "DELETE" }),
+
+  createComment: (
+    pageId: string,
+    input: {
+      itemId?: string | null;
+      revisionId?: string | null;
+      x: number;
+      y: number;
+      body: string;
+      author?: string;
+      authorType?: ActorType;
+    }
+  ) =>
+    req<{ comment: CommentThread }>(`/api/pages/${encodeURIComponent(pageId)}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ author: getHumanActor(), authorType: "human", ...input }),
+    }),
+
+  updateComment: (
+    commentId: string,
+    patch: { body?: string; x?: number; y?: number; status?: CommentStatus }
+  ) =>
+    req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...patch, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  deleteComment: (commentId: string) =>
+    req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(commentId)}`, { method: "DELETE" }),
+
+  addReply: (commentId: string, body: string) =>
+    req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}/replies`, {
+      method: "POST",
+      body: JSON.stringify({ body, author: getHumanActor(), authorType: "human" }),
+    }),
+
+  updateReply: (replyId: string, body: string) =>
+    req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ body, actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  deleteReply: (replyId: string) =>
+    req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, { method: "DELETE" }),
+
+  getHistory: (opts: { pageId?: string; projectId?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (opts.pageId) q.set("pageId", opts.pageId);
+    if (opts.projectId) q.set("projectId", opts.projectId);
+    if (opts.limit) q.set("limit", String(opts.limit));
+    return req<{ events: HistoryEvent[] }>(`/api/history?${q.toString()}`);
+  },
+};

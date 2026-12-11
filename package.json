@@ -1,0 +1,52 @@
+{
+  "name": "pinboard",
+  "version": "0.1.0",
+  "description": "Local Figma-like infinite canvas for visual reviews and threaded pin comments between humans and local AI coding agents.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kamilryszkowski/pinboard.git"
+  },
+  "keywords": [
+    "ai-agents",
+    "visual-review",
+    "infinite-canvas",
+    "design-feedback",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "sqlite"
+  ],
+  "type": "module",
+  "bin": {
+    "pinboard": "./bin/pinboard.mjs"
+  },
+  "scripts": {
+    "dev:web": "vite",
+    "dev:server": "node --watch dist/server.js",
+    "build:web": "vite build",
+    "build:node": "node scripts/build-node.mjs",
+    "build": "pnpm run build:web && pnpm run build:node",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm run build:node && node --test test/*.test.mjs",
+    "start": "node dist/server.js",
+    "install:global": "node scripts/install-skills.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

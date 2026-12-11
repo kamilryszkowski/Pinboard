@@ -1,0 +1,151 @@
+import React, { useMemo, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FileImage,
+  FolderGit2,
+  FolderPlus,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import type { Page, Project, WorkspaceTree } from "../../shared/types.js";
+
+interface SidebarProps {
+  workspace: WorkspaceTree | null;
+  activePageId: string | null;
+  liveConnected: boolean;
+  onSelectPage: (project: Project, page: Page) => void;
+  onCreateProject: () => void;
+  onCreatePage: (project: Project) => void;
+  onDeleteProject: (project: Project) => void;
+  onDeletePage: (page: Page) => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  workspace,
+  activePageId,
+  liveConnected,
+  onSelectPage,
+  onCreateProject,
+  onCreatePage,
+  onDeleteProject,
+  onDeletePage,
+}) => {
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+
+  const projectsWithPages = useMemo(() => {
+    if (!workspace) return [];
+    return workspace.projects.map((proj) => ({
+      project: proj,
+      pages: [...proj.pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    }));
+  }, [workspace]);
+
+  const toggleProject = (id: string) =>
+    setCollapsedProjects((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-head">
+        <div className="brand">
+          <span className="brand-mark">P</span>
+          <span>Pinboard</span>
+          <span
+            className={`live-dot ${liveConnected ? "" : "offline"}`}
+            title={liveConnected ? "Live sync connected" : "Reconnecting..."}
+          />
+        </div>
+        <button className="icon-btn" title="New project" onClick={onCreateProject}>
+          <FolderPlus size={16} />
+        </button>
+      </div>
+
+      <div className="sidebar-scroll">
+        {!workspace || projectsWithPages.length === 0 ? (
+          <div className="sidebar-empty">
+            No projects yet.
+            <br />
+            Create one here or let an AI run <code>pinboard upload</code>.
+          </div>
+        ) : (
+          projectsWithPages.map(({ project, pages }) => {
+            const isCollapsed = !!collapsedProjects[project.id];
+            return (
+              <div className="project-block" key={project.id}>
+                <div className="project-row" onClick={() => toggleProject(project.id)}>
+                  {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                  <FolderGit2 size={14} style={{ color: "var(--muted)", flexShrink: 0 }} />
+                  <span className="project-name" title={project.repoPath || project.slug}>
+                    {project.name}
+                  </span>
+                  {(project.openCommentCount ?? 0) > 0 && (
+                    <span className="count-pill">{project.openCommentCount}</span>
+                  )}
+                  <div className="row-actions" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      className="mini-icon-btn"
+                      title="New page in project"
+                      onClick={() => onCreatePage(project)}
+                    >
+                      <Plus size={13} />
+                    </button>
+                    <button
+                      className="mini-icon-btn"
+                      title="Delete project"
+                      onClick={() => {
+                        if (confirm(`Delete project "${project.name}" and all its pages?`)) {
+                          onDeleteProject(project);
+                        }
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+                {!isCollapsed && (
+                  <div className="page-list">
+                    {pages.length === 0 ? (
+                      <div className="page-list-empty">No pages yet</div>
+                    ) : (
+                      pages.map((page) => {
+                        const isActive = page.id === activePageId;
+                        return (
+                          <div
+                            key={page.id}
+                            className={`page-row ${isActive ? "active" : ""}`}
+                            onClick={() => onSelectPage(project, page)}
+                          >
+                            <FileImage size={13} style={{ opacity: 0.65, flexShrink: 0 }} />
+                            <span className="page-title" title={page.title}>
+                              {page.title}
+                            </span>
+                            {(page.openCommentCount ?? 0) > 0 && (
+                              <span className="count-pill">{page.openCommentCount}</span>
+                            )}
+                            <div className="row-actions" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                className="mini-icon-btn"
+                                title="Delete page"
+                                onClick={() => {
+                                  if (confirm(`Delete page "${page.title}" and its comments?`)) {
+                                    onDeletePage(page);
+                                  }
+                                }}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+};

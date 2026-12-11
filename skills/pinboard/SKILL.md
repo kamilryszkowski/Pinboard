@@ -1,0 +1,166 @@
+---
+name: pinboard
+description: Use Pinboard — the local Figma-like infinite canvas for visual reviews and pinned comment threads between humans and local AI agents (Antigravity, Codex, Claude Code). Use whenever uploading screenshots, UI mockups, before/after comparisons, GIFs, or visual assets for human review, or when the user says they left comments on Pinboard and asks you to read, reply to, or act on them.
+---
+
+# Pinboard Visual Review Skill
+
+Pinboard is a single shared local visual review hub (`http://localhost:4789`, SQLite + assets persisted in `~/.pinboard/`) serving all repositories, worktrees, and review canvases in one browser tab. The `pinboard` CLI **auto-starts the single local server** on demand — never start separate servers on custom ports.
+
+**Never ask the user to copy/paste comments from Pinboard.** Always read comments directly with the `pinboard comments list` CLI command.
+
+## Multi-Repo & Multi-Worktree Isolation
+
+Multiple AI threads often run in parallel across different repos and git worktrees. Pinboard keeps them cleanly isolated:
+
+1. **Canonical Repo Grouping**: Every git worktree of a repo (e.g. `acme-dashboard`, `acme-dashboard-billing`, `~/.codex/worktrees/...`) resolves via `git rev-parse --git-common-dir` to the **same** Project (`acme-dashboard`) in the sidebar.
+2. **One Page per Task / Branch**:
+   - The sidebar is 2 levels: **Repo (Project)** → **Pages** (sorted by last updated).
+   - Give each feature, PR, or worktree its own page (e.g. `--page pr-206-redesign`). If you omit `--page` on a feature branch, Pinboard defaults to the branch name.
+3. **Automatic Per-Worktree Binding**:
+   - Uploading to a page binds that specific git worktree (`<git-dir>/pinboard.json`, invisible to `git status`) to that page.
+   - Subsequent `pinboard comments list` calls from that worktree automatically read **only that worktree's bound page** — never another worktree's canvas.
+4. **Never Step on Another Thread's Canvas**:
+   - If you already created/uploaded a page in this conversation, always pass `--page <slug>` explicitly.
+   - If the user pastes a Pinboard URL, pass `--url <url>`.
+   - If `pinboard comments list --status open --json` returns `"ambiguous": true` (multiple pages in the repo have open comments and this checkout isn't bound to one), inspect the listed `pages[]` and scope to **only** the page matching your current task/branch — or ask the user which page they mean. Never act on comments from another task's canvas.
+
+## Visual Organization Rules
+
+- **Sections**: Group related visuals on the canvas into titled sections (`--section "Desktop States"`, `--section "Narrow / Mobile"`, `--section "Before vs After"`).
+- **Review Brief**: Add a short sticky note (`pinboard note add` or `notes` in `batch`) summarizing what changed and any specific feedback questions.
+- **Metadata**: Include human-readable `--title`, repo-relative `--source-path`, and `--badge` (`BEFORE`, `AFTER`, `DESKTOP`, `MOBILE`, `EMPTY`, `ERROR`, `GIF`).
+- **Before / After Pairs**: For redesigns or asset updates, use `--before old.png new.png` (or `beforeFile` + `afterFile` in `batch`).
+- **Revision Stacking (`--slot`)**: Give each visual a stable `--slot` key (e.g. `team-access-desktop`). When fixing feedback, re-upload with the same `--slot` and `--revision-label "Fixed padding"` to stack `v2` on the same card while preserving pins.
+- **Author Attribution**: Always pass `--author "AI (Antigravity)"` or `--author "AI (Codex)"`.
+
+---
+
+## Workflow 1: Publish Visuals for Human Review
+
+### Single Screenshot or Before/After Pair
+```bash
+# Single visual (auto-detects canonical repo and binds this worktree to the page)
+pinboard upload ./screenshots/team-access.png \
+  --page pr-201-team-access \
+  --page-title "PR #201 — Team Access" \
+  --section "Admin Panel" \
+  --title "Team Access — Default State" \
+  --badge DESKTOP \
+  --source-path app/src/TeamAccess.tsx \
+  --slot team-access-desktop \
+  --auto-layout \
+  --author "AI (Antigravity)"
+
+# Side-by-side Before / After comparison
+pinboard upload ./after/hero.png \
+  --before ./before/hero.png \
+  --page pr-206-website \
+  --page-title "PR #206 — Website Assets" \
+  --section "Landing Page" \
+  --title "Hero Demo" \
+  --source-path website/static/images/demoGif.gif \
+  --slot website-hero \
+  --author "AI (Antigravity)"
+```
+
+### Multi-Visual Organized Board (Preferred for 3+ Visuals)
+```bash
+pinboard batch --manifest - --json <<'EOF'
+{
+  "page": "pr-206-admin-panel",
+  "pageTitle": "PR #206 — Admin Panel",
+  "author": "AI (Antigravity)",
+  "autoLayout": true,
+  "notes": [
+    {
+      "slotKey": "review-brief",
+      "title": "Review Brief — PR #206",
+      "body": "Updated spacing, Garden controls, and responsive states.\n\nDrop pins anywhere that feels cramped or unclear."
+    }
+  ],
+  "sections": [
+    { "title": "Desktop States", "color": "#2563EB" },
+    { "title": "Narrow / Responsive", "color": "#7C3AED" }
+  ],
+  "items": [
+    {
+      "beforeFile": "./tmp/before/training-sources.png",
+      "afterFile": "./tmp/after/training-sources.png",
+      "section": "Desktop States",
+      "title": "Training Sources",
+      "sourcePath": "app/src/TrainingSources.tsx",
+      "slotKey": "training-sources"
+    },
+    {
+      "file": "./tmp/after/team-access-narrow.png",
+      "section": "Narrow / Responsive",
+      "title": "Team Access (Narrow 480px)",
+      "badge": "NARROW",
+      "sourcePath": "app/src/TeamAccess.tsx",
+      "slotKey": "team-access-narrow"
+    }
+  ]
+}
+EOF
+```
+
+Always return the exact deep-link URL printed by `pinboard` (`http://localhost:4789/p/<project>/<page>`) as a clickable link plus a 1-line summary.
+
+---
+
+## Workflow 2: Read Feedback Directly, Apply Fixes & Reply
+
+When the user says they left comments on Pinboard:
+
+1. **Fetch open comments for your canvas directly via CLI**:
+   ```bash
+   # Uses this worktree's bound page automatically (or warns if ambiguous across multiple pages)
+   pinboard comments list --status open --json
+
+   # Explicitly scope to the page you own in this thread
+   pinboard comments list --page <page-slug> --status open --json
+
+   # Or read directly from a Pinboard URL pasted by the user
+   pinboard comments list --url http://localhost:4789/p/<project>/<page> --status open --json
+   ```
+   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `(x%, y%)`, `(pixelX, pixelY)`, `body`, `author`, `status`, and `replies[]`.
+2. **Understand every pin precisely**:
+   - Check `(x%, y%)` and `(pixelX, pixelY)` against the screenshot if needed.
+   - If a comment is ambiguous, reply asking a clarifying question and leave it **open**.
+3. **Implement fixes & upload v2 revisions**:
+   ```bash
+   pinboard upload ./after/team-access-v2.png \
+     --page <page-slug> \
+     --slot team-access-desktop \
+     --revision-label "Tightened header spacing & aligned badge" \
+     --author "AI (Antigravity)"
+   ```
+4. **Reply to each thread & resolve addressed ones**:
+   ```bash
+   pinboard comments reply <commentId> \
+     --body "Updated in v2: tightened header gap from 16px to 8px." \
+     --author "AI (Antigravity)" \
+     --resolve
+   ```
+5. **Share the updated link**: the user's open browser tab updates live via SSE.
+
+---
+
+## Quick Command Reference
+
+| Action | Command |
+|---|---|
+| Inspect repo/worktree binding | `pinboard context --json` |
+| Check/start single local server | `pinboard status` / `pinboard start` |
+| List projects & pages | `pinboard project list --json` / `pinboard page list --json` |
+| Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--slot <k>]` |
+| Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t>` |
+| Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
+| Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
+| Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url>] --status open --json` |
+| Reply (+ resolve) | `pinboard comments reply <id> --body "..." --author "AI (...)" [--resolve]` |
+| Resolve / Reopen | `pinboard comments resolve <id>` / `pinboard comments reopen <id>` |
+| Edit / Delete comment | `pinboard comments edit <id> --body "..."` / `pinboard comments delete <id>` |
+| View CRUD history | `pinboard history --page <slug> --limit 50 --json` |
+| Open in browser | `pinboard open [--page <slug>]` |

@@ -1,0 +1,162 @@
+import React, { useState } from "react";
+import { Check, History, MessageSquare, RotateCcw } from "lucide-react";
+import type { CommentThread, HistoryEvent } from "../../shared/types.js";
+
+interface RightPanelProps {
+  comments: CommentThread[];
+  history: HistoryEvent[];
+  activeCommentId: string | null;
+  onSelectComment: (comment: CommentThread) => void;
+  onToggleResolve: (comment: CommentThread) => void;
+}
+
+function relativeTime(iso: string): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return "just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+export const RightPanel: React.FC<RightPanelProps> = ({
+  comments,
+  history,
+  activeCommentId,
+  onSelectComment,
+  onToggleResolve,
+}) => {
+  const [tab, setTab] = useState<"comments" | "history">("comments");
+  const [filter, setFilter] = useState<"open" | "resolved" | "all">("open");
+
+  const openCount = comments.filter((c) => c.status === "open").length;
+  const resolvedCount = comments.filter((c) => c.status === "resolved").length;
+  const filtered = comments.filter((c) => filter === "all" || c.status === filter);
+
+  return (
+    <aside className="rightbar">
+      <div className="panel-tabs">
+        <button
+          className={`panel-tab ${tab === "comments" ? "active" : ""}`}
+          onClick={() => setTab("comments")}
+        >
+          <MessageSquare size={14} />
+          Comments
+          <span className={`count-pill ${openCount === 0 ? "zero" : ""}`}>{openCount}</span>
+        </button>
+        <button
+          className={`panel-tab ${tab === "history" ? "active" : ""}`}
+          onClick={() => setTab("history")}
+        >
+          <History size={14} />
+          History
+        </button>
+      </div>
+
+      {tab === "comments" ? (
+        <>
+          <div className="panel-filters">
+            <button
+              className={`filter-pill ${filter === "open" ? "active" : ""}`}
+              onClick={() => setFilter("open")}
+            >
+              Open ({openCount})
+            </button>
+            <button
+              className={`filter-pill ${filter === "resolved" ? "active" : ""}`}
+              onClick={() => setFilter("resolved")}
+            >
+              Resolved ({resolvedCount})
+            </button>
+            <button
+              className={`filter-pill ${filter === "all" ? "active" : ""}`}
+              onClick={() => setFilter("all")}
+            >
+              All ({comments.length})
+            </button>
+          </div>
+
+          <div className="panel-scroll">
+            {filtered.length === 0 ? (
+              <div className="sidebar-empty">
+                {filter === "open"
+                  ? "No open comments on this page. Click any visual in Comment mode (C) to drop a pin."
+                  : "No matching comments."}
+              </div>
+            ) : (
+              filtered.map((c) => (
+                <div
+                  key={c.id}
+                  className={`comment-list-card ${c.status === "resolved" ? "resolved" : ""} ${
+                    c.id === activeCommentId ? "active" : ""
+                  }`}
+                  onClick={() => onSelectComment(c)}
+                >
+                  <div className="clist-top">
+                    <span
+                      className={`clist-num ${c.status === "resolved" ? "resolved" : c.authorType === "ai" ? "ai" : ""}`}
+                    >
+                      {c.number}
+                    </span>
+                    <span className="clist-target">{c.itemTitle || "Canvas"}</span>
+                    {c.itemBadge && (
+                      <span
+                        className={`card-badge ${
+                          c.itemBadge.toLowerCase() === "before"
+                            ? "before"
+                            : c.itemBadge.toLowerCase() === "after"
+                              ? "after"
+                              : ""
+                        }`}
+                      >
+                        {c.itemBadge}
+                      </span>
+                    )}
+                    <button
+                      className="mini-icon-btn"
+                      title={c.status === "resolved" ? "Reopen" : "Resolve"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleResolve(c);
+                      }}
+                    >
+                      {c.status === "resolved" ? <RotateCcw size={12} /> : <Check size={13} />}
+                    </button>
+                  </div>
+                  <div className="clist-body">{c.body}</div>
+                  <div className="clist-foot">
+                    <span>
+                      {c.author} · {relativeTime(c.createdAt)}
+                    </span>
+                    {c.replies.length > 0 && (
+                      <span>
+                        {c.replies.length} {c.replies.length === 1 ? "reply" : "replies"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="panel-scroll">
+          {history.length === 0 ? (
+            <div className="sidebar-empty">No history recorded yet for this page.</div>
+          ) : (
+            history.map((ev) => (
+              <div key={ev.id} className={`history-item ${ev.actorType === "ai" ? "ai" : ""}`}>
+                <div className="history-summary">{ev.summary}</div>
+                <div className="history-meta">
+                  <strong>{ev.actor}</strong>
+                  {ev.actorType === "ai" && <span className="author-chip">AI</span>}
+                  <span>·</span>
+                  <span>{relativeTime(ev.createdAt)}</span>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </aside>
+  );
+};
