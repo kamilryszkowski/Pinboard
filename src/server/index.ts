@@ -1,9 +1,16 @@
 import fs from "node:fs";
 import { createPinboardServer } from "./api.js";
-import { ensureDataDirs, getBaseUrl, getConfig } from "./config.js";
+import { ensureDataDirs, getBaseUrl, getConfig, isLoopbackHost } from "./config.js";
 
 export async function startServer(overrides?: { port?: number; host?: string; homeDir?: string }) {
   const config = getConfig(overrides);
+
+  if (!isLoopbackHost(config.host) && process.env.PINBOARD_ALLOW_REMOTE !== "1") {
+    throw new Error(
+      `Refusing to bind unauthenticated Pinboard server to non-loopback host "${config.host}". Use 127.0.0.1/localhost, or set PINBOARD_ALLOW_REMOTE=1 explicitly if you understand the risks.`
+    );
+  }
+
   ensureDataDirs(config);
 
   const handle = createPinboardServer(config);
@@ -24,7 +31,7 @@ export async function startServer(overrides?: { port?: number; host?: string; ho
     homeDir: config.homeDir,
     startedAt: new Date().toISOString(),
   };
-  fs.writeFileSync(config.pidFile, JSON.stringify(state, null, 2));
+  fs.writeFileSync(config.pidFile, JSON.stringify(state, null, 2), { mode: 0o600 });
 
   const cleanup = async () => {
     try {
@@ -46,7 +53,6 @@ export async function startServer(overrides?: { port?: number; host?: string; ho
   return handle;
 }
 
-// Run directly when executed as entry point
 const isEntry =
   process.argv[1] &&
   (process.argv[1].endsWith("server.js") || process.argv[1].endsWith("server/index.ts"));

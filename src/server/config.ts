@@ -12,6 +12,11 @@ export interface PinboardConfig {
   port: number;
 }
 
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
 export function getConfig(overrides?: Partial<PinboardConfig>): PinboardConfig {
   const homeDir =
     overrides?.homeDir ||
@@ -32,11 +37,20 @@ export function getConfig(overrides?: Partial<PinboardConfig>): PinboardConfig {
 }
 
 export function ensureDataDirs(config: PinboardConfig): void {
-  fs.mkdirSync(config.homeDir, { recursive: true });
-  fs.mkdirSync(config.assetsDir, { recursive: true });
+  fs.mkdirSync(config.homeDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(config.assetsDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(config.homeDir, 0o700);
+    fs.chmodSync(config.assetsDir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
 }
 
 export function getBaseUrl(config: Pick<PinboardConfig, "host" | "port">): string {
-  const displayHost = config.host === "127.0.0.1" || config.host === "0.0.0.0" ? "localhost" : config.host;
+  const displayHost =
+    config.host === "127.0.0.1" || config.host === "0.0.0.0" || config.host === "::1"
+      ? "localhost"
+      : config.host;
   return `http://${displayHost}:${config.port}`;
 }

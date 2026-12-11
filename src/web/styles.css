@@ -356,6 +356,12 @@ select {
   background: var(--surface-hover);
 }
 
+.project-row:focus-visible,
+.page-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .project-name {
   flex: 1;
   min-width: 0;
@@ -1348,4 +1354,31 @@ select {
   padding: 9px 16px;
   border-radius: 999px;
   box-shadow: var(--shadow-lg);
+}
+
+/* Responsive overlay sidebars so narrow screens (e.g. 390px) never crush canvas to 0 width */
+@media (max-width: 860px) {
+  .sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    max-width: 82vw;
+    box-shadow: var(--shadow-lg);
+    z-index: 40;
+  }
+
+  .rightbar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    max-width: 88vw;
+    box-shadow: var(--shadow-lg);
+    z-index: 40;
+  }
+
+  .topbar-center .kbd {
+    display: none;
+  }
 }

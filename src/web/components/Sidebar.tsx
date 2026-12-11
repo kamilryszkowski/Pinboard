@@ -72,7 +72,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
             const isCollapsed = !!collapsedProjects[project.id];
             return (
               <div className="project-block" key={project.id}>
-                <div className="project-row" onClick={() => toggleProject(project.id)}>
+                <div
+                  className="project-row"
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggleProject(project.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      toggleProject(project.id);
+                    }
+                  }}
+                >
                   {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                   <FolderGit2 size={14} style={{ color: "var(--muted)", flexShrink: 0 }} />
                   <span className="project-name" title={project.repoPath || project.slug}>
@@ -113,7 +125,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <div
                             key={page.id}
                             className={`page-row ${isActive ? "active" : ""}`}
+                            role="button"
+                            tabIndex={0}
+                            aria-current={isActive ? "page" : undefined}
                             onClick={() => onSelectPage(project, page)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onSelectPage(project, page);
+                              }
+                            }}
                           >
                             <FileImage size={13} style={{ opacity: 0.65, flexShrink: 0 }} />
                             <span className="page-title" title={page.title}>

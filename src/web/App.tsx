@@ -78,8 +78,12 @@ export const App: React.FC = () => {
   const [history, setHistory] = useState<HistoryEvent[]>([]);
   const [liveConnected, setLiveConnected] = useState(false);
 
-  const [leftOpen, setLeftOpen] = useState(true);
-  const [rightOpen, setRightOpen] = useState(true);
+  const [leftOpen, setLeftOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 900 : true
+  );
+  const [rightOpen, setRightOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1100 : true
+  );
   const [tool, setTool] = useState<CanvasTool>("comment");
   const [hidePins, setHidePins] = useState(false);
   const [showResolvedPins] = useState(false);
@@ -216,7 +220,17 @@ export const App: React.FC = () => {
     const connect = () => {
       if (closed) return;
       es = new EventSource("/api/events");
-      es.addEventListener("connected", () => setLiveConnected(true));
+      es.addEventListener("connected", () => {
+        setLiveConnected(true);
+        // Catch up on any updates that happened while disconnected (e.g. during server restart)
+        void loadWorkspace();
+        const curPage = activePageIdRef.current;
+        if (curPage) {
+          void loadPage(curPage).catch(() => {
+            // page may have been deleted while offline
+          });
+        }
+      });
       es.addEventListener("update", (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as ServerEvent;
@@ -485,18 +499,32 @@ export const App: React.FC = () => {
               await api.deleteProject(proj.id);
               const ws = await loadWorkspace();
               if (pageDetail?.project.id === proj.id) {
-                setPageDetail(null);
-                if (ws.projects[0]?.pages[0]) {
-                  await navigateToPage(ws.projects[0], ws.projects[0].pages[0]);
+                const nextProj = ws.projects.find((p) => p.pages.length > 0);
+                if (nextProj) {
+                  await navigateToPage(nextProj, nextProj.pages[0]);
+                } else {
+                  setPageDetail(null);
+                  setActiveCommentId(null);
+                  setDraftPin(null);
+                  window.history.replaceState(null, "", "/");
                 }
               }
               toast(`Deleted project "${proj.name}"`);
             }}
             onDeletePage={async (pg) => {
               await api.deletePage(pg.id);
-              await loadWorkspace();
+              const ws = await loadWorkspace();
               if (activePageId === pg.id) {
-                setPageDetail(null);
+                const sameProject = ws.projects.find((p) => p.id === pg.projectId && p.pages.length > 0);
+                const fallbackProject = sameProject || ws.projects.find((p) => p.pages.length > 0);
+                if (fallbackProject && fallbackProject.pages[0]) {
+                  await navigateToPage(fallbackProject, fallbackProject.pages[0]);
+                } else {
+                  setPageDetail(null);
+                  setActiveCommentId(null);
+                  setDraftPin(null);
+                  window.history.replaceState(null, "", "/");
+                }
               }
               toast(`Deleted page "${pg.title}"`);
             }}

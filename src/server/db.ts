@@ -57,6 +57,11 @@ export class PinboardDB {
     this.config = config;
     ensureDataDirs(config);
     this.db = new DatabaseSync(config.dbPath);
+    try {
+      fs.chmodSync(config.dbPath, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.initSchema();
@@ -141,6 +146,7 @@ export class PinboardDB {
         item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
         version INTEGER NOT NULL,
         asset_filename TEXT NOT NULL,
+        content_hash TEXT,
         mime_type TEXT NOT NULL,
         byte_size INTEGER NOT NULL,
         natural_width INTEGER NOT NULL,
@@ -196,7 +202,14 @@ export class PinboardDB {
       CREATE INDEX IF NOT EXISTS idx_history_project_created ON history_events(project_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_comments_page ON comments(page_id, number ASC);
       CREATE INDEX IF NOT EXISTS idx_items_page ON items(page_id);
+      CREATE INDEX IF NOT EXISTS idx_projects_repo_path ON projects(repo_path);
     `);
+
+    // Safe migration for existing databases created before content_hash existed
+    const revCols = this.db.prepare(`PRAGMA table_info(item_revisions)`).all() as Array<{ name: string }>;
+    if (!revCols.some((c) => c.name === "content_hash")) {
+      this.db.exec(`ALTER TABLE item_revisions ADD COLUMN content_hash TEXT;`);
+    }
   }
 
   // ---------- History ----------
@@ -326,6 +339,20 @@ export class PinboardDB {
     return row ? this.mapProject(row) : null;
   }
 
+  getProjectByRepoPath(repoPath: string): Project | null {
+    const normalized = path.resolve(repoPath);
+    const row = this.db
+      .prepare(
+        `SELECT p.*,
+          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
+          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
+         FROM projects p
+         WHERE p.repo_path = ?`
+      )
+      .get(normalized) as Record<string, unknown> | undefined;
+    return row ? this.mapProject(row) : null;
+  }
+
   ensureProject(input: {
     name: string;
     slug?: string;
@@ -334,21 +361,55 @@ export class PinboardDB {
     actor?: string;
     actorType?: ActorType;
   }): Project {
-    const slug = slugify(input.slug || input.name);
-    const existing = this.getProject(slug);
-    if (existing) {
-      const needsUpdate =
-        (input.repoPath && input.repoPath !== existing.repoPath) ||
-        (input.description && input.description !== existing.description);
-      if (needsUpdate) {
-        return this.updateProject(existing.id, {
-          repoPath: input.repoPath ?? existing.repoPath,
-          description: input.description ?? existing.description,
-          actor: input.actor,
-          actorType: input.actorType,
-        })!;
+    const normalizedRepoPath = input.repoPath ? path.resolve(input.repoPath) : null;
+
+    // 1. If a canonical repoPath is supplied, match by repoPath first so two unrelated repos
+    //    with the same basename (e.g. /a/dashboard vs /b/dashboard) never collide!
+    if (normalizedRepoPath) {
+      const byRepo = this.getProjectByRepoPath(normalizedRepoPath);
+      if (byRepo) {
+        if (input.description && input.description !== byRepo.description) {
+          return this.updateProject(byRepo.id, {
+            description: input.description,
+            actor: input.actor,
+            actorType: input.actorType,
+          })!;
+        }
+        return byRepo;
       }
-      return existing;
+    }
+
+    const baseSlug = slugify(input.slug || input.name);
+    let slug = baseSlug;
+    let displayName = input.name.trim();
+    const existing = this.getProject(baseSlug);
+
+    if (existing) {
+      // Reuse existing project if no repoPath conflict exists
+      if (!normalizedRepoPath || !existing.repoPath || path.resolve(existing.repoPath) === normalizedRepoPath) {
+        const needsUpdate =
+          (normalizedRepoPath && normalizedRepoPath !== existing.repoPath) ||
+          (input.description && input.description !== existing.description);
+        if (needsUpdate) {
+          return this.updateProject(existing.id, {
+            repoPath: normalizedRepoPath ?? existing.repoPath,
+            description: input.description ?? existing.description,
+            actor: input.actor,
+            actorType: input.actorType,
+          })!;
+        }
+        return existing;
+      }
+
+      // Slug collision with a DIFFERENT repository path -> disambiguate cleanly!
+      const suffix = crypto.createHash("sha256").update(normalizedRepoPath).digest("hex").slice(0, 6);
+      const parentName = path.basename(path.dirname(normalizedRepoPath));
+      slug = `${baseSlug}-${suffix}`;
+      if (parentName && parentName !== "/" && !displayName.includes("/")) {
+        displayName = `${parentName}/${displayName}`;
+      }
+      const disambiguatedExisting = this.getProject(slug);
+      if (disambiguatedExisting) return disambiguatedExisting;
     }
 
     const id = makeId("proj");
@@ -358,7 +419,7 @@ export class PinboardDB {
         `INSERT INTO projects (id, slug, name, repo_path, description, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, slug, input.name.trim(), input.repoPath ?? null, input.description ?? null, ts, ts);
+      .run(id, slug, displayName, normalizedRepoPath, input.description ?? null, ts, ts);
 
     this.recordHistory({
       projectId: id,
@@ -367,8 +428,8 @@ export class PinboardDB {
       action: "created",
       actor: input.actor,
       actorType: input.actorType,
-      summary: `Created project "${input.name.trim()}"`,
-      payload: { slug, repoPath: input.repoPath ?? null },
+      summary: `Created project "${displayName}"`,
+      payload: { slug, repoPath: normalizedRepoPath },
     });
 
     return this.getProject(id)!;
@@ -878,14 +939,14 @@ export class PinboardDB {
     return this.getItem(row.id);
   }
 
-  saveAssetFile(buffer: Buffer, ext: string): string {
-    const hash = crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 12);
+  saveAssetFile(buffer: Buffer, ext: string): { filename: string; contentHash: string } {
+    const contentHash = crypto.createHash("sha256").update(buffer).digest("hex");
     const unique = crypto.randomBytes(4).toString("hex");
     const safeExt = ext.startsWith(".") ? ext : `.${ext}`;
-    const filename = `${hash}-${unique}${safeExt}`;
+    const filename = `${contentHash.slice(0, 12)}-${unique}${safeExt}`;
     const dest = path.join(this.config.assetsDir, filename);
-    fs.writeFileSync(dest, buffer);
-    return filename;
+    fs.writeFileSync(dest, buffer, { mode: 0o600 });
+    return { filename, contentHash };
   }
 
   createOrUpdateImageItem(input: {
@@ -903,6 +964,7 @@ export class PinboardDB {
     width?: number;
     height?: number;
     assetFilename: string;
+    contentHash?: string | null;
     mimeType: string;
     byteSize: number;
     naturalWidth: number;
@@ -910,7 +972,7 @@ export class PinboardDB {
     revisionLabel?: string | null;
     actor?: string;
     actorType?: ActorType;
-  }): { item: CanvasItem; revision: ItemRevision; created: boolean } {
+  }): { item: CanvasItem; revision: ItemRevision; created: boolean; deduped?: boolean } {
     const page = this.getPageById(input.pageId);
     if (!page) throw new Error(`Page not found: ${input.pageId}`);
 
@@ -926,20 +988,64 @@ export class PinboardDB {
     }
 
     if (existing) {
+      // Idempotency check: if re-uploading identical bytes to the active revision of this slot,
+      // avoid creating redundant duplicate revisions!
+      if (input.contentHash && existing.currentRevisionId) {
+        const curRevRow = this.db
+          .prepare(`SELECT content_hash, asset_filename FROM item_revisions WHERE id = ?`)
+          .get(existing.currentRevisionId) as { content_hash?: string | null; asset_filename?: string } | undefined;
+        const matchesHash =
+          (curRevRow?.content_hash && curRevRow.content_hash === input.contentHash) ||
+          (curRevRow?.asset_filename && curRevRow.asset_filename.startsWith(`${input.contentHash.slice(0, 12)}-`));
+        if (matchesHash) {
+          // Remove redundant newly-written duplicate asset file on disk
+          if (curRevRow?.asset_filename && curRevRow.asset_filename !== input.assetFilename) {
+            try {
+              fs.unlinkSync(path.join(this.config.assetsDir, input.assetFilename));
+            } catch {
+              // ignore
+            }
+          }
+          // Still apply any non-null metadata updates (title/caption/sourcePath/badge/sectionId)
+          this.db
+            .prepare(
+              `UPDATE items
+               SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
+                   badge = COALESCE(?, badge), section_id = COALESCE(?, section_id), updated_at = ?
+               WHERE id = ?`
+            )
+            .run(
+              input.title || existing.title,
+              input.caption ?? null,
+              input.sourcePath ?? null,
+              input.badge ?? null,
+              input.sectionId ?? null,
+              ts,
+              existing.id
+            );
+          const updatedItem = this.getItem(existing.id)!;
+          const activeRev =
+            updatedItem.revisions.find((r) => r.id === updatedItem.currentRevisionId) ||
+            updatedItem.revisions[updatedItem.revisions.length - 1];
+          return { item: updatedItem, revision: activeRev, created: false, deduped: true };
+        }
+      }
+
       const nextVersion =
         existing.revisions.reduce((m, r) => Math.max(m, r.version), 0) + 1;
       const revId = makeId("rev");
       this.db
         .prepare(
           `INSERT INTO item_revisions
-           (id, item_id, version, asset_filename, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, item_id, version, asset_filename, content_hash, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           revId,
           existing.id,
           nextVersion,
           input.assetFilename,
+          input.contentHash ?? null,
           input.mimeType,
           input.byteSize,
           input.naturalWidth,
@@ -949,7 +1055,6 @@ export class PinboardDB {
           ts
         );
 
-      // Keep same x/y and preserve display width, adjusting height to new aspect ratio
       const aspect = input.naturalHeight / Math.max(1, input.naturalWidth);
       const newHeight = Math.max(120, Math.round(existing.width * aspect));
 
@@ -1030,13 +1135,14 @@ export class PinboardDB {
     this.db
       .prepare(
         `INSERT INTO item_revisions
-         (id, item_id, version, asset_filename, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
-         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, item_id, version, asset_filename, content_hash, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         revId,
         itemId,
         input.assetFilename,
+        input.contentHash ?? null,
         input.mimeType,
         input.byteSize,
         input.naturalWidth,
@@ -1173,9 +1279,21 @@ export class PinboardDB {
     const x = patch.x !== undefined ? patch.x : existing.x;
     const y = patch.y !== undefined ? patch.y : existing.y;
     const width = patch.width !== undefined ? Math.max(120, patch.width) : existing.width;
-    const height = patch.height !== undefined ? Math.max(80, patch.height) : existing.height;
     const currentRevisionId =
       patch.currentRevisionId !== undefined ? patch.currentRevisionId : existing.currentRevisionId;
+
+    let height = patch.height !== undefined ? Math.max(80, patch.height) : existing.height;
+    // Recompute card height when switching revisions so aspect ratio stays 1:1 with the displayed revision!
+    if (
+      patch.height === undefined &&
+      patch.currentRevisionId &&
+      patch.currentRevisionId !== existing.currentRevisionId
+    ) {
+      const targetRev = existing.revisions.find((r) => r.id === patch.currentRevisionId);
+      if (targetRev && targetRev.naturalWidth > 0 && targetRev.naturalHeight > 0) {
+        height = Math.max(120, Math.round(width * (targetRev.naturalHeight / targetRev.naturalWidth)));
+      }
+    }
     const noteBody = patch.noteBody !== undefined ? patch.noteBody : existing.noteBody;
     const noteColor = patch.noteColor !== undefined ? patch.noteColor : existing.noteColor;
 

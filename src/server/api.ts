@@ -3,7 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ActorType, CommentStatus } from "../shared/types.js";
-import type { PinboardConfig } from "./config.js";
+import { isLoopbackHost, type PinboardConfig } from "./config.js";
 import { computeDisplaySize, PinboardDB } from "./db.js";
 import { EventHub } from "./events.js";
 import { inferMimeAndExt, parseImageMetadata } from "./image-meta.js";
@@ -134,6 +134,16 @@ function isLocalOrigin(origin: string): boolean {
   }
 }
 
+function isAllowedHostHeader(hostHeader: string | undefined, config: PinboardConfig): boolean {
+  if (!isLoopbackHost(config.host)) return true;
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim().toLowerCase();
+  // Match localhost[:port], 127.0.0.1[:port], [::1][:port]
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(trimmed)) return true;
+  if (/^\[::1\](:\d+)?$/.test(trimmed)) return true;
+  return false;
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -142,6 +152,10 @@ async function handleRequest(
   config: PinboardConfig,
   webDistDir: string
 ): Promise<void> {
+  if (!isAllowedHostHeader(req.headers.host, config)) {
+    throw new HttpError(403, "Forbidden Host header (loopback access only)");
+  }
+
   const method = (req.method || "GET").toUpperCase();
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const pathname = url.pathname;
@@ -490,8 +504,13 @@ async function handleRequest(
     const buffer = Buffer.from(cleanedB64, "base64");
     if (buffer.length === 0) throw new HttpError(400, "Empty file data");
 
-    const meta = parseImageMetadata(buffer, body.filename, body.mimeType);
-    const assetFilename = db.saveAssetFile(buffer, meta.ext);
+    let meta;
+    try {
+      meta = parseImageMetadata(buffer, body.filename);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : "Unsupported or invalid image file");
+    }
+    const { filename: assetFilename, contentHash } = db.saveAssetFile(buffer, meta.ext);
 
     let sectionId = body.sectionId ?? null;
     if (!sectionId && body.sectionTitle) {
@@ -544,6 +563,7 @@ async function handleRequest(
       width,
       height,
       assetFilename,
+      contentHash,
       mimeType: meta.mimeType,
       byteSize: buffer.length,
       naturalWidth: meta.width,

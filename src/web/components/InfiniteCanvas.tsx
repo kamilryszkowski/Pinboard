@@ -65,6 +65,22 @@ function formatKb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function getActiveRevision(item: CanvasItem) {
+  return (
+    item.revisions.find((r) => r.id === item.currentRevisionId) ||
+    item.revisions[item.revisions.length - 1]
+  );
+}
+
+function getRenderedItemHeight(item: CanvasItem): number {
+  if (item.kind !== "image") return item.height;
+  const activeRev = getActiveRevision(item);
+  if (activeRev && activeRev.naturalWidth > 0 && activeRev.naturalHeight > 0) {
+    return Math.max(120, Math.round(item.width * (activeRev.naturalHeight / activeRev.naturalWidth)));
+  }
+  return item.height;
+}
+
 export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasProps>(
   (
     {
@@ -106,6 +122,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     const [itemDrag, setItemDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
     const [sectionDrag, setSectionDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
     const [pinDrag, setPinDrag] = useState<{ id: string; x: number; y: number } | null>(null);
+    const suppressNextImageClickRef = useRef(false);
 
     const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
@@ -143,7 +160,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
       for (const s of sections) boxes.push({ x: s.x, y: s.y, w: s.width, h: s.height });
       for (const it of items) {
-        boxes.push({ x: it.x, y: it.y, w: it.width, h: it.height + 64 });
+        boxes.push({ x: it.x, y: it.y, w: it.width, h: getRenderedItemHeight(it) + 64 });
       }
       if (boxes.length === 0) return null;
       const minX = Math.min(...boxes.map((b) => b.x));
@@ -195,9 +212,10 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
             const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
             const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+            const renderedH = getRenderedItemHeight(it);
             return {
               wx: it.x + dx + (px / 100) * it.width,
-              wy: it.y + dy + CARD_HEADER_OFFSET + (py / 100) * it.height,
+              wy: it.y + dy + CARD_HEADER_OFFSET + (py / 100) * renderedH,
             };
           }
         }
@@ -477,17 +495,23 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       window.addEventListener("pointerup", onUp);
     };
 
-    const handleImageClick = (e: React.MouseEvent<HTMLDivElement>, item: CanvasItem, revUrl: string) => {
+    const handleImageClick = (e: React.MouseEvent<HTMLDivElement>, item: CanvasItem) => {
+      if (suppressNextImageClickRef.current) {
+        suppressNextImageClickRef.current = false;
+        e.stopPropagation();
+        return;
+      }
       if (spacePressed || tool === "hand") return;
       e.stopPropagation();
       if (tool === "select") {
         setSelectedItemId(item.id);
         return;
       }
-      // Comment mode -> drop pin at normalized 0..100% coordinates
-      const rect = e.currentTarget.getBoundingClientRect();
-      const x = clamp(((e.clientX - rect.left) / rect.width) * 100, 0.5, 99.5);
-      const y = clamp(((e.clientY - rect.top) / rect.height) * 100, 0.5, 99.5);
+      // Measure against the rendered <img> element so pin coordinates always map 1:1 to image pixels
+      const imgEl = e.currentTarget.querySelector("img");
+      const rect = (imgEl || e.currentTarget).getBoundingClientRect();
+      const x = clamp(((e.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
+      const y = clamp(((e.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
       onSelectComment(null);
       onDraftPin({
         itemId: item.id,
@@ -509,20 +533,24 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const startX = e.clientX;
       const startY = e.clientY;
       let moved = false;
+      let latestPos: { x: number; y: number } | null = null;
 
       const onMove = (ev: PointerEvent) => {
         if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
         moved = true;
         if (c.itemId && frameEl) {
-          const rect = frameEl.getBoundingClientRect();
-          const nx = clamp(((ev.clientX - rect.left) / rect.width) * 100, 0.5, 99.5);
-          const ny = clamp(((ev.clientY - rect.top) / rect.height) * 100, 0.5, 99.5);
-          setPinDrag({ id: c.id, x: Number(nx.toFixed(2)), y: Number(ny.toFixed(2)) });
+          const imgEl = frameEl.querySelector("img");
+          const rect = (imgEl || frameEl).getBoundingClientRect();
+          const nx = clamp(((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
+          const ny = clamp(((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
+          latestPos = { x: Number(nx.toFixed(2)), y: Number(ny.toFixed(2)) };
+          setPinDrag({ id: c.id, ...latestPos });
         } else if (stageRef.current) {
           const rect = stageRef.current.getBoundingClientRect();
           const wx = (ev.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
           const wy = (ev.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
-          setPinDrag({ id: c.id, x: Math.round(wx), y: Math.round(wy) });
+          latestPos = { x: Math.round(wx), y: Math.round(wy) };
+          setPinDrag({ id: c.id, ...latestPos });
         }
       };
 
@@ -530,12 +558,15 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         if (moved) {
-          setPinDrag((current) => {
-            if (current && current.id === c.id) {
-              onMoveComment(c.id, current.x, current.y);
-            }
-            return null;
-          });
+          // Suppress the trailing click event on .card-frame so dragging a pin never opens a new draft pin!
+          suppressNextImageClickRef.current = true;
+          setTimeout(() => {
+            suppressNextImageClickRef.current = false;
+          }, 80);
+          setPinDrag(null);
+          if (latestPos) {
+            onMoveComment(c.id, latestPos.x, latestPos.y);
+          }
         } else {
           onDraftPin(null);
           if (activeCommentId === c.id) {
@@ -728,9 +759,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               );
             }
 
-            const activeRev =
-              item.revisions.find((r) => r.id === item.currentRevisionId) ||
-              item.revisions[item.revisions.length - 1];
+            const activeRev = getActiveRevision(item);
+            const renderedHeight = getRenderedItemHeight(item);
             const itemComments = commentsByItem.get(item.id) || [];
             const badgeClass =
               item.badge?.toLowerCase() === "before"
@@ -813,11 +843,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
 
                 <div
                   className="card-frame"
-                  style={{ width: item.width, height: item.height }}
+                  style={{ width: item.width, height: renderedHeight }}
                   onPointerDown={(e) => {
                     if (tool === "select") startItemDrag(e, item);
                   }}
-                  onClick={(e) => activeRev && handleImageClick(e, item, activeRev.assetUrl)}
+                  onClick={(e) => activeRev && handleImageClick(e, item)}
                 >
                   <div className="card-image-clip">
                     {activeRev && <img src={activeRev.assetUrl} alt={item.title} draggable={false} />}

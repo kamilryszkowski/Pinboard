@@ -35,15 +35,81 @@ export function inferMimeAndExt(filename?: string, contentType?: string): { mime
   if (ext && EXT_TO_MIME[ext]) {
     return { mimeType: EXT_TO_MIME[ext], ext: ext === ".jpeg" ? ".jpg" : ext };
   }
-  return { mimeType: "image/png", ext: ".png" };
+  return { mimeType: "application/octet-stream", ext: "" };
+}
+
+function parseSvgLengthPx(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("%")) return null;
+  const m = trimmed.match(/^([\d.]+)(px)?$/i);
+  if (!m) return null;
+  const val = Math.round(Number(m[1]));
+  return Number.isFinite(val) && val > 0 ? val : null;
 }
 
 /**
- * Pure-JS image dimension parser for PNG, GIF, JPEG, WebP, and SVG.
- * Falls back cleanly to 1200x800 if an unrecognized format is uploaded.
+ * Recursively scans ISOBMFF boxes to extract AVIF `ispe` (Image Spatial Extents) width & height.
  */
-export function parseImageMetadata(buffer: Buffer, filename?: string, contentType?: string): ImageDimensions {
-  const fallback = inferMimeAndExt(filename, contentType);
+function findIspeDimensions(buffer: Buffer, start: number, end: number): { width: number; height: number } | null {
+  let offset = start;
+  while (offset + 8 <= end) {
+    let size = buffer.readUInt32BE(offset);
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    let headerSize = 8;
+
+    if (size === 1) {
+      if (offset + 16 > end) break;
+      const big = buffer.readBigUInt64BE(offset + 8);
+      size = Number(big);
+      headerSize = 16;
+    } else if (size === 0) {
+      size = end - offset;
+    }
+
+    if (size < headerSize || offset + size > end) break;
+    const bodyStart = offset + headerSize;
+    const boxEnd = offset + size;
+
+    if (type === "ispe" && boxEnd - bodyStart >= 12) {
+      // FullBox: 1 byte version + 3 bytes flags + 4 bytes width + 4 bytes height
+      const width = buffer.readUInt32BE(bodyStart + 4);
+      const height = buffer.readUInt32BE(bodyStart + 8);
+      if (width > 0 && height > 0) return { width, height };
+    }
+
+    // Container boxes that wrap `ispe`
+    if (type === "meta" && boxEnd - bodyStart > 4) {
+      // `meta` is a FullBox (4-byte version+flags before child boxes)
+      const found = findIspeDimensions(buffer, bodyStart + 4, boxEnd);
+      if (found) return found;
+    } else if (type === "iprp" || type === "ipco") {
+      const found = findIspeDimensions(buffer, bodyStart, boxEnd);
+      if (found) return found;
+    }
+
+    offset = boxEnd;
+  }
+  return null;
+}
+
+function isAvifBuffer(buffer: Buffer): boolean {
+  if (buffer.length < 16) return false;
+  if (buffer.toString("ascii", 4, 8) !== "ftyp") return false;
+  const boxSize = Math.min(buffer.length, buffer.readUInt32BE(0));
+  if (boxSize < 12) return false;
+  const brands = buffer.toString("ascii", 8, boxSize);
+  return brands.includes("avif") || brands.includes("avis");
+}
+
+/**
+ * Pure-JS strict image validator & dimension parser for PNG, JPEG, GIF, WebP, AVIF, and SVG.
+ * Rejects plain text or unrecognized binary formats instead of falling back silently.
+ */
+export function parseImageMetadata(buffer: Buffer, filename?: string): ImageDimensions {
+  if (!buffer || buffer.length < 4) {
+    throw new Error(`Invalid or empty image file${filename ? `: ${filename}` : ""}`);
+  }
 
   // PNG: 8-byte signature + IHDR chunk (width at offset 16, height at offset 20)
   if (
@@ -51,29 +117,29 @@ export function parseImageMetadata(buffer: Buffer, filename?: string, contentTyp
     buffer[0] === 0x89 &&
     buffer[1] === 0x50 &&
     buffer[2] === 0x4e &&
-    buffer[3] === 0x47
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
   ) {
-    return {
-      width: buffer.readUInt32BE(16),
-      height: buffer.readUInt32BE(20),
-      mimeType: "image/png",
-      ext: ".png",
-    };
+    const width = buffer.readUInt32BE(16);
+    const height = buffer.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { width, height, mimeType: "image/png", ext: ".png" };
+    }
   }
 
-  // GIF: "GIF87a" or "GIF89a", little-endian width/height at offsets 6 and 8
+  // GIF: "GIF87a" or "GIF89a"
   if (
     buffer.length >= 10 &&
-    buffer[0] === 0x47 &&
-    buffer[1] === 0x49 &&
-    buffer[2] === 0x46
+    (buffer.toString("ascii", 0, 6) === "GIF87a" || buffer.toString("ascii", 0, 6) === "GIF89a")
   ) {
-    return {
-      width: buffer.readUInt16LE(6),
-      height: buffer.readUInt16LE(8),
-      mimeType: "image/gif",
-      ext: ".gif",
-    };
+    const width = buffer.readUInt16LE(6);
+    const height = buffer.readUInt16LE(8);
+    if (width > 0 && height > 0) {
+      return { width, height, mimeType: "image/gif", ext: ".gif" };
+    }
   }
 
   // WebP: RIFF....WEBP
@@ -101,7 +167,16 @@ export function parseImageMetadata(buffer: Buffer, filename?: string, contentTyp
     }
   }
 
-  // JPEG: scan SOF markers
+  // AVIF: ISOBMFF ftyp(avif/avis) + ispe spatial extents box
+  if (isAvifBuffer(buffer)) {
+    const dims = findIspeDimensions(buffer, 0, buffer.length);
+    if (dims) {
+      return { width: dims.width, height: dims.height, mimeType: "image/avif", ext: ".avif" };
+    }
+    throw new Error(`Could not determine AVIF dimensions${filename ? ` for ${filename}` : ""}`);
+  }
+
+  // JPEG: SOI + scan SOF markers
   if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
     let offset = 2;
     while (offset + 9 < buffer.length) {
@@ -124,36 +199,40 @@ export function parseImageMetadata(buffer: Buffer, filename?: string, contentTyp
       if (isSof && offset + 7 <= buffer.length) {
         const height = buffer.readUInt16BE(offset + 3);
         const width = buffer.readUInt16BE(offset + 5);
-        return { width, height, mimeType: "image/jpeg", ext: ".jpg" };
+        if (width > 0 && height > 0) {
+          return { width, height, mimeType: "image/jpeg", ext: ".jpg" };
+        }
       }
       if (segLen < 2) break;
       offset += segLen;
     }
-    return { width: 1200, height: 800, mimeType: "image/jpeg", ext: ".jpg" };
+    throw new Error(`Invalid or truncated JPEG file${filename ? `: ${filename}` : ""}`);
   }
 
-  // SVG: check text header for <svg
-  const head = buffer.subarray(0, Math.min(buffer.length, 4096)).toString("utf8");
-  if (head.includes("<svg")) {
-    let width = 800;
-    let height = 600;
-    const vbMatch = head.match(/viewBox\s*=\s*["']\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
-    if (vbMatch) {
-      width = Math.round(Number(vbMatch[1])) || width;
-      height = Math.round(Number(vbMatch[2])) || height;
-    } else {
-      const wMatch = head.match(/\bwidth\s*=\s*["']\s*([\d.]+)/i);
-      const hMatch = head.match(/\bheight\s*=\s*["']\s*([\d.]+)/i);
-      if (wMatch) width = Math.round(Number(wMatch[1])) || width;
-      if (hMatch) height = Math.round(Number(hMatch[1])) || height;
-    }
+  // SVG: must contain an opening <svg ...> root element (ignoring leading XML declaration / comments)
+  const head = buffer.subarray(0, Math.min(buffer.length, 8192)).toString("utf8").trimStart();
+  const svgOpenMatch = head.match(/^(?:<\?xml[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE[^>]*>\s*)*<svg\b([^>]*)>/i);
+  if (svgOpenMatch) {
+    const attrs = svgOpenMatch[1] || "";
+    const wMatch = attrs.match(/\bwidth\s*=\s*["']([^"']+)["']/i);
+    const hMatch = attrs.match(/\bheight\s*=\s*["']([^"']+)["']/i);
+    const vbMatch = attrs.match(/\bviewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i);
+
+    // Match browser intrinsic SVG sizing: explicit numeric width/height take precedence over viewBox
+    const explicitW = parseSvgLengthPx(wMatch?.[1]);
+    const explicitH = parseSvgLengthPx(hMatch?.[1]);
+    const vbW = vbMatch ? Math.round(Number(vbMatch[1])) : null;
+    const vbH = vbMatch ? Math.round(Number(vbMatch[2])) : null;
+
+    let width = explicitW ?? (explicitH && vbW && vbH ? Math.round((explicitH * vbW) / vbH) : vbW) ?? 800;
+    let height = explicitH ?? (explicitW && vbW && vbH ? Math.round((explicitW * vbH) / vbW) : vbH) ?? 600;
+    width = Math.max(1, width);
+    height = Math.max(1, height);
+
     return { width, height, mimeType: "image/svg+xml", ext: ".svg" };
   }
 
-  return {
-    width: 1200,
-    height: 800,
-    mimeType: fallback.mimeType,
-    ext: fallback.ext,
-  };
+  throw new Error(
+    `Unsupported or invalid image file${filename ? ` "${filename}"` : ""}. Supported formats: PNG, JPEG, GIF, WebP, AVIF, SVG.`
+  );
 }

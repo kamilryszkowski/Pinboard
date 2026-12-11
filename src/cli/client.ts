@@ -30,13 +30,26 @@ export async function checkHealth(config: PinboardConfig): Promise<HealthRespons
   }
 }
 
+export function isMatchingInstance(health: HealthResponse, config: PinboardConfig): boolean {
+  return path.resolve(health.homeDir) === path.resolve(config.homeDir);
+}
+
+function assertMatchingInstance(health: HealthResponse, config: PinboardConfig): void {
+  if (!isMatchingInstance(health, config)) {
+    throw new Error(
+      `Port ${config.port} is already in use by another Pinboard instance (running data dir: ${health.homeDir}, requested: ${config.homeDir}). Stop that instance or choose a different PINBOARD_PORT.`
+    );
+  }
+}
+
 function resolveServerEntry(): string {
-  // When bundled to dist/cli.js, server is dist/server.js
   const sibling = path.resolve(__dirname, "server.js");
   if (fs.existsSync(sibling)) return sibling;
   const distCandidate = path.resolve(__dirname, "../../dist/server.js");
   if (fs.existsSync(distCandidate)) return distCandidate;
-  throw new Error(`Could not locate dist/server.js (checked ${sibling} and ${distCandidate}). Run \`pnpm build\` first.`);
+  throw new Error(
+    `Could not locate dist/server.js (checked ${sibling} and ${distCandidate}). Run \`pnpm build\` first.`
+  );
 }
 
 export async function ensureServerRunning(config = getConfig()): Promise<{
@@ -46,12 +59,18 @@ export async function ensureServerRunning(config = getConfig()): Promise<{
 }> {
   const existing = await checkHealth(config);
   if (existing) {
+    assertMatchingInstance(existing, config);
     return { health: existing, started: false, url: getBaseUrl(config) };
   }
 
   ensureDataDirs(config);
   const serverEntry = resolveServerEntry();
-  const logFd = fs.openSync(config.logFile, "a");
+  const logFd = fs.openSync(config.logFile, "a", 0o600);
+  try {
+    fs.chmodSync(config.logFile, 0o600);
+  } catch {
+    // ignore on platforms without chmod support
+  }
 
   const child = spawn(process.execPath, [serverEntry], {
     detached: true,
@@ -66,11 +85,11 @@ export async function ensureServerRunning(config = getConfig()): Promise<{
   child.unref();
   fs.closeSync(logFd);
 
-  // Poll until healthy (up to 6s)
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
     const health = await checkHealth(config);
     if (health) {
+      assertMatchingInstance(health, config);
       return { health, started: true, url: getBaseUrl(config) };
     }
     await new Promise((r) => setTimeout(r, 120));
@@ -83,12 +102,20 @@ export async function ensureServerRunning(config = getConfig()): Promise<{
 
 export async function stopServer(config = getConfig()): Promise<{ stopped: boolean; pid?: number }> {
   const health = await checkHealth(config);
+  if (health) {
+    assertMatchingInstance(health, config);
+  }
   let pid = health?.pid;
 
   if (!pid && fs.existsSync(config.pidFile)) {
     try {
-      const state = JSON.parse(fs.readFileSync(config.pidFile, "utf8")) as { pid?: number };
-      pid = state.pid;
+      const state = JSON.parse(fs.readFileSync(config.pidFile, "utf8")) as {
+        pid?: number;
+        homeDir?: string;
+      };
+      if (!state.homeDir || path.resolve(state.homeDir) === path.resolve(config.homeDir)) {
+        pid = state.pid;
+      }
     } catch {
       // ignore
     }
@@ -105,7 +132,7 @@ export async function stopServer(config = getConfig()): Promise<{ stopped: boole
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
     const stillUp = await checkHealth(config);
-    if (!stillUp) return { stopped: true, pid };
+    if (!stillUp || !isMatchingInstance(stillUp, config)) return { stopped: true, pid };
     await new Promise((r) => setTimeout(r, 100));
   }
 

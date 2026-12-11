@@ -10,7 +10,7 @@ Pinboard gives AI coding agents (Antigravity, Codex, Claude Code, and any CLI-ca
 
 ## Why Pinboard?
 
-Iterating on UI with local AI agents usually turns into a messy loop of pasting screenshots into chat, trying to describe *"move that button 8px left"*, and losing track of which screenshot belongs to which branch or iteration. And while Figma's MCP server exists for AI workflows, it enforces strict rate limits (e.g., 20 read calls/month on Starter or View/Collab seats, and 200/day + 10–15/min even on paid Full/Dev seats) and requires cloud sync, accounts, and paid plans just to review local screenshots.
+Iterating on UI with local AI agents usually turns into a messy loop of pasting screenshots into chat, trying to describe *"move that button 8px left"*, and losing track of which screenshot belongs to which branch or iteration. And while Figma's MCP server exists for AI workflows, it enforces [plan- and seat-based tool-call rate limits](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/) and requires cloud sync and accounts just to review local screenshots.
 
 Pinboard replaces that loop with one persistent, zero-rate-limit local visual workbench at `http://localhost:4789`:
 
@@ -69,7 +69,7 @@ flowchart LR
 ## Quick Start
 
 ### Requirements
-- **Node.js `>= 22.5.0`** (uses built-in `node:sqlite`; no native compilation required)
+- **Node.js `>= 26.0.0`** (LTS — uses built-in `node:sqlite`; no native compilation required)
 - **pnpm** (`npm i -g pnpm`)
 
 ### Install & Link Globally
@@ -82,7 +82,7 @@ pnpm build
 pnpm install:global
 ```
 
-`pnpm install:global` symlinks:
+`pnpm install:global` **only adds** the `pinboard` entry and **never overwrites or deletes pre-existing skill files, directories, or binaries** (pass `--force` explicitly if you want to replace an existing path):
 - **Global CLI:** `~/.local/bin/pinboard` (make sure `~/.local/bin` is on your `PATH`)
 - **AI Skill (`skills/pinboard/SKILL.md`):**
   - Antigravity / standard agents: `~/.agents/skills/pinboard`
@@ -120,9 +120,9 @@ See [skills/pinboard/SKILL.md](skills/pinboard/SKILL.md) for the full agent play
 Pinboard is designed for running multiple AI threads in parallel across repositories and git worktrees without ever launching multiple servers or mixing up comments:
 
 - **One URL for everything:** Every repo and canvas lives at `http://localhost:4789`. Switch between repos and pages in the left sidebar.
-- **Canonical repo grouping:** `pinboard` resolves repos via `git rev-parse --git-common-dir`, so `/code/acme-dashboard`, `/code/acme-dashboard-billing`, and `~/.codex/worktrees/.../acme-dashboard` all group under the single `acme-dashboard` project.
-- **Per-worktree active page binding:** Uploading from a worktree writes `{ project, page, branch }` into that worktree's private git directory (`$(git rev-parse --git-dir)/pinboard.json`, invisible to `git status`). Subsequent `pinboard comments list` calls from that worktree automatically scope **only** to its bound canvas.
-- **Ambiguity guard:** If an unbound checkout (for example, two threads sharing `main`) runs `pinboard comments list` when multiple pages have open comments, Pinboard returns `ambiguous: true` with the list of pages instead of mixing threads. Pass `--page <slug>` or `--url <pinboard-url>` to target a specific canvas.
+- **Canonical repo grouping & disambiguation:** `pinboard` resolves git worktrees via `git rev-parse --git-common-dir`, so `/code/acme-dashboard`, `/code/acme-dashboard-billing`, and `~/.codex/worktrees/.../acme-dashboard` all group under the same `acme-dashboard` project — while two unrelated repos sharing a folder name (e.g. `/client-a/dashboard` and `/client-b/dashboard`) automatically get distinct projects.
+- **Per-worktree, branch-checked active page binding:** Uploading from a worktree writes `{ project, page, repoPath, branch }` into that worktree's private git directory (`$(git rev-parse --git-dir)/pinboard.json`, invisible to `git status`). Subsequent `pinboard comments list` calls from that worktree automatically scope **only** to its bound canvas — and if you switch branches in the same checkout, the old branch's binding is ignored automatically.
+- **No cross-repo leakage & ambiguity guard:** Read commands (`comments list`, `history`, `export`) are strictly read-only and never create empty pages on typos. A fresh checkout with no board never receives open comments from another unrelated repo, and if multiple pages in the current repo have open comments without a binding, Pinboard returns `ambiguous: true` so you can pass `--page <slug>` or `--url <pinboard-url>`.
 
 Check what Pinboard sees in any directory:
 
@@ -266,17 +266,20 @@ pinboard status | start | stop
 
 ---
 
-## Storage & Configuration
+## Storage, Security & Data Retention
 
-All state persists locally in `~/.pinboard/` by default:
+All state persists locally in `~/.pinboard/` by default with private user-only permissions (`0700` directories, `0600` database, logs, and media files):
 
 ```text
 ~/.pinboard/
 ├── pinboard.db       # SQLite database (WAL mode): projects, pages, sections, items, revisions, comments, replies, history
-├── assets/           # Immutable uploaded PNG, JPEG, WebP, GIF, and SVG files
+├── assets/           # Immutable uploaded PNG, JPEG, WebP, GIF, AVIF, and SVG files
 ├── server.json       # Active daemon PID, port, and URL
 └── server.log        # Background server log
 ```
+
+- **Localhost-only security boundary:** Pinboard is an unauthenticated local tool. By default it binds strictly to loopback (`127.0.0.1`), validates loopback `Host` and `Origin` headers (blocking cross-origin API calls from external websites), and serves SVGs with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox` and `X-Content-Type-Options: nosniff`. Binding to a non-loopback `PINBOARD_HOST` is refused unless `PINBOARD_ALLOW_REMOTE=1` is explicitly set.
+- **Data retention on delete:** Deleting a page, visual, or comment removes it from the active board, while uploaded files remain in `~/.pinboard/assets/` and the append-only audit trail (including deleted comment text) remains in `history_events` inside `~/.pinboard/pinboard.db`. To permanently erase all local Pinboard data, stop the server (`pinboard stop`) and remove `~/.pinboard/`.
 
 ### Environment Variables
 
@@ -284,7 +287,7 @@ All state persists locally in `~/.pinboard/` by default:
 |---|---|---|
 | `PINBOARD_HOME` | `~/.pinboard` | Directory for SQLite DB and uploaded media |
 | `PINBOARD_PORT` | `4789` | Port for the single local Pinboard server |
-| `PINBOARD_HOST` | `127.0.0.1` | Bind host |
+| `PINBOARD_HOST` | `127.0.0.1` | Loopback bind host (`PINBOARD_ALLOW_REMOTE=1` required for non-loopback) |
 | `PINBOARD_ACTOR` | `AI` | Default actor name for CLI commands (e.g. `AI (Codex)`) |
 
 ---
@@ -309,6 +312,6 @@ pnpm dev:web       # Terminal 2: Vite dev server on :5179 (proxies /api & /media
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for frontend dependency licenses (React, Lucide, Feather).
 
 *Pinboard is an independent open-source project and is not affiliated with or endorsed by Figma, Inc.*

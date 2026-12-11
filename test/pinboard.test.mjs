@@ -32,9 +32,10 @@ let imgSvg;
 function runCli(args, opts = {}) {
   const env = {
     ...process.env,
-    PINBOARD_HOME: homeDir,
-    PINBOARD_PORT: String(testPort),
+    PINBOARD_HOME: opts.homeDir || homeDir,
+    PINBOARD_PORT: String(opts.port || testPort),
     PINBOARD_HOST: "127.0.0.1",
+    ...(opts.env || {}),
   };
   const out = execFileSync(process.execPath, [cliBin, ...args], {
     cwd: opts.cwd,
@@ -43,6 +44,36 @@ function runCli(args, opts = {}) {
     input: opts.input,
   });
   return opts.json ? JSON.parse(out) : out;
+}
+
+function runCliExpectFail(args, opts = {}) {
+  try {
+    runCli(args, opts);
+    assert.fail(`Expected CLI command to fail: ${args.join(" ")}`);
+  } catch (err) {
+    return `${err.stdout || ""}${err.stderr || ""}${err.message || ""}`;
+  }
+}
+
+// Helper to craft a minimal valid AVIF header with ftyp + meta/iprp/ipco/ispe (640x360)
+function makeMinimalAvif(width, height) {
+  const box = (type, body) => {
+    const b = Buffer.alloc(8 + body.length);
+    b.writeUInt32BE(b.length, 0);
+    b.write(type, 4, 4, "ascii");
+    body.copy(b, 8);
+    return b;
+  };
+  const ftyp = box("ftyp", Buffer.from("avif\0\0\0\0avifmif1", "ascii"));
+  const ispeBody = Buffer.alloc(12);
+  ispeBody.writeUInt32BE(0, 0); // version + flags
+  ispeBody.writeUInt32BE(width, 4);
+  ispeBody.writeUInt32BE(height, 8);
+  const ipco = box("ipco", box("ispe", ispeBody));
+  const iprp = box("iprp", ipco);
+  const metaBody = Buffer.concat([Buffer.alloc(4), iprp]);
+  const meta = box("meta", metaBody);
+  return Buffer.concat([ftyp, meta]);
 }
 
 describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", () => {
@@ -375,6 +406,162 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     );
     assert.equal(byUrl.comments.length, 1);
     assert.equal(byUrl.comments[0].body, "Fix B");
+
+    // Switching branches in wtA from feature-a to feature-c must NOT reuse feature-a's board!
+    git(["checkout", "-b", "feature-c"], wtA);
+    const listOnC = runCli(["comments", "list", "--status", "open", "--json"], { cwd: wtA, json: true });
+    assert.equal(listOnC.ambiguous, true);
+    assert.equal(listOnC.comments.length, 0);
+  });
+
+  it("disambiguates two unrelated repos with the same basename and isolates fresh checkouts", () => {
+    const repo1 = path.join(tmpDir, "client-a", "dashboard");
+    const repo2 = path.join(tmpDir, "client-b", "dashboard");
+    const freshRepo = path.join(tmpDir, "brand-new-repo");
+    fs.mkdirSync(repo1, { recursive: true });
+    fs.mkdirSync(repo2, { recursive: true });
+    fs.mkdirSync(freshRepo, { recursive: true });
+
+    const git = (args, cwd) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+
+    for (const r of [repo1, repo2, freshRepo]) {
+      git(["init", "-b", "main"], r);
+      fs.writeFileSync(path.join(r, "README.md"), "# repo\n");
+      git(["add", "README.md"], r);
+      git(["commit", "-m", "init"], r);
+    }
+
+    const u1 = runCli(["upload", imgSvg, "--page", "home", "--title", "Client A", "--json"], { cwd: repo1, json: true });
+    const u2 = runCli(["upload", imgSvg, "--page", "home", "--title", "Client B", "--json"], { cwd: repo2, json: true });
+    assert.notEqual(u1.project.id, u2.project.id);
+    assert.notEqual(u1.project.slug, u2.project.slug);
+
+    // Fresh checkout with no Pinboard board must NOT receive comments from other repos
+    const freshComments = runCli(["comments", "list", "--status", "open", "--json"], { cwd: freshRepo, json: true });
+    assert.equal(freshComments.unmatchedProject, true);
+    assert.equal(freshComments.comments.length, 0);
+
+    // Read-only comments list on misspelled page must fail and NOT create an empty page
+    const errMsg = runCliExpectFail(
+      ["comments", "list", "--project", u1.project.slug, "--page", "typo-nonexistent-page", "--json"],
+      { cwd: repo1 }
+    );
+    assert.ok(errMsg.includes("Page not found"));
+    const pagesAfter = runCli(["page", "list", "--project", u1.project.slug, "--json"], { cwd: repo1, json: true });
+    assert.equal(pagesAfter.pages.some((p) => p.slug === "typo-nonexistent-page"), false);
+  });
+
+  it("enforces batch pre-validation, content-hash idempotency, image validation (plain text / AVIF / SVG), and revision aspect ratio", async () => {
+    const plainText = path.join(tmpDir, "fake.png");
+    fs.writeFileSync(plainText, "hello this is plain text, not an image");
+    const errTxt = runCliExpectFail(["upload", plainText, "--project", "AcmeApp", "--page", "img-validation"]);
+    assert.ok(errTxt.includes("Unsupported or invalid image"));
+
+    // Batch with missing afterFile must abort BEFORE committing the note or beforeFile
+    const badManifest = {
+      project: "AcmeApp",
+      page: "atomic-batch-check",
+      notes: [{ slotKey: "n1", title: "Should Not Exist", body: "abort me" }],
+      items: [{ beforeFile: imgA, afterFile: path.join(tmpDir, "missing-after.png"), title: "Broken Pair" }],
+    };
+    runCliExpectFail(["batch", "--manifest", "-"], { input: JSON.stringify(badManifest) });
+    const checkPages = runCli(["page", "list", "--project", "AcmeApp", "--json"], { json: true });
+    assert.equal(checkPages.pages.some((p) => p.slug === "atomic-batch-check"), false);
+
+    // Re-running identical batch manifest must be idempotent (no redundant v2 revision!)
+    const goodManifest = {
+      project: "AcmeApp",
+      page: "idempotent-check",
+      items: [{ file: imgSvg, title: "Stable Screen", slotKey: "stable-slot" }],
+    };
+    const r1 = runCli(["batch", "--manifest", "-", "--json"], { input: JSON.stringify(goodManifest), json: true });
+    const r2 = runCli(["batch", "--manifest", "-", "--json"], { input: JSON.stringify(goodManifest), json: true });
+    assert.equal(r1.items[0].revisions.length, 1);
+    assert.equal(r2.items[0].revisions.length, 1);
+
+    // SVG with explicit width/height != viewBox must use explicit width/height
+    const explicitSvg = path.join(tmpDir, "explicit.svg");
+    fs.writeFileSync(
+      explicitSvg,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="250" viewBox="0 0 800 500"><rect width="800" height="500"/></svg>`
+    );
+    const svgUp = runCli(
+      ["upload", explicitSvg, "--project", "AcmeApp", "--page", "idempotent-check", "--slot", "aspect-test", "--json"],
+      { json: true }
+    );
+    assert.equal(svgUp.items[0].revisions[0].naturalWidth, 400);
+    assert.equal(svgUp.items[0].revisions[0].naturalHeight, 250);
+
+    // AVIF dimension parsing via ispe box (640x360) + switching back to v1 recomputes height
+    const avifPath = path.join(tmpDir, "sample.avif");
+    fs.writeFileSync(avifPath, makeMinimalAvif(640, 360));
+    const avifUp = runCli(
+      ["upload", avifPath, "--project", "AcmeApp", "--page", "idempotent-check", "--slot", "aspect-test", "--json"],
+      { json: true }
+    );
+    assert.equal(avifUp.items[0].revisions[1].naturalWidth, 640);
+    assert.equal(avifUp.items[0].revisions[1].naturalHeight, 360);
+    const heightV2 = avifUp.items[0].height;
+    const rev1Id = avifUp.items[0].revisions[0].id;
+    const patchRes = await fetch(`http://127.0.0.1:${testPort}/api/items/${avifUp.items[0].id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ currentRevisionId: rev1Id }),
+    });
+    const patched = await patchRes.json();
+    assert.notEqual(patched.item.height, heightV2);
+    assert.equal(patched.item.height, Math.round(patched.item.width * (250 / 400)));
+  });
+
+  it("blocks different PINBOARD_HOME on same port, validates private file perms, and preserves existing skills on install", () => {
+    // 1. Different PINBOARD_HOME on the same port must fail instead of writing to the first instance
+    const otherHome = path.join(tmpDir, "other-home");
+    const mismatchErr = runCliExpectFail(["project", "list", "--json"], { homeDir: otherHome });
+    assert.ok(mismatchErr.includes("another Pinboard instance"));
+
+    // 2. Private directory & DB file permissions (0700 / 0600 on POSIX)
+    if (process.platform !== "win32") {
+      const dirMode = fs.statSync(homeDir).mode & 0o777;
+      const dbMode = fs.statSync(path.join(homeDir, "pinboard.db")).mode & 0o777;
+      assert.equal(dirMode, 0o700);
+      assert.equal(dbMode, 0o600);
+    }
+
+    // 3. Installer must NEVER overwrite or delete pre-existing skill directories or sibling skills
+    const fakeHome = path.join(tmpDir, "fake-home");
+    const existingSkillDir = path.join(fakeHome, ".codex", "skills", "pinboard");
+    const siblingSkillDir = path.join(fakeHome, ".codex", "skills", "other-skill");
+    fs.mkdirSync(existingSkillDir, { recursive: true });
+    fs.mkdirSync(siblingSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(existingSkillDir, "custom.md"), "do not delete me");
+    fs.writeFileSync(path.join(siblingSkillDir, "keep.md"), "sibling skill");
+
+    let installFailed = false;
+    try {
+      execFileSync(process.execPath, [path.join(repoRoot, "scripts", "install-skills.mjs")], {
+        env: { ...process.env, HOME: fakeHome },
+        encoding: "utf8",
+      });
+    } catch {
+      installFailed = true;
+    }
+    assert.equal(installFailed, true, "Installer should exit non-zero when skipping a conflicting path");
+    assert.equal(fs.readFileSync(path.join(existingSkillDir, "custom.md"), "utf8"), "do not delete me");
+    assert.equal(fs.readFileSync(path.join(siblingSkillDir, "keep.md"), "utf8"), "sibling skill");
+    // Meanwhile non-conflicting targets (~/.agents/skills/pinboard and ~/.local/bin/pinboard) were linked!
+    assert.ok(fs.lstatSync(path.join(fakeHome, ".agents", "skills", "pinboard")).isSymbolicLink());
+    assert.ok(fs.lstatSync(path.join(fakeHome, ".local", "bin", "pinboard")).isSymbolicLink());
   });
 
   it("stops the background server cleanly", () => {

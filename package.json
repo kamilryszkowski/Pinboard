@@ -21,19 +21,29 @@
   "bin": {
     "pinboard": "./bin/pinboard.mjs"
   },
+  "files": [
+    "bin/",
+    "dist/",
+    "skills/",
+    "scripts/install-skills.mjs",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
   "scripts": {
     "dev:web": "vite",
     "dev:server": "node --watch dist/server.js",
     "build:web": "vite build",
     "build:node": "node scripts/build-node.mjs",
     "build": "pnpm run build:web && pnpm run build:node",
+    "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
     "test": "pnpm run build:node && node --test test/*.test.mjs",
     "start": "node dist/server.js",
     "install:global": "node scripts/install-skills.mjs"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=26.0.0"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
