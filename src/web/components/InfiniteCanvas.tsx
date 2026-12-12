@@ -611,6 +611,33 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     const gridStep = Math.max(12, 24 * cam.zoom);
     const pinScale = 1 / cam.zoom;
 
+    // Viewport culling (with generous 450px screen-space buffer) so large 50+ screenshot boards
+    // never exhaust GPU compositor tile budgets when zoomed in
+    const visibleItems = useMemo(() => {
+      const pad = 450 / Math.max(0.08, cam.zoom);
+      const vpLeft = -cam.x / cam.zoom - pad;
+      const vpTop = -cam.y / cam.zoom - pad;
+      const vpRight = (stageSize.w - cam.x) / cam.zoom + pad;
+      const vpBottom = (stageSize.h - cam.y) / cam.zoom + pad;
+      const activeCommentItemId = activeCommentId
+        ? comments.find((c) => c.id === activeCommentId)?.itemId || null
+        : null;
+
+      return items.filter((it) => {
+        if (
+          it.id === selectedItemId ||
+          it.id === itemDrag?.id ||
+          it.id === activeCommentItemId ||
+          it.id === draftPin?.itemId ||
+          (sectionDrag && it.sectionId === sectionDrag.id)
+        ) {
+          return true;
+        }
+        const h = getRenderedItemHeight(it) + 96;
+        return it.x + it.width >= vpLeft && it.x <= vpRight && it.y + h >= vpTop && it.y <= vpBottom;
+      });
+    }, [items, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPin, comments]);
+
     // Minimap geometry
     const minimapData = useMemo(() => {
       const bounds = computeBounds();
@@ -701,7 +728,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         <div
           className="canvas-world"
           style={{
-            transform: `translate3d(${cam.x}px, ${cam.y}px, 0) scale(${cam.zoom})`,
+            transform: `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`,
           }}
         >
           {/* Sections */}
@@ -735,8 +762,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             );
           })}
 
-          {/* Items (Images & Notes) */}
-          {items.map((item) => {
+          {/* Items (Images & Notes) — viewport-culled for large boards */}
+          {visibleItems.map((item) => {
             const dx =
               (itemDrag?.id === item.id ? itemDrag.dx : 0) +
               (sectionDrag && item.sectionId === sectionDrag.id ? sectionDrag.dx : 0);
@@ -870,7 +897,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   onClick={(e) => activeRev && handleImageClick(e, item)}
                 >
                   <div className="card-image-clip">
-                    {activeRev && <img src={activeRev.assetUrl} alt={item.title} draggable={false} />}
+                    {activeRev && (
+                      <img src={activeRev.assetUrl} alt={item.title} draggable={false} decoding="async" />
+                    )}
                   </div>
 
                   {/* Pins anchored to this item */}
