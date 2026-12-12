@@ -573,8 +573,22 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       assert.equal(dbMode, 0o600);
     }
 
-    // 3. Installer must NEVER overwrite or delete pre-existing skill directories or sibling skills
+    // 3. Installer must NEVER overwrite or delete pre-existing skill directories or sibling skills,
+    //    AND must install a standalone runtime into ~/.pinboard/install so deleting the clone keeps working.
     const fakeHome = path.join(tmpDir, "fake-home");
+    const tempClone = path.join(tmpDir, "temp-clone");
+    fs.mkdirSync(path.join(tempClone, "dist", "web"), { recursive: true });
+    fs.cpSync(path.join(repoRoot, "bin"), path.join(tempClone, "bin"), { recursive: true });
+    fs.cpSync(path.join(repoRoot, "dist", "cli.js"), path.join(tempClone, "dist", "cli.js"));
+    fs.cpSync(path.join(repoRoot, "dist", "server.js"), path.join(tempClone, "dist", "server.js"));
+    if (fs.existsSync(path.join(repoRoot, "dist", "web", "index.html"))) {
+      fs.cpSync(path.join(repoRoot, "dist", "web"), path.join(tempClone, "dist", "web"), { recursive: true });
+    } else {
+      fs.writeFileSync(path.join(tempClone, "dist", "web", "index.html"), "<!doctype html><title>Pinboard</title>");
+    }
+    fs.cpSync(path.join(repoRoot, "skills"), path.join(tempClone, "skills"), { recursive: true });
+    fs.cpSync(path.join(repoRoot, "scripts", "install-skills.mjs"), path.join(tempClone, "scripts", "install-skills.mjs"));
+
     const existingSkillDir = path.join(fakeHome, ".codex", "skills", "pinboard");
     const siblingSkillDir = path.join(fakeHome, ".codex", "skills", "other-skill");
     fs.mkdirSync(existingSkillDir, { recursive: true });
@@ -584,8 +598,8 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
 
     let installFailed = false;
     try {
-      execFileSync(process.execPath, [path.join(repoRoot, "scripts", "install-skills.mjs")], {
-        env: { ...process.env, HOME: fakeHome },
+      execFileSync(process.execPath, [path.join(tempClone, "scripts", "install-skills.mjs")], {
+        env: { ...process.env, HOME: fakeHome, PINBOARD_HOME: "" },
         encoding: "utf8",
       });
     } catch {
@@ -594,9 +608,23 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.equal(installFailed, true, "Installer should exit non-zero when skipping a conflicting path");
     assert.equal(fs.readFileSync(path.join(existingSkillDir, "custom.md"), "utf8"), "do not delete me");
     assert.equal(fs.readFileSync(path.join(siblingSkillDir, "keep.md"), "utf8"), "sibling skill");
-    // Meanwhile non-conflicting targets (~/.agents/skills/pinboard and ~/.local/bin/pinboard) were linked!
-    assert.ok(fs.lstatSync(path.join(fakeHome, ".agents", "skills", "pinboard")).isSymbolicLink());
-    assert.ok(fs.lstatSync(path.join(fakeHome, ".local", "bin", "pinboard")).isSymbolicLink());
+
+    // Delete the cloned repo completely — installed CLI & non-conflicting skill must still work!
+    fs.rmSync(tempClone, { recursive: true, force: true });
+
+    const installedSkill = path.join(fakeHome, ".agents", "skills", "pinboard", "SKILL.md");
+    const installedCli = path.join(fakeHome, ".local", "bin", "pinboard");
+    assert.ok(fs.readFileSync(installedSkill, "utf8").includes("Pinboard Visual Review Skill"));
+    assert.ok(fs.lstatSync(installedCli).isSymbolicLink());
+    assert.ok(
+      fs.readlinkSync(installedCli).includes(path.join(".pinboard", "install")),
+      "CLI symlink should point to standalone ~/.pinboard/install copy"
+    );
+    const helpOut = execFileSync(process.execPath, [installedCli, "--help"], {
+      env: { ...process.env, HOME: fakeHome },
+      encoding: "utf8",
+    });
+    assert.ok(helpOut.includes("pinboard upload"));
   });
 
   it("stops the background server cleanly", () => {

@@ -50,7 +50,7 @@
     "install:global": "node scripts/install-skills.mjs"
   },
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=24.0.0"
   },
   "packageManager": "pnpm@12.5.1",
   "dependencies": {
