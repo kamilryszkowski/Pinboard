@@ -414,25 +414,35 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         setIsPanning(false);
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
-        if (!moved) {
-          setSelectedItemId(null);
-          if (activeCommentId || draftPin) {
-            onSelectComment(null);
-            onDraftPin(null);
-          } else if (tool === "comment" && ev.altKey) {
-            // Alt+click on blank canvas drops a free canvas pin
-            const rect = stageRef.current!.getBoundingClientRect();
-            const wx = (ev.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
-            const wy = (ev.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
-            onDraftPin({
-              itemId: null,
-              revisionId: null,
-              x: wx,
-              y: wy,
-              screenX: ev.clientX,
-              screenY: ev.clientY,
-            });
-          }
+        if (moved) {
+          suppressNextImageClickRef.current = true;
+          setTimeout(() => {
+            suppressNextImageClickRef.current = false;
+          }, 80);
+          return;
+        }
+        setSelectedItemId(null);
+        if (activeCommentId || draftPin) {
+          // Dismissing an open thread or draft must not also trigger a new comment on the clicked card
+          suppressNextImageClickRef.current = true;
+          setTimeout(() => {
+            suppressNextImageClickRef.current = false;
+          }, 80);
+          onSelectComment(null);
+          onDraftPin(null);
+        } else if (tool === "comment" && ev.altKey) {
+          // Alt+click on blank canvas drops a free canvas pin
+          const rect = stageRef.current!.getBoundingClientRect();
+          const wx = (ev.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
+          const wy = (ev.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
+          onDraftPin({
+            itemId: null,
+            revisionId: null,
+            x: wx,
+            y: wy,
+            screenX: ev.clientX,
+            screenY: ev.clientY,
+          });
         }
       };
       window.addEventListener("pointermove", onMove);
@@ -506,6 +516,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       e.stopPropagation();
       if (tool === "select") {
         setSelectedItemId(item.id);
+        return;
+      }
+      if (activeCommentId || draftPin) {
+        onSelectComment(null);
+        onDraftPin(null);
         return;
       }
       // Measure against the rendered <img> element so pin coordinates always map 1:1 to image pixels
