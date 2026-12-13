@@ -97,6 +97,16 @@ function getStr(flags: ParsedArgs["flags"], ...keys: string[]): string | undefin
   return undefined;
 }
 
+function getStrList(flags: ParsedArgs["flags"], ...keys: string[]): string[] {
+  const out: string[] = [];
+  for (const k of keys) {
+    const v = flags[k];
+    if (typeof v === "string") out.push(v);
+    else if (Array.isArray(v)) out.push(...v);
+  }
+  return out;
+}
+
 function getBool(flags: ParsedArgs["flags"], ...keys: string[]): boolean {
   return keys.some((k) => flags[k] === true || flags[k] === "true");
 }
@@ -531,8 +541,8 @@ Uploading Visuals & Notes (auto-starts server):
 
 Comments & Feedback Loop:
   pinboard comments list [--page <slug> | --url <url>] [--project <p>] [--all] [--status open|resolved|all] [--json]
-  pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> --body <text> [--author <name>]
-  pinboard comments reply <commentId> --body <text> [--author <name>] [--resolve]
+  pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--body <text>] [--attach <img...>] [--author <name>]
+  pinboard comments reply <commentId> [--body <text>] [--attach <img...>] [--author <name>] [--resolve]
   pinboard comments resolve <commentId> [--author <name>]
   pinboard comments reopen <commentId> [--author <name>]
   pinboard comments edit <commentId> --body <text> [--author <name>]
@@ -1255,9 +1265,15 @@ export async function main(argv: string[]): Promise<void> {
                 : `Canvas @ (${c.x}, ${c.y})`;
               const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
               lines.push(`[${c.projectName} / ${c.pageTitle}] #${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
-              lines.push(`  ${c.author}: ${c.body}`);
+              if (c.body) lines.push(`  ${c.author}: ${c.body}`);
+              for (const att of c.attachments || []) {
+                lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+              }
               for (const r of c.replies) {
-                lines.push(`  ↳ ${r.author}: ${r.body}`);
+                if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
+                for (const att of r.attachments || []) {
+                  lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+                }
               }
               lines.push(`  ${c.url}`);
               lines.push("");
@@ -1290,9 +1306,15 @@ export async function main(argv: string[]): Promise<void> {
               : `Canvas @ (${c.x}, ${c.y})`;
             const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
             lines.push(`#${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
-            lines.push(`  ${c.author}: ${c.body}`);
+            if (c.body) lines.push(`  ${c.author}: ${c.body}`);
+            for (const att of c.attachments || []) {
+              lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+            }
             for (const r of c.replies) {
-              lines.push(`  ↳ ${r.author}: ${r.body}`);
+              if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
+              for (const att of r.attachments || []) {
+                lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+              }
             }
             lines.push("");
           }
@@ -1331,9 +1353,15 @@ export async function main(argv: string[]): Promise<void> {
             : `Canvas @ (${c.x}, ${c.y})`;
           const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
           lines.push(`[${c.projectName} / ${c.pageTitle}] #${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
-          lines.push(`  ${c.author}: ${c.body}`);
+          if (c.body) lines.push(`  ${c.author}: ${c.body}`);
+          for (const att of c.attachments || []) {
+            lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+          }
           for (const r of c.replies) {
-            lines.push(`  ↳ ${r.author}: ${r.body}`);
+            if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
+            for (const att of r.attachments || []) {
+              lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+            }
           }
           lines.push(`  ${c.url}`);
           lines.push("");
@@ -1343,9 +1371,22 @@ export async function main(argv: string[]): Promise<void> {
       }
 
       if (sub === "add" || sub === "create") {
+        const body = getStr(flags, "body") || "";
+        const attachFiles = getStrList(flags, "attach");
+        if (!body.trim() && attachFiles.length === 0) {
+          throw new Error("Provide --body <text> and/or --attach <image-path>");
+        }
+        if (attachFiles.length > 0) {
+          validateImageFilesUpFront(attachFiles);
+        }
+        const attachments = attachFiles.map((f) => {
+          const abs = path.resolve(f);
+          return {
+            filename: path.basename(abs),
+            dataBase64: fs.readFileSync(abs).toString("base64"),
+          };
+        });
         const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
-        const body = getStr(flags, "body");
-        if (!body) throw new Error("Missing --body <text>");
         const x = Number(getStr(flags, "x") ?? 50);
         const y = Number(getStr(flags, "y") ?? 50);
         const { actor, actorType } = getActor(flags);
@@ -1359,6 +1400,7 @@ export async function main(argv: string[]): Promise<void> {
               x,
               y,
               body,
+              attachments,
               author: actor,
               authorType: actorType,
             }),
@@ -1371,16 +1413,29 @@ export async function main(argv: string[]): Promise<void> {
 
       if (sub === "reply") {
         const commentId = positionals[2] || getStr(flags, "id");
-        const body = getStr(flags, "body");
+        const body = getStr(flags, "body") || "";
+        const attachFiles = getStrList(flags, "attach");
         if (!commentId) throw new Error("Provide comment ID: `pinboard comments reply <commentId> --body \"...\"`");
-        if (!body) throw new Error("Missing --body <text>");
+        if (!body.trim() && attachFiles.length === 0) {
+          throw new Error("Provide --body <text> and/or --attach <image-path>");
+        }
+        if (attachFiles.length > 0) {
+          validateImageFilesUpFront(attachFiles);
+        }
+        const attachments = attachFiles.map((f) => {
+          const abs = path.resolve(f);
+          return {
+            filename: path.basename(abs),
+            dataBase64: fs.readFileSync(abs).toString("base64"),
+          };
+        });
         const { actor, actorType } = getActor(flags);
         const res = await apiRequest<{ comment: CommentThread }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}/replies`,
           {
             method: "POST",
-            body: JSON.stringify({ body, author: actor, authorType: actorType }),
+            body: JSON.stringify({ body, attachments, author: actor, authorType: actorType }),
           }
         );
         let finalComment = res.comment;
@@ -1498,8 +1553,12 @@ export async function main(argv: string[]): Promise<void> {
         "",
         `## Comments (${detail.comments.length})`,
         ...detail.comments.flatMap((c) => [
-          `- **#${c.number} [${c.status}]** ${c.itemTitle || "Canvas"} @ ${c.x}%, ${c.y}% — ${c.author}: ${c.body}`,
-          ...c.replies.map((r) => `  - ${r.author}: ${r.body}`),
+          `- **#${c.number} [${c.status}]** ${c.itemTitle || "Canvas"} @ ${c.x}%, ${c.y}% — ${c.author}: ${c.body || "(image attachment)"}`,
+          ...(c.attachments || []).map((a) => `  - Attachment: \`${a.originalName}\` (${a.filePath})`),
+          ...c.replies.flatMap((r) => [
+            `  - ${r.author}: ${r.body || "(image attachment)"}`,
+            ...(r.attachments || []).map((a) => `    - Attachment: \`${a.originalName}\` (${a.filePath})`),
+          ]),
         ]),
       ];
       console.log(lines.join("\n"));

@@ -40,7 +40,7 @@ interface InfiniteCanvasProps {
   draftPins: DraftPin[];
   activeDraftId: string | null;
   onSelectComment: (comment: CommentThread | null, screenAnchor?: { x: number; y: number }) => void;
-  onStartDraft: (draft: Omit<DraftPin, "id" | "body">) => void;
+  onStartDraft: (draft: Omit<DraftPin, "id" | "body" | "attachments">) => void;
   onSelectDraft: (draft: DraftPin, anchor: { x: number; y: number }) => void;
   onDismissDraft: () => void;
   onMoveComment: (commentId: string, x: number, y: number) => void;
@@ -956,18 +956,23 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   {draftPins
                     .filter((d) => d.itemId === item.id)
                     .map((d) => {
-                      const hasText = d.body.trim().length > 0;
+                      const hasContent = d.body.trim().length > 0 || d.attachments.length > 0;
                       const isActive = d.id === activeDraftId;
+                      const previewText =
+                        d.body.trim() ||
+                        (d.attachments.length === 1
+                          ? `[${d.attachments[0].filename}]`
+                          : `[${d.attachments.length} images]`);
                       return (
                         <div
                           key={d.id}
-                          className={`pin-marker draft ${hasText ? "pending" : ""} ${isActive ? "active" : ""}`}
+                          className={`pin-marker draft ${hasContent ? "pending" : ""} ${isActive ? "active" : ""}`}
                           style={{
                             left: `${d.x}%`,
                             top: `${d.y}%`,
                             transform: `translate(0, -100%) scale(${pinScale})`,
                           }}
-                          title={hasText ? `Pending draft (not posted): ${d.body}` : "New draft comment"}
+                          title={hasContent ? `Pending draft (not posted): ${previewText}` : "New draft comment"}
                           onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -979,7 +984,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                             }
                           }}
                         >
-                          {hasText ? "…" : "+"}
+                          {hasContent ? "…" : "+"}
                         </div>
                       );
                     })}
@@ -1026,18 +1031,23 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           {draftPins
             .filter((d) => !d.itemId)
             .map((d) => {
-              const hasText = d.body.trim().length > 0;
+              const hasContent = d.body.trim().length > 0 || d.attachments.length > 0;
               const isActive = d.id === activeDraftId;
+              const previewText =
+                d.body.trim() ||
+                (d.attachments.length === 1
+                  ? `[${d.attachments[0].filename}]`
+                  : `[${d.attachments.length} images]`);
               return (
                 <div
                   key={d.id}
-                  className={`pin-marker draft ${hasText ? "pending" : ""} ${isActive ? "active" : ""}`}
+                  className={`pin-marker draft ${hasContent ? "pending" : ""} ${isActive ? "active" : ""}`}
                   style={{
                     left: d.x,
                     top: d.y,
                     transform: `translate(0, -100%) scale(${pinScale})`,
                   }}
-                  title={hasText ? `Pending draft (not posted): ${d.body}` : "New draft comment"}
+                  title={hasContent ? `Pending draft (not posted): ${previewText}` : "New draft comment"}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -1049,7 +1059,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     }
                   }}
                 >
-                  {hasText ? "…" : "+"}
+                  {hasContent ? "…" : "+"}
                 </div>
               );
             })}

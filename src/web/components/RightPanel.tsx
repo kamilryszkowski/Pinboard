@@ -127,7 +127,23 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       {c.status === "resolved" ? <RotateCcw size={12} /> : <Check size={13} />}
                     </button>
                   </div>
-                  <div className="clist-body">{c.body}</div>
+                  {c.body && <div className="clist-body">{c.body}</div>}
+                  {c.attachments && c.attachments.length > 0 && (
+                    <div className="clist-attachments">
+                      {c.attachments.slice(0, 4).map((att) => (
+                        <img
+                          key={att.id}
+                          src={att.assetUrl}
+                          alt={att.originalName}
+                          className="clist-att-thumb"
+                          decoding="async"
+                        />
+                      ))}
+                      {c.attachments.length > 4 && (
+                        <span className="clist-att-more">+{c.attachments.length - 4}</span>
+                      )}
+                    </div>
+                  )}
                   <div className="clist-foot">
                     <span>
                       {c.author} · {relativeTime(c.createdAt)}

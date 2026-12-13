@@ -678,6 +678,78 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.ok(seq2.items[0].x > seq1.items[0].x + seq1.items[0].width);
   });
 
+  it("supports image attachments on comments and replies (CLI + HTTP media + local filePath)", async () => {
+    // 1. Comment with text + image attachment
+    const created = runCli(
+      [
+        "comments",
+        "add",
+        "--project",
+        "AcmeApp",
+        "--page",
+        "vertical-group-layout",
+        "--x",
+        "40",
+        "--y",
+        "45",
+        "--body",
+        "Match this reference spacing",
+        "--attach",
+        imgSvg,
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(created.comment.attachments.length, 1);
+    const att = created.comment.attachments[0];
+    assert.equal(att.originalName, "mockup.svg");
+    assert.equal(att.naturalWidth, 800);
+    assert.equal(att.naturalHeight, 500);
+    assert.ok(fs.existsSync(att.filePath), "Attachment filePath must exist on disk for AI agents to read");
+    const mediaRes = await fetch(`http://127.0.0.1:${testPort}${att.assetUrl}`);
+    assert.equal(mediaRes.status, 200);
+
+    // 2. Image-only reply (no --body required when --attach is supplied)
+    const replied = runCli(
+      [
+        "comments",
+        "reply",
+        created.comment.id,
+        "--attach",
+        imgA,
+        "--author",
+        "AI (Antigravity)",
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(replied.comment.replies.length, 1);
+    assert.equal(replied.comment.replies[0].body, "");
+    assert.equal(replied.comment.replies[0].attachments.length, 1);
+    assert.equal(replied.comment.replies[0].attachments[0].originalName, "before.png");
+
+    // 3. Human-readable CLI output lists attachment file paths clearly
+    const textList = runCli(["comments", "list", "--project", "AcmeApp", "--page", "vertical-group-layout", "--status", "open"]);
+    assert.ok(textList.includes("[attachment] mockup.svg"));
+    assert.ok(textList.includes(att.filePath));
+    assert.ok(textList.includes("[attachment] before.png"));
+
+    // 4. Rejects non-image attachments
+    const bogus = path.join(tmpDir, "not-an-image.png");
+    fs.writeFileSync(bogus, "plain text");
+    const errOut = runCliExpectFail([
+      "comments",
+      "add",
+      "--project",
+      "AcmeApp",
+      "--page",
+      "vertical-group-layout",
+      "--attach",
+      bogus,
+    ]);
+    assert.ok(errOut.includes("Unsupported or invalid image"));
+  });
+
   it("stops the background server cleanly", () => {
     const stopped = runCli(["stop", "--json"], { json: true });
     assert.equal(stopped.stopped, true);

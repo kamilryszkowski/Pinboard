@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type {
   ActorType,
   CanvasItem,
+  CommentAttachment,
   CommentReply,
   CommentStatus,
   CommentThread,
@@ -184,6 +185,19 @@ export class PinboardDB {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS comment_attachments (
+        id TEXT PRIMARY KEY,
+        comment_id TEXT NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+        reply_id TEXT REFERENCES comment_replies(id) ON DELETE CASCADE,
+        asset_filename TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL,
+        natural_width INTEGER NOT NULL,
+        natural_height INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS history_events (
         id TEXT PRIMARY KEY,
         project_id TEXT,
@@ -201,6 +215,7 @@ export class PinboardDB {
       CREATE INDEX IF NOT EXISTS idx_history_page_created ON history_events(page_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_history_project_created ON history_events(project_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_comments_page ON comments(page_id, number ASC);
+      CREATE INDEX IF NOT EXISTS idx_comment_attachments_comment ON comment_attachments(comment_id, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_items_page ON items(page_id);
       CREATE INDEX IF NOT EXISTS idx_projects_repo_path ON projects(repo_path);
     `);
@@ -1367,13 +1382,30 @@ export class PinboardDB {
 
   // ---------- Comments & Replies ----------
 
-  private mapReply(row: Record<string, unknown>): CommentReply {
+  private mapAttachment(row: Record<string, unknown>): CommentAttachment {
+    const assetFilename = String(row.asset_filename);
+    return {
+      id: String(row.id),
+      assetFilename,
+      assetUrl: `/media/${encodeURIComponent(assetFilename)}`,
+      filePath: path.join(this.config.assetsDir, assetFilename),
+      originalName: String(row.original_name),
+      mimeType: String(row.mime_type),
+      byteSize: Number(row.byte_size),
+      naturalWidth: Number(row.natural_width),
+      naturalHeight: Number(row.natural_height),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  private mapReply(row: Record<string, unknown>, attachments: CommentAttachment[] = []): CommentReply {
     return {
       id: String(row.id),
       commentId: String(row.comment_id),
       author: String(row.author),
       authorType: String(row.author_type) as ActorType,
       body: String(row.body),
+      attachments,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -1399,6 +1431,32 @@ export class PinboardDB {
     const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
     if (!rows.length) return [];
 
+    const attachmentRows = this.db
+      .prepare(
+        `SELECT a.* FROM comment_attachments a
+         JOIN comments c ON c.id = a.comment_id
+         WHERE c.page_id = ?
+         ORDER BY a.created_at ASC`
+      )
+      .all(pageId) as Record<string, unknown>[];
+
+    const commentAttMap = new Map<string, CommentAttachment[]>();
+    const replyAttMap = new Map<string, CommentAttachment[]>();
+    for (const ar of attachmentRows) {
+      const att = this.mapAttachment(ar);
+      const replyId = ar.reply_id ? String(ar.reply_id) : null;
+      if (replyId) {
+        const list = replyAttMap.get(replyId) || [];
+        list.push(att);
+        replyAttMap.set(replyId, list);
+      } else {
+        const cid = String(ar.comment_id);
+        const list = commentAttMap.get(cid) || [];
+        list.push(att);
+        commentAttMap.set(cid, list);
+      }
+    }
+
     const replyRows = this.db
       .prepare(
         `SELECT r.* FROM comment_replies r
@@ -1410,7 +1468,7 @@ export class PinboardDB {
 
     const replyMap = new Map<string, CommentReply[]>();
     for (const r of replyRows) {
-      const rep = this.mapReply(r);
+      const rep = this.mapReply(r, replyAttMap.get(String(r.id)) || []);
       const list = replyMap.get(rep.commentId) || [];
       list.push(rep);
       replyMap.set(rep.commentId, list);
@@ -1446,6 +1504,7 @@ export class PinboardDB {
         author: String(r.author),
         authorType: String(r.author_type) as ActorType,
         body: String(r.body),
+        attachments: commentAttMap.get(String(r.id)) || [],
         status: String(r.status) as CommentStatus,
         resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
         resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
@@ -1496,6 +1555,40 @@ export class PinboardDB {
     return this.listComments(row.page_id).find((c) => c.id === commentId) || null;
   }
 
+  private insertAttachments(
+    commentId: string,
+    replyId: string | null,
+    attachments: Array<{
+      assetFilename: string;
+      originalName: string;
+      mimeType: string;
+      byteSize: number;
+      naturalWidth: number;
+      naturalHeight: number;
+    }>,
+    ts: string
+  ): void {
+    const stmt = this.db.prepare(
+      `INSERT INTO comment_attachments
+       (id, comment_id, reply_id, asset_filename, original_name, mime_type, byte_size, natural_width, natural_height, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const att of attachments) {
+      stmt.run(
+        makeId("att"),
+        commentId,
+        replyId,
+        att.assetFilename,
+        att.originalName,
+        att.mimeType,
+        att.byteSize,
+        att.naturalWidth,
+        att.naturalHeight,
+        ts
+      );
+    }
+  }
+
   createComment(input: {
     pageId: string;
     itemId?: string | null;
@@ -1503,6 +1596,14 @@ export class PinboardDB {
     x: number;
     y: number;
     body: string;
+    attachments?: Array<{
+      assetFilename: string;
+      originalName: string;
+      mimeType: string;
+      byteSize: number;
+      naturalWidth: number;
+      naturalHeight: number;
+    }>;
     author?: string;
     authorType?: ActorType;
   }): CommentThread {
@@ -1528,6 +1629,8 @@ export class PinboardDB {
     const ts = nowIso();
     const author = input.author || "You";
     const authorType: ActorType = input.authorType || "human";
+    const trimmedBody = (input.body || "").trim();
+    const attachments = input.attachments || [];
 
     this.db
       .prepare(
@@ -1545,13 +1648,20 @@ export class PinboardDB {
         Number(input.y.toFixed(2)),
         author,
         authorType,
-        input.body.trim(),
+        trimmedBody,
         ts,
         ts
       );
 
+    if (attachments.length > 0) {
+      this.insertAttachments(id, null, attachments, ts);
+    }
+
     this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
     this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+    const summaryText =
+      trimmedBody || (attachments.length === 1 ? `[attached ${attachments[0].originalName}]` : `[attached ${attachments.length} images]`);
 
     this.recordHistory({
       projectId: page.projectId,
@@ -1561,8 +1671,15 @@ export class PinboardDB {
       action: "created",
       actor: author,
       actorType: authorType,
-      summary: `Pinned #${number}${itemTitle ? ` on "${itemTitle}"` : ""}: ${input.body.trim().slice(0, 80)}`,
-      payload: { number, itemId: input.itemId ?? null, x: input.x, y: input.y, body: input.body.trim() },
+      summary: `Pinned #${number}${itemTitle ? ` on "${itemTitle}"` : ""}: ${summaryText.slice(0, 80)}`,
+      payload: {
+        number,
+        itemId: input.itemId ?? null,
+        x: input.x,
+        y: input.y,
+        body: trimmedBody,
+        attachmentCount: attachments.length,
+      },
     });
 
     return this.getComment(id)!;
@@ -1660,6 +1777,14 @@ export class PinboardDB {
   addReply(input: {
     commentId: string;
     body: string;
+    attachments?: Array<{
+      assetFilename: string;
+      originalName: string;
+      mimeType: string;
+      byteSize: number;
+      naturalWidth: number;
+      naturalHeight: number;
+    }>;
     author?: string;
     authorType?: ActorType;
   }): { comment: CommentThread; reply: CommentReply } | null {
@@ -1671,19 +1796,28 @@ export class PinboardDB {
     const ts = nowIso();
     const author = input.author || "You";
     const authorType: ActorType = input.authorType || "human";
+    const trimmedBody = (input.body || "").trim();
+    const attachments = input.attachments || [];
 
     this.db
       .prepare(
         `INSERT INTO comment_replies (id, comment_id, author, author_type, body, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, existing.id, author, authorType, input.body.trim(), ts, ts);
+      .run(id, existing.id, author, authorType, trimmedBody, ts, ts);
+
+    if (attachments.length > 0) {
+      this.insertAttachments(existing.id, id, attachments, ts);
+    }
 
     this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, existing.id);
     if (page) {
       this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
       this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
     }
+
+    const summaryText =
+      trimmedBody || (attachments.length === 1 ? `[attached ${attachments[0].originalName}]` : `[attached ${attachments.length} images]`);
 
     this.recordHistory({
       projectId: page?.projectId ?? null,
@@ -1693,8 +1827,13 @@ export class PinboardDB {
       action: "replied",
       actor: author,
       actorType: authorType,
-      summary: `Replied on #${existing.number}: ${input.body.trim().slice(0, 80)}`,
-      payload: { commentId: existing.id, number: existing.number, body: input.body.trim() },
+      summary: `Replied on #${existing.number}: ${summaryText.slice(0, 80)}`,
+      payload: {
+        commentId: existing.id,
+        number: existing.number,
+        body: trimmedBody,
+        attachmentCount: attachments.length,
+      },
     });
 
     const updated = this.getComment(existing.id)!;

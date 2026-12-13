@@ -164,6 +164,7 @@ export const api = {
       x: number;
       y: number;
       body: string;
+      attachments?: Array<{ filename: string; dataBase64: string }>;
       author?: string;
       authorType?: ActorType;
     }
@@ -185,10 +186,14 @@ export const api = {
   deleteComment: (commentId: string) =>
     req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(commentId)}`, { method: "DELETE" }),
 
-  addReply: (commentId: string, body: string) =>
+  addReply: (
+    commentId: string,
+    body: string,
+    attachments?: Array<{ filename: string; dataBase64: string }>
+  ) =>
     req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}/replies`, {
       method: "POST",
-      body: JSON.stringify({ body, author: getHumanActor(), authorType: "human" }),
+      body: JSON.stringify({ body, attachments, author: getHumanActor(), authorType: "human" }),
     }),
 
   updateReply: (replyId: string, body: string) =>

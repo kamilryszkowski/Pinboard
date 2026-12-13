@@ -23,7 +23,11 @@ import type {
   WorkspaceTree,
 } from "../shared/types.js";
 import { api } from "./api.js";
-import { CommentPopover, type DraftPin } from "./components/CommentPopover.js";
+import {
+  CommentPopover,
+  type DraftPin,
+  type PendingAttachment,
+} from "./components/CommentPopover.js";
 import {
   InfiniteCanvas,
   type CanvasTool,
@@ -130,8 +134,10 @@ export const App: React.FC = () => {
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const hasDraftContent = (d: DraftPin) => d.body.trim().length > 0 || d.attachments.length > 0;
+
   const dismissActiveDraft = useCallback(() => {
-    setDraftPins((prev) => prev.filter((d) => d.body.trim().length > 0));
+    setDraftPins((prev) => prev.filter(hasDraftContent));
     setActiveDraftId(null);
   }, []);
 
@@ -140,10 +146,10 @@ export const App: React.FC = () => {
     setActiveDraftId(null);
   }, []);
 
-  const startNewDraft = useCallback((pos: Omit<DraftPin, "id" | "body">) => {
+  const startNewDraft = useCallback((pos: Omit<DraftPin, "id" | "body" | "attachments">) => {
     const id = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const created: DraftPin = { ...pos, id, body: "" };
-    setDraftPins((prev) => [...prev.filter((d) => d.body.trim().length > 0), created]);
+    const created: DraftPin = { ...pos, id, body: "", attachments: [] };
+    setDraftPins((prev) => [...prev.filter(hasDraftContent), created]);
     setActiveCommentId(null);
     setActiveDraftId(id);
   }, []);
@@ -151,7 +157,7 @@ export const App: React.FC = () => {
   const selectDraft = useCallback((draft: DraftPin, anchor: { x: number; y: number }) => {
     setDraftPins((prev) =>
       prev
-        .filter((d) => d.id === draft.id || d.body.trim().length > 0)
+        .filter((d) => d.id === draft.id || hasDraftContent(d))
         .map((d) => (d.id === draft.id ? { ...d, screenX: anchor.x, screenY: anchor.y } : d))
     );
     setActiveCommentId(null);
@@ -160,6 +166,10 @@ export const App: React.FC = () => {
 
   const updateDraftBody = useCallback((draftId: string, body: string) => {
     setDraftPins((prev) => prev.map((d) => (d.id === draftId ? { ...d, body } : d)));
+  }, []);
+
+  const updateDraftAttachments = useCallback((draftId: string, attachments: PendingAttachment[]) => {
+    setDraftPins((prev) => prev.map((d) => (d.id === draftId ? { ...d, attachments } : d)));
   }, []);
 
   const discardDraft = useCallback((draftId: string) => {
@@ -829,8 +839,9 @@ export const App: React.FC = () => {
                   setActiveCommentId(null);
                 }}
                 onDraftChange={updateDraftBody}
+                onDraftAttachmentsChange={updateDraftAttachments}
                 onDiscardDraft={discardDraft}
-                onCreateComment={async (draft, body) => {
+                onCreateComment={async (draft, body, attachments) => {
                   const targetPageId = pageDetail.page.id;
                   const { comment } = await api.createComment(targetPageId, {
                     itemId: draft.itemId,
@@ -838,6 +849,10 @@ export const App: React.FC = () => {
                     x: draft.x,
                     y: draft.y,
                     body,
+                    attachments: attachments.map((a) => ({
+                      filename: a.filename,
+                      dataBase64: a.dataUrl,
+                    })),
                   });
                   if (selectedPageIdRef.current === targetPageId) {
                     setDraftPins((prev) => prev.filter((d) => d.id !== draft.id));
@@ -846,11 +861,20 @@ export const App: React.FC = () => {
                   }
                   await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
                 }}
-                onReply={async (commentId, body) => {
+                onReply={async (commentId, body, attachments) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.addReply(commentId, body);
+                  await api.addReply(
+                    commentId,
+                    body,
+                    attachments.map((a) => ({
+                      filename: a.filename,
+                      dataBase64: a.dataUrl,
+                    }))
+                  );
                   await refreshPageIfActive(targetPageId);
                 }}
+                onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
+                onError={(msg) => toast(msg)}
                 onUpdateComment={async (commentId, patch) => {
                   const targetPageId = pageDetail.page.id;
                   await api.updateComment(commentId, patch);

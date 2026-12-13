@@ -145,9 +145,10 @@ When the user says they left comments on Pinboard:
    # Or read directly from a Pinboard URL pasted by the user
    pinboard comments list --url http://localhost:4789/p/<project>/<page> --status open --json
    ```
-   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `(x%, y%)`, `(pixelX, pixelY)`, `body`, `author`, `status`, and `replies[]`.
+   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `(x%, y%)`, `(pixelX, pixelY)`, `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, and `replies[]` (which may also include `attachments[]`).
 2. **Understand every pin precisely**:
    - Check `(x%, y%)` and `(pixelX, pixelY)` against the screenshot if needed.
+   - If a comment or reply includes `attachments[]`, read those attached image files via `filePath` so you don't miss visual references or mockups the user attached.
    - If a comment is ambiguous, reply asking a clarifying question and leave it **open**.
 3. **Implement fixes & upload v2 revisions**:
    ```bash
@@ -180,7 +181,7 @@ When the user says they left comments on Pinboard:
 | Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
 | Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url>] --status open --json` |
-| Reply (+ resolve) | `pinboard comments reply <id> --body "..." --author "AI (...)" [--resolve]` |
+| Reply (+ resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] --author "AI (...)" [--resolve]` |
 | Resolve / Reopen | `pinboard comments resolve <id>` / `pinboard comments reopen <id>` |
 | Edit / Delete comment | `pinboard comments edit <id> --body "..."` / `pinboard comments delete <id>` |
 | View CRUD history | `pinboard history --page <slug> --limit 50 --json` |

@@ -82,12 +82,26 @@ export interface CanvasItem {
   revisions: ItemRevision[];
 }
 
+export interface CommentAttachment {
+  id: string;
+  assetFilename: string;
+  assetUrl: string;
+  filePath: string;
+  originalName: string;
+  mimeType: string;
+  byteSize: number;
+  naturalWidth: number;
+  naturalHeight: number;
+  createdAt: string;
+}
+
 export interface CommentReply {
   id: string;
   commentId: string;
   author: string;
   authorType: ActorType;
   body: string;
+  attachments: CommentAttachment[];
   createdAt: string;
   updatedAt: string;
 }
@@ -110,6 +124,7 @@ export interface CommentThread {
   author: string;
   authorType: ActorType;
   body: string;
+  attachments: CommentAttachment[];
   status: CommentStatus;
   resolvedBy: string | null;
   resolvedAt: string | null;

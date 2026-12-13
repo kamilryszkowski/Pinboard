@@ -964,6 +964,86 @@ select {
   user-select: text;
 }
 
+.comment-popover.drop-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2), var(--shadow-lg);
+}
+
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.msg-attachment-thumb {
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #f8fafc;
+  overflow: hidden;
+  cursor: zoom-in;
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.msg-attachment-thumb:hover {
+  border-color: var(--accent);
+}
+
+.msg-attachment-thumb img {
+  display: block;
+  max-width: 150px;
+  max-height: 112px;
+  object-fit: cover;
+}
+
+.pop-attach-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pop-attach-item {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #fff;
+  overflow: visible;
+}
+
+.pop-attach-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+  display: block;
+  cursor: zoom-in;
+}
+
+.pop-attach-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 1.5px solid #fff;
+  background: #0f172a;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.pop-attach-remove:hover {
+  background: var(--danger);
+}
+
 .pop-composer {
   padding: 10px 12px;
   border-top: 1px solid var(--border);
@@ -1142,6 +1222,29 @@ select {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.clist-attachments {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.clist-att-thumb {
+  width: 38px;
+  height: 38px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+}
+
+.clist-att-more {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 0 4px;
 }
 
 .clist-foot {

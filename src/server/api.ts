@@ -81,6 +81,68 @@ function resolveWebDistDir(): string {
   return candidate1;
 }
 
+function parseAndSaveAttachments(
+  db: PinboardDB,
+  rawAttachments: Array<{ dataBase64?: string; filename?: string }>
+): Array<{
+  assetFilename: string;
+  originalName: string;
+  mimeType: string;
+  byteSize: number;
+  naturalWidth: number;
+  naturalHeight: number;
+}> {
+  if (rawAttachments.length === 0) return [];
+  if (rawAttachments.length > 12) {
+    throw new HttpError(400, "Maximum 12 image attachments per comment or reply");
+  }
+
+  // Validate all attachments up front before writing any files
+  const validated: Array<{
+    buffer: Buffer;
+    originalName: string;
+    meta: ReturnType<typeof parseImageMetadata>;
+  }> = [];
+
+  for (let i = 0; i < rawAttachments.length; i++) {
+    const entry = rawAttachments[i];
+    if (!entry || typeof entry.dataBase64 !== "string" || !entry.dataBase64.trim()) {
+      throw new HttpError(400, `Attachment #${i + 1} is missing image data`);
+    }
+    const cleaned = entry.dataBase64.replace(/^data:[^;]+;base64,/, "");
+    const buffer = Buffer.from(cleaned, "base64");
+    if (buffer.length === 0) {
+      throw new HttpError(400, `Attachment #${i + 1} is empty`);
+    }
+    let meta: ReturnType<typeof parseImageMetadata>;
+    try {
+      meta = parseImageMetadata(buffer, entry.filename);
+    } catch (err) {
+      throw new HttpError(
+        400,
+        err instanceof Error ? err.message : `Attachment #${i + 1} is not a supported image`
+      );
+    }
+    const originalName =
+      entry.filename && entry.filename.trim()
+        ? path.basename(entry.filename.trim())
+        : `attachment-${i + 1}${meta.ext}`;
+    validated.push({ buffer, originalName, meta });
+  }
+
+  return validated.map(({ buffer, originalName, meta }) => {
+    const { filename: assetFilename } = db.saveAssetFile(buffer, meta.ext);
+    return {
+      assetFilename,
+      originalName,
+      mimeType: meta.mimeType,
+      byteSize: buffer.length,
+      naturalWidth: meta.width,
+      naturalHeight: meta.height,
+    };
+  });
+}
+
 export interface PinboardServerHandle {
   server: http.Server;
   db: PinboardDB;
@@ -725,13 +787,20 @@ async function handleRequest(
         x?: number;
         y?: number;
         body?: string;
+        attachments?: Array<{ dataBase64: string; filename?: string }>;
         author?: string;
         authorType?: ActorType;
       }>(req);
-      if (!body.body || !body.body.trim()) throw new HttpError(400, "Comment body is required");
+      const trimmedBody = (body.body || "").trim();
+      const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+      if (!trimmedBody && rawAttachments.length === 0) {
+        throw new HttpError(400, "Comment body or at least one image attachment is required");
+      }
       if (typeof body.x !== "number" || typeof body.y !== "number") {
         throw new HttpError(400, "Numeric x and y coordinates are required");
       }
+
+      const savedAttachments = parseAndSaveAttachments(db, rawAttachments);
 
       const comment = db.createComment({
         pageId,
@@ -739,7 +808,8 @@ async function handleRequest(
         revisionId: body.revisionId ?? null,
         x: body.x,
         y: body.y,
-        body: body.body,
+        body: trimmedBody,
+        attachments: savedAttachments,
         author: body.author,
         authorType: body.authorType,
       });
@@ -788,13 +858,23 @@ async function handleRequest(
     const commentId = decodeURIComponent(commentRepliesMatch[1]);
     const body = await readJsonBody<{
       body?: string;
+      attachments?: Array<{ dataBase64: string; filename?: string }>;
       author?: string;
       authorType?: ActorType;
     }>(req);
-    if (!body.body || !body.body.trim()) throw new HttpError(400, "Reply body is required");
+    const trimmedBody = (body.body || "").trim();
+    const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+    if (!trimmedBody && rawAttachments.length === 0) {
+      throw new HttpError(400, "Reply body or at least one image attachment is required");
+    }
+    const existing = db.getComment(commentId);
+    if (!existing) throw new HttpError(404, "Comment not found");
+    const savedAttachments = parseAndSaveAttachments(db, rawAttachments);
+
     const result = db.addReply({
       commentId,
-      body: body.body,
+      body: trimmedBody,
+      attachments: savedAttachments,
       author: body.author,
       authorType: body.authorType,
     });
