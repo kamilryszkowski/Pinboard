@@ -123,6 +123,65 @@ export const App: React.FC = () => {
   const [rightOpen, setRightOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1100 : true
   );
+  const [leftWidth, setLeftWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("pinboard.leftSidebarW"));
+      if (Number.isFinite(saved) && saved >= 200 && saved <= 420) return saved;
+    } catch {}
+    return 268;
+  });
+  const [rightWidth, setRightWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("pinboard.rightSidebarW"));
+      if (Number.isFinite(saved) && saved >= 260 && saved <= 520) return saved;
+    } catch {}
+    return 344;
+  });
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+
+  const startSidebarResize = useCallback(
+    (side: "left" | "right", e: React.PointerEvent) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startW = side === "left" ? leftWidth : rightWidth;
+      setResizingSide(side);
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+
+      let latest = startW;
+      const onMove = (ev: PointerEvent) => {
+        const otherW = side === "left" ? (rightOpen ? rightWidth : 0) : leftOpen ? leftWidth : 0;
+        const viewportMax = Math.max(200, window.innerWidth - otherW - 320);
+        if (side === "left") {
+          const maxW = Math.min(420, viewportMax);
+          latest = Math.round(Math.max(200, Math.min(maxW, startW + (ev.clientX - startX))));
+          setLeftWidth(latest);
+        } else {
+          const maxW = Math.min(520, viewportMax);
+          latest = Math.round(Math.max(260, Math.min(maxW, startW - (ev.clientX - startX))));
+          setRightWidth(latest);
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        setResizingSide(null);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        try {
+          localStorage.setItem(
+            side === "left" ? "pinboard.leftSidebarW" : "pinboard.rightSidebarW",
+            String(latest)
+          );
+        } catch {}
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [leftWidth, rightWidth, leftOpen, rightOpen]
+  );
   const [tool, setTool] = useState<CanvasTool>("comment");
   const [hidePins, setHidePins] = useState(false);
   const [compareMode, setCompareMode] = useState(false);
@@ -727,7 +786,7 @@ export const App: React.FC = () => {
                 className={`btn ${compareMode ? "active" : ""}`}
                 title={
                   multiRevCount > 0
-                    ? `${compareMode ? "Hide" : "Show"} side-by-side revisions (${multiRevCount}) (Shift+C)`
+                    ? `${compareMode ? "Hide" : "Show"} side-by-side revisions (Shift+C)`
                     : "No cards with multiple revisions yet"
                 }
                 disabled={isNavigating || multiRevCount === 0}
@@ -735,9 +794,6 @@ export const App: React.FC = () => {
               >
                 <Columns2 size={13} />
                 Side by side
-                {multiRevCount > 0 && (
-                  <span className={`count-pill ${compareMode ? "" : "zero"}`}>{multiRevCount}</span>
-                )}
               </button>
               <button
                 className={`icon-btn ${hidePins ? "active" : ""}`}
@@ -764,10 +820,19 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Body */}
-      <div className="workspace-body">
+      <div
+        className="workspace-body"
+        style={
+          {
+            "--sidebar-w": `${leftWidth}px`,
+            "--rightbar-w": `${rightWidth}px`,
+          } as React.CSSProperties
+        }
+      >
         {leftOpen && (
-          <Sidebar
-            workspace={workspace}
+          <>
+            <Sidebar
+              workspace={workspace}
             activePageId={activePageId}
             liveConnected={liveConnected}
             onSelectPage={(proj, pg) => void navigateToPage(proj, pg)}
@@ -841,7 +906,19 @@ export const App: React.FC = () => {
                 },
               });
             }}
-          />
+            />
+            <div
+              className={`sidebar-resizer left ${resizingSide === "left" ? "dragging" : ""}`}
+              title="Drag to resize sidebar (double-click to reset)"
+              onPointerDown={(e) => startSidebarResize("left", e)}
+              onDoubleClick={() => {
+                setLeftWidth(268);
+                try {
+                  localStorage.setItem("pinboard.leftSidebarW", "268");
+                } catch {}
+              }}
+            />
+          </>
         )}
 
         {/* Canvas Area */}
@@ -1063,8 +1140,20 @@ export const App: React.FC = () => {
 
         {/* Right Comments & History Panel */}
         {rightOpen && pageDetail && (
-          <RightPanel
-            comments={pageDetail.comments}
+          <>
+            <div
+              className={`sidebar-resizer right ${resizingSide === "right" ? "dragging" : ""}`}
+              title="Drag to resize comments panel (double-click to reset)"
+              onPointerDown={(e) => startSidebarResize("right", e)}
+              onDoubleClick={() => {
+                setRightWidth(344);
+                try {
+                  localStorage.setItem("pinboard.rightSidebarW", "344");
+                } catch {}
+              }}
+            />
+            <RightPanel
+              comments={pageDetail.comments}
             items={pageDetail.items}
             history={history}
             activeCommentId={activeCommentId}
@@ -1096,7 +1185,8 @@ export const App: React.FC = () => {
               });
               await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
             }}
-          />
+            />
+          </>
         )}
       </div>
 
