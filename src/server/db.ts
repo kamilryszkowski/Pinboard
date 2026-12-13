@@ -988,6 +988,7 @@ export class PinboardDB {
     naturalWidth: number;
     naturalHeight: number;
     revisionLabel?: string | null;
+    seedIfEmpty?: boolean;
     actor?: string;
     actorType?: ActorType;
   }): { item: CanvasItem; revision: ItemRevision; created: boolean; deduped?: boolean } {
@@ -1006,6 +1007,19 @@ export class PinboardDB {
     }
 
     if (existing) {
+      if (input.seedIfEmpty) {
+        // Slot already exists — skip re-seeding the initial "Before" revision (idempotent before/after upload)
+        try {
+          fs.unlinkSync(path.join(this.config.assetsDir, input.assetFilename));
+        } catch {
+          // ignore
+        }
+        const activeRev =
+          existing.revisions.find((r) => r.id === existing!.currentRevisionId) ||
+          existing.revisions[existing.revisions.length - 1];
+        return { item: existing, revision: activeRev, created: false, deduped: true };
+      }
+
       // Idempotency check: if re-uploading identical bytes to the active revision of this slot,
       // avoid creating redundant duplicate revisions!
       if (input.contentHash && existing.currentRevisionId) {

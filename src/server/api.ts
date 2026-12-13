@@ -558,6 +558,7 @@ async function handleRequest(
       width?: number;
       height?: number;
       revisionLabel?: string | null;
+      seedIfEmpty?: boolean;
       actor?: string;
       actorType?: ActorType;
     }>(req);
@@ -634,6 +635,7 @@ async function handleRequest(
       naturalWidth: meta.width,
       naturalHeight: meta.height,
       revisionLabel: body.revisionLabel,
+      seedIfEmpty: body.seedIfEmpty,
       actor: body.actor,
       actorType: body.actorType,
     });

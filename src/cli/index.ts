@@ -524,8 +524,8 @@ Uploading Visuals & Notes (auto-starts server):
     --title <label>           Display title for the visual
     --caption <text>          Caption shown below the image
     --source-path <rel>       Repo-relative file path for reference
-    --badge <tag>             Badge pill (e.g. BEFORE, AFTER, DESKTOP, MOBILE, GIF)
-    --before <file>           Upload a side-by-side Before/After pair (pass After as positional file)
+    --badge <tag>             Badge pill (e.g. DESKTOP, MOBILE, EMPTY, ERROR, GIF)
+    --before <file>           Upload a consolidated Before (v1) + After (v2) card (pass After as positional file)
     --group <key>             Place related visuals side-by-side horizontally on the same row
     --slot <key>              Stable slot key — re-uploading adds v2/v3 onto the same card!
     --replace <itemId>        Add a new revision onto an existing item ID
@@ -608,6 +608,7 @@ async function uploadSingleFile(
     sectionTitle?: string;
     layout?: string;
     revisionLabel?: string;
+    seedIfEmpty?: boolean;
     x?: number;
     y?: number;
     actor: string;
@@ -639,6 +640,7 @@ async function uploadSingleFile(
         sectionTitle: opts.sectionTitle ?? null,
         layout: opts.layout || "column",
         revisionLabel: opts.revisionLabel ?? null,
+        seedIfEmpty: opts.seedIfEmpty ?? false,
         x: opts.x,
         y: opts.y,
         actor: opts.actor,
@@ -870,23 +872,23 @@ export async function main(argv: string[]): Promise<void> {
       const uploaded: CanvasItem[] = [];
 
       if (beforeFile) {
-        // Side-by-side Before / After comparison pair!
+        // Consolidated single card: v1 = Before, v2 = After (latest) — compare side-by-side via toggle or revision!
         const afterFile = files[0];
         const baseTitle =
           getStr(flags, "title") || path.basename(afterFile, path.extname(afterFile));
-        const slotBase = getStr(flags, "slot");
-        const pairGroup = groupKey || slotBase || `pair_${crypto.randomBytes(4).toString("hex")}`;
+        const slotKey = getStr(flags, "slot");
 
         const resBefore = await uploadSingleFile(config, page!.id, beforeFile, {
           title: baseTitle,
-          caption: getStr(flags, "before-caption"),
+          caption: getStr(flags, "caption"),
           sourcePath: getStr(flags, "source-path"),
-          badge: "BEFORE",
-          pairGroup,
-          slotKey: slotBase ? `${slotBase}--before` : undefined,
+          badge: getStr(flags, "badge"),
+          pairGroup: groupKey,
+          slotKey,
           sectionTitle,
-          layout: "compare",
-          revisionLabel: getStr(flags, "revision-label"),
+          layout,
+          revisionLabel: getStr(flags, "before-label") || "Before",
+          seedIfEmpty: Boolean(slotKey),
           actor,
           actorType,
         });
@@ -894,16 +896,17 @@ export async function main(argv: string[]): Promise<void> {
           title: baseTitle,
           caption: getStr(flags, "caption"),
           sourcePath: getStr(flags, "source-path"),
-          badge: "AFTER",
-          pairGroup,
-          slotKey: slotBase ? `${slotBase}--after` : undefined,
+          badge: getStr(flags, "badge"),
+          pairGroup: groupKey,
+          slotKey,
+          replaceItemId: resBefore.item.id,
           sectionTitle,
-          layout: "compare",
-          revisionLabel: getStr(flags, "revision-label"),
+          layout,
+          revisionLabel: getStr(flags, "revision-label") || "After",
           actor,
           actorType,
         });
-        uploaded.push(resBefore.item, resAfter.item);
+        uploaded.push(resAfter.item);
       } else {
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
@@ -1023,20 +1026,23 @@ export async function main(argv: string[]): Promise<void> {
       for (const entry of manifest.items || []) {
         if (entry.x !== undefined || entry.y !== undefined) hasManualCoords = true;
         if (entry.beforeFile && entry.afterFile) {
-          const pairGroup = entry.group || entry.slotKey || `pair_${crypto.randomBytes(4).toString("hex")}`;
+          // Consolidated single card: v1 = Before, v2 = After (latest)
           const bRes = await uploadSingleFile(
             config,
             page!.id,
             path.resolve(baseDir, entry.beforeFile),
             {
               title: entry.title,
+              caption: entry.caption,
               sourcePath: entry.sourcePath,
-              badge: "BEFORE",
-              pairGroup,
-              slotKey: entry.slotKey ? `${entry.slotKey}--before` : undefined,
+              badge: entry.badge,
+              pairGroup: entry.group,
+              slotKey: entry.slotKey,
               sectionTitle: entry.section,
-              layout: "compare",
-              revisionLabel: entry.revisionLabel,
+              revisionLabel: "Before",
+              seedIfEmpty: Boolean(entry.slotKey),
+              x: entry.x,
+              y: entry.y,
               actor,
               actorType,
             }
@@ -1049,17 +1055,17 @@ export async function main(argv: string[]): Promise<void> {
               title: entry.title,
               caption: entry.caption,
               sourcePath: entry.sourcePath,
-              badge: "AFTER",
-              pairGroup,
-              slotKey: entry.slotKey ? `${entry.slotKey}--after` : undefined,
+              badge: entry.badge,
+              pairGroup: entry.group,
+              slotKey: entry.slotKey,
+              replaceItemId: bRes.item.id,
               sectionTitle: entry.section,
-              layout: "compare",
-              revisionLabel: entry.revisionLabel,
+              revisionLabel: entry.revisionLabel || "After",
               actor,
               actorType,
             }
           );
-          createdItems.push(bRes.item, aRes.item);
+          createdItems.push(aRes.item);
         } else if (entry.file) {
           const res = await uploadSingleFile(config, page!.id, path.resolve(baseDir, entry.file), {
             title: entry.title,

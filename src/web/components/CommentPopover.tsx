@@ -448,11 +448,26 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
             #{activeComment.number} · {activeComment.itemTitle || "Canvas"}
           </div>
           <div className="pop-coords">
-            {activeComment.itemId
-              ? `${activeComment.x}%, ${activeComment.y}%${
-                  activeComment.pixelX != null ? ` (${activeComment.pixelX}×${activeComment.pixelY}px)` : ""
-                }`
-              : `canvas (${Math.round(activeComment.x)}, ${Math.round(activeComment.y)})`}
+            {(() => {
+              const targetItem = activeComment.itemId
+                ? items.find((i) => i.id === activeComment.itemId)
+                : null;
+              const rev =
+                targetItem && targetItem.revisions.length > 1
+                  ? targetItem.revisions.find((r) => r.id === activeComment.revisionId) ||
+                    targetItem.revisions[0]
+                  : null;
+              const revPrefix = rev
+                ? `${rev.id === targetItem!.revisions[targetItem!.revisions.length - 1]?.id ? `Latest (v${rev.version})` : `v${rev.version}`} · `
+                : "";
+              return activeComment.itemId
+                ? `${revPrefix}${activeComment.x}%, ${activeComment.y}%${
+                    activeComment.pixelX != null
+                      ? ` (${activeComment.pixelX}×${activeComment.pixelY}px)`
+                      : ""
+                  }`
+                : `canvas (${Math.round(activeComment.x)}, ${Math.round(activeComment.y)})`;
+            })()}
           </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>

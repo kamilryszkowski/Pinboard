@@ -80,7 +80,7 @@ Every command auto-starts the single local server and supports `--json`. See [sk
 
 ## Canvas Shortcuts
 
-`C` Comment · `V` Move · `H` / `Space`+drag Pan · Pinch / `⌘+` / `⌘-` Zoom · `Shift+1` Fit all · `Shift+0` 100% · `Shift+P` Toggle pins · `⌘+Enter` Post comment/reply
+`C` Comment · `V` Move · `H` / `Space`+drag Pan · Pinch / `⌘+` / `⌘-` Zoom · `Shift+1` Fit all · `Shift+0` 100% · `Shift+C` Toggle side-by-side revisions · `Shift+P` Toggle pins · `⌘+Enter` Post comment/reply
 
 ## Storage, Security & Development
 

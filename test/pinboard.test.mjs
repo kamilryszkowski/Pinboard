@@ -193,9 +193,20 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     });
 
     assert.equal(res.page.path, "pr-206-marketing");
-    assert.equal(res.count, 3); // 1 note + BEFORE + AFTER
-    const badges = res.items.map((i) => i.badge).filter(Boolean);
-    assert.deepEqual(badges.sort(), ["AFTER", "BEFORE"]);
+    assert.equal(res.count, 2); // 1 note + 1 consolidated Before(v1)/After(v2) card
+    const heroCard = res.items.find((i) => i.kind === "image");
+    assert.ok(heroCard);
+    assert.equal(heroCard.revisions.length, 2);
+    assert.equal(heroCard.revisions[0].label, "Before");
+    assert.equal(heroCard.revisions[1].label, "After");
+
+    // Re-running identical before/after manifest must stay idempotent (still 2 revisions, no v3!)
+    const resAgain = runCli(["batch", "--manifest", "-", "--json"], {
+      json: true,
+      input: JSON.stringify(manifest),
+    });
+    const heroAgain = resAgain.items.find((i) => i.kind === "image");
+    assert.equal(heroAgain.revisions.length, 2);
 
     // Pages should be sorted by most recently updated first
     const pageList = runCli(["page", "list", "--project", "AcmeApp", "--json"], { json: true });
@@ -204,12 +215,12 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
   });
 
   it("performs full comment CRUD, supports global open-comment lookup, and persists history", () => {
-    // Get item ID on marketing page
+    // Get image item ID on marketing page
     const pageExport = runCli(
       ["export", "--project", "AcmeApp", "--page", "pr-206-marketing", "--format", "json"],
       { json: true }
     );
-    const afterItem = pageExport.items.find((i) => i.badge === "AFTER");
+    const afterItem = pageExport.items.find((i) => i.kind === "image");
     assert.ok(afterItem);
 
     // 1. Human drops a pin at 50%, 40% on 800x500 SVG -> expects 400x200px!

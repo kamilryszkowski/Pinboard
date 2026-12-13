@@ -8,7 +8,7 @@ import React, {
   useState,
 } from "react";
 import { Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
-import type { CanvasItem, CommentThread, Section } from "../../shared/types.js";
+import type { CanvasItem, CommentThread, ItemRevision, Section } from "../../shared/types.js";
 import type { DraftPin } from "./CommentPopover.js";
 
 export type CanvasTool = "comment" | "select" | "hand";
@@ -36,6 +36,9 @@ interface InfiniteCanvasProps {
   tool: CanvasTool;
   hidePins: boolean;
   showResolvedPins: boolean;
+  compareMode: boolean;
+  beforeRevisionOverrides: Record<string, string>;
+  viewRevisionOverrides: Record<string, string>;
   activeCommentId: string | null;
   draftPins: DraftPin[];
   activeDraftId: string | null;
@@ -43,6 +46,8 @@ interface InfiniteCanvasProps {
   onStartDraft: (draft: Omit<DraftPin, "id" | "body" | "attachments">) => void;
   onSelectDraft: (draft: DraftPin, anchor: { x: number; y: number }) => void;
   onDismissDraft: () => void;
+  onSelectBeforeRevision: (itemId: string, revisionId: string) => void;
+  onSelectViewRevision: (itemId: string, revisionId: string) => void;
   onMoveComment: (commentId: string, x: number, y: number) => void;
   onMoveItem: (itemId: string, x: number, y: number) => void;
   onMoveSection: (sectionId: string, x: number, y: number, dx: number, dy: number) => void;
@@ -57,6 +62,8 @@ interface InfiniteCanvasProps {
 const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 6;
 const CARD_HEADER_OFFSET = 32; // visual offset from card top to image frame top
+const COMPARE_GAP = 20;
+const COMPARE_SUBHEADER_OFFSET = 30;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -68,20 +75,25 @@ function formatKb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function getActiveRevision(item: CanvasItem) {
-  return (
-    item.revisions.find((r) => r.id === item.currentRevisionId) ||
-    item.revisions[item.revisions.length - 1]
-  );
+function getLatestRevision(item: CanvasItem): ItemRevision | undefined {
+  return item.revisions[item.revisions.length - 1];
 }
 
-function getRenderedItemHeight(item: CanvasItem): number {
-  if (item.kind !== "image") return item.height;
-  const activeRev = getActiveRevision(item);
-  if (activeRev && activeRev.naturalWidth > 0 && activeRev.naturalHeight > 0) {
-    return Math.max(120, Math.round(item.width * (activeRev.naturalHeight / activeRev.naturalWidth)));
+function getRevisionHeight(itemWidth: number, rev: ItemRevision | undefined, fallbackHeight: number): number {
+  if (rev && rev.naturalWidth > 0 && rev.naturalHeight > 0) {
+    return Math.max(120, Math.round(itemWidth * (rev.naturalHeight / rev.naturalWidth)));
   }
-  return item.height;
+  return fallbackHeight;
+}
+
+function formatRevisionOption(r: ItemRevision, item: CanvasItem): string {
+  const len = item.revisions.length;
+  const isLatest = r.id === item.revisions[len - 1]?.id;
+  const isPrev = len > 1 && r.id === item.revisions[len - 2]?.id;
+  const suffix = r.label ? ` · ${r.label}` : "";
+  if (isLatest) return `Latest · v${r.version}${suffix}`;
+  if (isPrev) return `Prev · v${r.version}${suffix}`;
+  return `v${r.version}${suffix}`;
 }
 
 export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasProps>(
@@ -94,6 +106,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       tool,
       hidePins,
       showResolvedPins,
+      compareMode,
+      beforeRevisionOverrides,
+      viewRevisionOverrides,
       activeCommentId,
       draftPins,
       activeDraftId,
@@ -101,6 +116,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onStartDraft,
       onSelectDraft,
       onDismissDraft,
+      onSelectBeforeRevision,
+      onSelectViewRevision,
       onMoveComment,
       onMoveItem,
       onMoveSection,
@@ -132,6 +149,123 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     const suppressNextImageClickRef = useRef(false);
 
     const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+
+    // Resolve displayed revision(s) per card:
+    // - Default view (and Right/After pane in compare mode): Latest revision unless manually overridden.
+    // - Left/Before pane in compare mode: Previous revision (v[n-1]) unless manually overridden.
+    const resolveRevisions = useCallback(
+      (item: CanvasItem) => {
+        const latest = getLatestRevision(item);
+        const viewId = viewRevisionOverrides[item.id];
+        const afterRev = (viewId && item.revisions.find((r) => r.id === viewId)) || latest;
+        const afterIdx = afterRev ? item.revisions.findIndex((r) => r.id === afterRev.id) : -1;
+        const defaultBefore =
+          item.revisions.length > 1
+            ? item.revisions[afterIdx > 0 ? afterIdx - 1 : 0]
+            : undefined;
+        const beforeId = beforeRevisionOverrides[item.id];
+        const beforeRev =
+          (beforeId && item.revisions.find((r) => r.id === beforeId)) || defaultBefore;
+        const isCompare = compareMode && item.kind === "image" && item.revisions.length > 1 && !!beforeRev && !!afterRev;
+        return { latest, beforeRev, afterRev, isCompare };
+      },
+      [compareMode, beforeRevisionOverrides, viewRevisionOverrides]
+    );
+
+    // Render-time display geometry: when side-by-side compare is ON, expanded multi-revision cards
+    // shift sibling cards to their right on the same row and widen enclosing sections cleanly
+    // without mutating persisted DB coordinates.
+    const displayLayout = useMemo(() => {
+      const itemGeom = new Map<
+        string,
+        {
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          isCompare: boolean;
+          beforeH: number;
+          afterH: number;
+        }
+      >();
+      const sectionGeom = new Map<string, { width: number; height: number }>();
+
+      const buckets = new Map<string, CanvasItem[]>();
+      for (const it of items) {
+        const key = it.sectionId ?? "__root__";
+        const list = buckets.get(key) || [];
+        list.push(it);
+        buckets.set(key, list);
+      }
+
+      for (const bucket of buckets.values()) {
+        const sorted = [...bucket].sort((a, b) => a.y - b.y || a.x - b.x);
+        const rows: CanvasItem[][] = [];
+        for (const it of sorted) {
+          const lastRow = rows[rows.length - 1];
+          if (lastRow && Math.abs(it.y - lastRow[0].y) <= 80) {
+            lastRow.push(it);
+          } else {
+            rows.push([it]);
+          }
+        }
+        for (const row of rows) {
+          row.sort((a, b) => a.x - b.x);
+          let shiftX = 0;
+          for (const it of row) {
+            if (it.kind !== "image") {
+              itemGeom.set(it.id, {
+                x: it.x + shiftX,
+                y: it.y,
+                width: it.width,
+                height: it.height,
+                isCompare: false,
+                beforeH: it.height,
+                afterH: it.height,
+              });
+              continue;
+            }
+            const { beforeRev, afterRev, isCompare } = resolveRevisions(it);
+            const beforeH = getRevisionHeight(it.width, beforeRev, it.height);
+            const afterH = getRevisionHeight(it.width, afterRev, it.height);
+            const displayW = isCompare ? it.width * 2 + COMPARE_GAP : it.width;
+            const displayH = isCompare
+              ? Math.max(beforeH, afterH) + COMPARE_SUBHEADER_OFFSET
+              : afterH;
+            itemGeom.set(it.id, {
+              x: it.x + shiftX,
+              y: it.y,
+              width: displayW,
+              height: displayH,
+              isCompare,
+              beforeH,
+              afterH,
+            });
+            if (isCompare) {
+              shiftX += it.width + COMPARE_GAP;
+            }
+          }
+        }
+      }
+
+      for (const sec of sections) {
+        let maxR = sec.x + sec.width;
+        let maxB = sec.y + sec.height;
+        for (const it of items) {
+          if (it.sectionId !== sec.id) continue;
+          const g = itemGeom.get(it.id);
+          if (!g) continue;
+          maxR = Math.max(maxR, g.x + g.width + 48);
+          maxB = Math.max(maxB, g.y + g.height + 76 + 48);
+        }
+        sectionGeom.set(sec.id, {
+          width: Math.max(sec.width, maxR - sec.x),
+          height: Math.max(sec.height, maxB - sec.y),
+        });
+      }
+
+      return { items: itemGeom, sections: sectionGeom };
+    }, [items, sections, resolveRevisions]);
 
     // Track stage size
     useEffect(() => {
@@ -165,9 +299,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
 
     const computeBounds = useCallback(() => {
       const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
-      for (const s of sections) boxes.push({ x: s.x, y: s.y, w: s.width, h: s.height });
+      for (const s of sections) {
+        const sg = displayLayout.sections.get(s.id);
+        boxes.push({ x: s.x, y: s.y, w: sg?.width ?? s.width, h: sg?.height ?? s.height });
+      }
       for (const it of items) {
-        boxes.push({ x: it.x, y: it.y, w: it.width, h: getRenderedItemHeight(it) + 64 });
+        const g = displayLayout.items.get(it.id);
+        boxes.push({
+          x: g?.x ?? it.x,
+          y: g?.y ?? it.y,
+          w: g?.width ?? it.width,
+          h: (g?.height ?? it.height) + 64,
+        });
       }
       if (boxes.length === 0) return null;
       const minX = Math.min(...boxes.map((b) => b.x));
@@ -175,7 +318,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const maxX = Math.max(...boxes.map((b) => b.x + b.w));
       const maxY = Math.max(...boxes.map((b) => b.y + b.h));
       return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
-    }, [sections, items]);
+    }, [sections, items, displayLayout]);
 
     const fitAll = useCallback(() => {
       const el = stageRef.current;
@@ -211,6 +354,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         if (c.itemId) {
           const it = itemMap.get(c.itemId);
           if (it) {
+            const g = displayLayout.items.get(it.id);
+            const baseX = g?.x ?? it.x;
             const dx =
               (itemDrag?.id === it.id ? itemDrag.dx : 0) +
               (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dx : 0);
@@ -219,16 +364,26 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
             const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
             const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
-            const renderedH = getRenderedItemHeight(it);
+            if (g?.isCompare) {
+              const { afterRev } = resolveRevisions(it);
+              const onAfterPane = Boolean(afterRev && c.revisionId === afterRev.id);
+              const paneX = onAfterPane ? baseX + it.width + COMPARE_GAP : baseX;
+              const paneH = onAfterPane ? g.afterH : g.beforeH;
+              return {
+                wx: paneX + dx + (px / 100) * it.width,
+                wy: it.y + dy + CARD_HEADER_OFFSET + COMPARE_SUBHEADER_OFFSET + (py / 100) * paneH,
+              };
+            }
+            const renderedH = g?.height ?? it.height;
             return {
-              wx: it.x + dx + (px / 100) * it.width,
+              wx: baseX + dx + (px / 100) * it.width,
               wy: it.y + dy + CARD_HEADER_OFFSET + (py / 100) * renderedH,
             };
           }
         }
         return { wx: c.x, wy: c.y };
       },
-      [itemMap, itemDrag, sectionDrag, pinDrag]
+      [itemMap, displayLayout, resolveRevisions, itemDrag, sectionDrag, pinDrag]
     );
 
     const worldToScreen = useCallback((wx: number, wy: number, camera = camRef.current) => {
@@ -512,7 +667,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       window.addEventListener("pointerup", onUp);
     };
 
-    const handleImageClick = (e: React.MouseEvent<HTMLDivElement>, item: CanvasItem) => {
+    const handleImageClick = (
+      e: React.MouseEvent<HTMLDivElement>,
+      item: CanvasItem,
+      targetRevisionId: string | null
+    ) => {
       if (suppressNextImageClickRef.current) {
         suppressNextImageClickRef.current = false;
         e.stopPropagation();
@@ -537,7 +696,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onSelectComment(null);
       onStartDraft({
         itemId: item.id,
-        revisionId: item.currentRevisionId,
+        revisionId: targetRevisionId,
         x: Number(x.toFixed(2)),
         y: Number(y.toFixed(2)),
         screenX: e.clientX,
@@ -603,30 +762,44 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       window.addEventListener("pointerup", onUp);
     };
 
-    // Visible comments
-    const visibleComments = useMemo(
-      () =>
-        hidePins
-          ? []
-          : comments.filter((c) => showResolvedPins || c.status !== "resolved" || c.id === activeCommentId),
-      [comments, hidePins, showResolvedPins, activeCommentId]
-    );
-
-    const commentsByItem = useMemo(() => {
+    // All comments indexed by item (revision filtering happens per pane so Before panes can show resolved pins!)
+    const allCommentsByItem = useMemo(() => {
       const m = new Map<string, CommentThread[]>();
-      for (const c of visibleComments) {
+      if (hidePins) return m;
+      for (const c of comments) {
         if (!c.itemId) continue;
         const list = m.get(c.itemId) || [];
         list.push(c);
         m.set(c.itemId, list);
       }
       return m;
-    }, [visibleComments]);
+    }, [comments, hidePins]);
 
     const freeComments = useMemo(
-      () => visibleComments.filter((c) => !c.itemId),
-      [visibleComments]
+      () =>
+        hidePins
+          ? []
+          : comments.filter(
+              (c) =>
+                !c.itemId && (showResolvedPins || c.status !== "resolved" || c.id === activeCommentId)
+            ),
+      [comments, hidePins, showResolvedPins, activeCommentId]
     );
+
+    const getPaneComments = (item: CanvasItem, rev: ItemRevision, includeResolved: boolean) => {
+      const list = allCommentsByItem.get(item.id) || [];
+      const firstRevId = item.revisions[0]?.id;
+      return list.filter((c) => {
+        const matchesRev =
+          item.revisions.length <= 1
+            ? true
+            : c.revisionId
+              ? c.revisionId === rev.id
+              : rev.id === firstRevId;
+        if (!matchesRev) return false;
+        return includeResolved || c.status !== "resolved" || c.id === activeCommentId;
+      });
+    };
 
     // Grid dot pattern scales cleanly with zoom
     const gridStep = Math.max(12, 24 * cam.zoom);
@@ -654,10 +827,13 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         ) {
           return true;
         }
-        const h = getRenderedItemHeight(it) + 96;
-        return it.x + it.width >= vpLeft && it.x <= vpRight && it.y + h >= vpTop && it.y <= vpBottom;
+        const g = displayLayout.items.get(it.id);
+        const x = g?.x ?? it.x;
+        const w = g?.width ?? it.width;
+        const h = (g?.height ?? it.height) + 96;
+        return x + w >= vpLeft && x <= vpRight && it.y + h >= vpTop && it.y <= vpBottom;
       });
-    }, [items, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPins, comments]);
+    }, [items, displayLayout, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPins, comments]);
 
     // Minimap geometry
     const minimapData = useMemo(() => {
@@ -756,6 +932,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           {sections.map((sec) => {
             const sdx = sectionDrag?.id === sec.id ? sectionDrag.dx : 0;
             const sdy = sectionDrag?.id === sec.id ? sectionDrag.dy : 0;
+            const sg = displayLayout.sections.get(sec.id);
             return (
               <div
                 key={sec.id}
@@ -763,8 +940,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 style={{
                   left: sec.x + sdx,
                   top: sec.y + sdy,
-                  width: sec.width,
-                  height: sec.height,
+                  width: sg?.width ?? sec.width,
+                  height: sg?.height ?? sec.height,
                   borderColor: `${sec.color}44`,
                   background: `${sec.color}0a`,
                 }}
@@ -792,13 +969,16 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               (itemDrag?.id === item.id ? itemDrag.dy : 0) +
               (sectionDrag && item.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
 
+            const g = displayLayout.items.get(item.id);
+            const baseX = g?.x ?? item.x;
+
             if (item.kind === "note") {
               return (
                 <div
                   key={item.id}
                   className="note-card"
                   style={{
-                    left: item.x + dx,
+                    left: baseX + dx,
                     top: item.y + dy,
                     width: item.width,
                     minHeight: item.height,
@@ -827,9 +1007,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               );
             }
 
-            const activeRev = getActiveRevision(item);
-            const renderedHeight = getRenderedItemHeight(item);
-            const itemComments = commentsByItem.get(item.id) || [];
+            const { latest, beforeRev, afterRev, isCompare } = resolveRevisions(item);
+            const activeRev = afterRev;
             const badgeClass =
               item.badge?.toLowerCase() === "before"
                 ? "before"
@@ -837,14 +1016,109 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   ? "after"
                   : "";
 
+            const renderImageFrame = (
+              rev: ItemRevision,
+              frameHeight: number,
+              includeResolved: boolean
+            ) => {
+              const paneComments = getPaneComments(item, rev, includeResolved);
+              const paneDrafts = draftPins.filter(
+                (d) =>
+                  d.itemId === item.id &&
+                  (d.revisionId ? d.revisionId === rev.id : rev.id === activeRev?.id)
+              );
+              return (
+                <div
+                  className="card-frame"
+                  style={{ width: item.width, height: frameHeight }}
+                  onPointerDown={(e) => {
+                    if (tool === "select") startItemDrag(e, item);
+                  }}
+                  onClick={(e) => handleImageClick(e, item, rev.id)}
+                >
+                  <div className="card-image-clip">
+                    <img src={rev.assetUrl} alt={item.title} draggable={false} decoding="async" />
+                  </div>
+
+                  {/* Pins anchored to this revision */}
+                  {paneComments.map((c) => {
+                    const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
+                    const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+                    return (
+                      <div
+                        key={c.id}
+                        className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
+                          c.authorType === "ai" ? "ai" : ""
+                        } ${c.id === activeCommentId ? "active" : ""}`}
+                        style={{
+                          left: `${px}%`,
+                          top: `${py}%`,
+                          transform: `translate(0, -100%) scale(${pinScale})`,
+                        }}
+                        title={`#${c.number} (${c.author}): ${c.body}`}
+                        onPointerDown={(e) =>
+                          startPinInteraction(e, c, e.currentTarget.parentElement)
+                        }
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {c.number}
+                        {c.replies.length > 0 && (
+                          <span className="pin-reply-dot">{c.replies.length}</span>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Draft / pending pin previews */}
+                  {paneDrafts.map((d) => {
+                    const hasContent = d.body.trim().length > 0 || d.attachments.length > 0;
+                    const isActive = d.id === activeDraftId;
+                    const previewText =
+                      d.body.trim() ||
+                      (d.attachments.length === 1
+                        ? `[${d.attachments[0].filename}]`
+                        : `[${d.attachments.length} images]`);
+                    return (
+                      <div
+                        key={d.id}
+                        className={`pin-marker draft ${hasContent ? "pending" : ""} ${isActive ? "active" : ""}`}
+                        style={{
+                          left: `${d.x}%`,
+                          top: `${d.y}%`,
+                          transform: `translate(0, -100%) scale(${pinScale})`,
+                        }}
+                        title={
+                          hasContent ? `Pending draft (not posted): ${previewText}` : "New draft comment"
+                        }
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isActive) {
+                            onDismissDraft();
+                          } else {
+                            const r = e.currentTarget.getBoundingClientRect();
+                            onSelectDraft(d, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                          }
+                        }}
+                      >
+                        {hasContent ? "…" : "+"}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            };
+
+            const isShowingLatest = Boolean(activeRev && latest && activeRev.id === latest.id);
+
             return (
               <div
                 key={item.id}
-                className={`canvas-card ${selectedItemId === item.id ? "selected" : ""}`}
+                className={`canvas-card ${isCompare ? "compare-card" : ""} ${selectedItemId === item.id ? "selected" : ""}`}
                 style={{
-                  left: item.x + dx,
+                  left: baseX + dx,
                   top: item.y + dy,
-                  width: item.width,
+                  width: g?.width ?? item.width,
                 }}
               >
                 <div
@@ -857,24 +1131,28 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     <span className="card-title" title={item.title}>
                       {item.title}
                     </span>
+                    {!isCompare && activeRev && (
+                      item.revisions.length > 1 ? (
+                        <select
+                          className={`rev-pill-select ${isShowingLatest ? "latest" : "previous"}`}
+                          value={activeRev.id}
+                          title="Switch displayed revision"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
+                        >
+                          {[...item.revisions].reverse().map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {formatRevisionOption(r, item)}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="rev-pill latest">Latest · v{activeRev.version}</span>
+                      )
+                    )}
                   </div>
                   <div className="card-meta" onPointerDown={(e) => e.stopPropagation()}>
-                    {item.revisions.length > 1 && activeRev && (
-                      <select
-                        className="rev-select"
-                        value={activeRev.id}
-                        title="Switch visual revision"
-                        onChange={(e) => onSwitchRevision(item.id, e.target.value)}
-                      >
-                        {item.revisions.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            v{r.version}
-                            {r.label ? ` · ${r.label}` : ""}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    {activeRev && (
+                    {!isCompare && activeRev && (
                       <span>
                         {activeRev.naturalWidth}×{activeRev.naturalHeight} · {formatKb(activeRev.byteSize)}
                       </span>
@@ -907,86 +1185,57 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   </div>
                 </div>
 
-                <div
-                  className="card-frame"
-                  style={{ width: item.width, height: renderedHeight }}
-                  onPointerDown={(e) => {
-                    if (tool === "select") startItemDrag(e, item);
-                  }}
-                  onClick={(e) => activeRev && handleImageClick(e, item)}
-                >
-                  <div className="card-image-clip">
-                    {activeRev && (
-                      <img src={activeRev.assetUrl} alt={item.title} draggable={false} decoding="async" />
-                    )}
-                  </div>
-
-                  {/* Pins anchored to this item */}
-                  {itemComments.map((c) => {
-                    const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
-                    const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
-                    return (
-                      <div
-                        key={c.id}
-                        className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
-                          c.authorType === "ai" ? "ai" : ""
-                        } ${c.id === activeCommentId ? "active" : ""}`}
-                        style={{
-                          left: `${px}%`,
-                          top: `${py}%`,
-                          transform: `translate(0, -100%) scale(${pinScale})`,
-                        }}
-                        title={`#${c.number} (${c.author}): ${c.body}`}
-                        onPointerDown={(e) =>
-                          startPinInteraction(e, c, e.currentTarget.parentElement)
-                        }
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {c.number}
-                        {c.replies.length > 0 && (
-                          <span className="pin-reply-dot">{c.replies.length}</span>
-                        )}
-                      </div>
-                    );
-                  })}
-
-                  {/* Draft / pending pin previews */}
-                  {draftPins
-                    .filter((d) => d.itemId === item.id)
-                    .map((d) => {
-                      const hasContent = d.body.trim().length > 0 || d.attachments.length > 0;
-                      const isActive = d.id === activeDraftId;
-                      const previewText =
-                        d.body.trim() ||
-                        (d.attachments.length === 1
-                          ? `[${d.attachments[0].filename}]`
-                          : `[${d.attachments.length} images]`);
-                      return (
-                        <div
-                          key={d.id}
-                          className={`pin-marker draft ${hasContent ? "pending" : ""} ${isActive ? "active" : ""}`}
-                          style={{
-                            left: `${d.x}%`,
-                            top: `${d.y}%`,
-                            transform: `translate(0, -100%) scale(${pinScale})`,
-                          }}
-                          title={hasContent ? `Pending draft (not posted): ${previewText}` : "New draft comment"}
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (isActive) {
-                              onDismissDraft();
-                            } else {
-                              const r = e.currentTarget.getBoundingClientRect();
-                              onSelectDraft(d, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
-                            }
-                          }}
+                {isCompare && beforeRev && afterRev ? (
+                  <div className="compare-panes" style={{ gap: COMPARE_GAP }}>
+                    <div className="compare-pane before" style={{ width: item.width }}>
+                      <div className="compare-pane-head" onPointerDown={(e) => e.stopPropagation()}>
+                        <span className="card-badge before">BEFORE</span>
+                        <select
+                          className="rev-pill-select previous"
+                          value={beforeRev.id}
+                          title="Select which earlier revision to compare against"
+                          onChange={(e) => onSelectBeforeRevision(item.id, e.target.value)}
                         >
-                          {hasContent ? "…" : "+"}
-                        </div>
-                      );
-                    })}
-                </div>
+                          {[...item.revisions].reverse().map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {formatRevisionOption(r, item)}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="compare-pane-dims">
+                          {beforeRev.naturalWidth}×{beforeRev.naturalHeight}
+                        </span>
+                      </div>
+                      {renderImageFrame(beforeRev, g?.beforeH ?? item.height, true)}
+                    </div>
+
+                    <div className="compare-pane after" style={{ width: item.width }}>
+                      <div className="compare-pane-head" onPointerDown={(e) => e.stopPropagation()}>
+                        <span className="card-badge after">
+                          {afterRev.id === latest?.id ? "LATEST" : "AFTER"}
+                        </span>
+                        <select
+                          className={`rev-pill-select ${afterRev.id === latest?.id ? "latest" : "previous"}`}
+                          value={afterRev.id}
+                          title="Select right-side revision"
+                          onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
+                        >
+                          {[...item.revisions].reverse().map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {formatRevisionOption(r, item)}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="compare-pane-dims">
+                          {afterRev.naturalWidth}×{afterRev.naturalHeight}
+                        </span>
+                      </div>
+                      {renderImageFrame(afterRev, g?.afterH ?? item.height, showResolvedPins)}
+                    </div>
+                  </div>
+                ) : (
+                  activeRev && renderImageFrame(activeRev, g?.afterH ?? item.height, showResolvedPins)
+                )}
 
                 {(item.sourcePath || item.caption) && (
                   <div className="card-footer">
@@ -1117,31 +1366,37 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             onClick={handleMinimapClick}
           >
             <svg viewBox={`${minimapData.minX} ${minimapData.minY} ${minimapData.w} ${minimapData.h}`}>
-              {sections.map((s) => (
-                <rect
-                  key={s.id}
-                  x={s.x}
-                  y={s.y}
-                  width={s.width}
-                  height={s.height}
-                  rx={24}
-                  fill={`${s.color}22`}
-                  stroke={`${s.color}88`}
-                  strokeWidth={Math.max(8, minimapData.w * 0.004)}
-                />
-              ))}
-              {items.map((it) => (
-                <rect
-                  key={it.id}
-                  x={it.x}
-                  y={it.y}
-                  width={it.width}
-                  height={it.height}
-                  rx={12}
-                  fill={it.kind === "note" ? "#fde047" : "#94a3b8"}
-                  opacity={0.85}
-                />
-              ))}
+              {sections.map((s) => {
+                const sg = displayLayout.sections.get(s.id);
+                return (
+                  <rect
+                    key={s.id}
+                    x={s.x}
+                    y={s.y}
+                    width={sg?.width ?? s.width}
+                    height={sg?.height ?? s.height}
+                    rx={24}
+                    fill={`${s.color}22`}
+                    stroke={`${s.color}88`}
+                    strokeWidth={Math.max(8, minimapData.w * 0.004)}
+                  />
+                );
+              })}
+              {items.map((it) => {
+                const g = displayLayout.items.get(it.id);
+                return (
+                  <rect
+                    key={it.id}
+                    x={g?.x ?? it.x}
+                    y={it.y}
+                    width={g?.width ?? it.width}
+                    height={g?.height ?? it.height}
+                    rx={12}
+                    fill={it.kind === "note" ? "#fde047" : "#94a3b8"}
+                    opacity={0.85}
+                  />
+                );
+              })}
               {comments
                 .filter((c) => c.status === "open")
                 .map((c) => {

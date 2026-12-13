@@ -1,11 +1,12 @@
 import React, { useState } from "react";
 import { Check, History, MessageSquare, RotateCcw } from "lucide-react";
-import type { CommentThread, HistoryEvent } from "../../shared/types.js";
+import type { CanvasItem, CommentThread, HistoryEvent } from "../../shared/types.js";
 
 export type CommentFilter = "open" | "resolved" | "all";
 
 interface RightPanelProps {
   comments: CommentThread[];
+  items: CanvasItem[];
   history: HistoryEvent[];
   activeCommentId: string | null;
   filter: CommentFilter;
@@ -24,6 +25,7 @@ function relativeTime(iso: string): string {
 
 export const RightPanel: React.FC<RightPanelProps> = ({
   comments,
+  items,
   history,
   activeCommentId,
   filter,
@@ -32,6 +34,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onToggleResolve,
 }) => {
   const [tab, setTab] = useState<"comments" | "history">("comments");
+  const itemById = new Map(items.map((it) => [it.id, it]));
 
   const openCount = comments.filter((c) => c.status === "open").length;
   const resolvedCount = comments.filter((c) => c.status === "resolved").length;
@@ -103,6 +106,18 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       {c.number}
                     </span>
                     <span className="clist-target">{c.itemTitle || "Canvas"}</span>
+                    {(() => {
+                      const it = c.itemId ? itemById.get(c.itemId) : undefined;
+                      if (!it || it.revisions.length < 2) return null;
+                      const rev =
+                        it.revisions.find((r) => r.id === c.revisionId) || it.revisions[0];
+                      const isLatest = rev.id === it.revisions[it.revisions.length - 1]?.id;
+                      return (
+                        <span className={`rev-chip ${isLatest ? "latest" : "previous"}`}>
+                          {isLatest ? `Latest · v${rev.version}` : `v${rev.version}`}
+                        </span>
+                      );
+                    })()}
                     {c.itemBadge && (
                       <span
                         className={`card-badge ${

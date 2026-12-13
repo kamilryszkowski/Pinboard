@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronRight,
+  Columns2,
   Eye,
   EyeOff,
   Hand,
@@ -124,8 +125,13 @@ export const App: React.FC = () => {
   );
   const [tool, setTool] = useState<CanvasTool>("comment");
   const [hidePins, setHidePins] = useState(false);
+  const [compareMode, setCompareMode] = useState(false);
+  const [beforeRevisionOverrides, setBeforeRevisionOverrides] = useState<Record<string, string>>({});
+  const [viewRevisionOverrides, setViewRevisionOverrides] = useState<Record<string, string>>({});
   const [commentFilter, setCommentFilter] = useState<CommentFilter>("open");
   const showResolvedPins = commentFilter !== "open";
+  const prevPageIdRef = useRef<string | null>(null);
+  const prevRevisionCountsRef = useRef<Map<string, number>>(new Map());
 
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -413,6 +419,63 @@ export const App: React.FC = () => {
     };
   }, [loadWorkspace, refreshPageIfActive]);
 
+  const multiRevCount = pageDetail
+    ? pageDetail.items.filter((i) => i.kind === "image" && i.revisions.length > 1).length
+    : 0;
+
+  // Initial open shows only latest versions (compareMode = false).
+  // When new revision work arrives live on the active page, automatically open side-by-side
+  // with Before = previous revision and After = latest!
+  useEffect(() => {
+    if (!pageDetail) {
+      prevPageIdRef.current = null;
+      prevRevisionCountsRef.current = new Map();
+      setCompareMode(false);
+      setBeforeRevisionOverrides({});
+      setViewRevisionOverrides({});
+      return;
+    }
+
+    const currentPageId = pageDetail.page.id;
+    const nextCounts = new Map<string, number>();
+    for (const it of pageDetail.items) {
+      nextCounts.set(it.id, it.revisions.length);
+    }
+
+    if (prevPageIdRef.current !== currentPageId) {
+      prevPageIdRef.current = currentPageId;
+      prevRevisionCountsRef.current = nextCounts;
+      setCompareMode(false);
+      setBeforeRevisionOverrides({});
+      setViewRevisionOverrides({});
+      return;
+    }
+
+    const updatedItemIds: string[] = [];
+    for (const it of pageDetail.items) {
+      if (it.kind !== "image" || it.revisions.length < 2) continue;
+      const prev = prevRevisionCountsRef.current.get(it.id);
+      if (prev === undefined || it.revisions.length > prev) {
+        updatedItemIds.push(it.id);
+      }
+    }
+    prevRevisionCountsRef.current = nextCounts;
+
+    if (updatedItemIds.length > 0) {
+      setCompareMode(true);
+      setBeforeRevisionOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of updatedItemIds) delete next[id];
+        return next;
+      });
+      setViewRevisionOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of updatedItemIds) delete next[id];
+        return next;
+      });
+    }
+  }, [pageDetail]);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -434,6 +497,11 @@ export const App: React.FC = () => {
       } else if (e.shiftKey && (e.key === "P" || e.key === "p")) {
         e.preventDefault();
         setHidePins((v) => !v);
+      } else if (e.shiftKey && (e.key === "C" || e.key === "c")) {
+        if (multiRevCount > 0) {
+          e.preventDefault();
+          setCompareMode((v) => !v);
+        }
       } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
         if (e.key === "c" || e.key === "C") setTool("comment");
         else if (e.key === "v" || e.key === "V") setTool("select");
@@ -451,7 +519,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dismissActiveDraft]);
+  }, [dismissActiveDraft, multiRevCount]);
 
   const activeDraft = activeDraftId ? draftPins.find((d) => d.id === activeDraftId) || null : null;
 
@@ -656,6 +724,22 @@ export const App: React.FC = () => {
                 Note
               </button>
               <button
+                className={`btn ${compareMode ? "active" : ""}`}
+                title={
+                  multiRevCount > 0
+                    ? `${compareMode ? "Hide" : "Show"} side-by-side revisions (${multiRevCount}) (Shift+C)`
+                    : "No cards with multiple revisions yet"
+                }
+                disabled={isNavigating || multiRevCount === 0}
+                onClick={() => setCompareMode((v) => !v)}
+              >
+                <Columns2 size={13} />
+                Side by side
+                {multiRevCount > 0 && (
+                  <span className={`count-pill ${compareMode ? "" : "zero"}`}>{multiRevCount}</span>
+                )}
+              </button>
+              <button
                 className={`icon-btn ${hidePins ? "active" : ""}`}
                 title={hidePins ? "Show pins (Shift+P)" : "Hide pins (Shift+P)"}
                 onClick={() => setHidePins((v) => !v)}
@@ -783,6 +867,9 @@ export const App: React.FC = () => {
                 tool={tool}
                 hidePins={hidePins}
                 showResolvedPins={showResolvedPins}
+                compareMode={compareMode}
+                beforeRevisionOverrides={beforeRevisionOverrides}
+                viewRevisionOverrides={viewRevisionOverrides}
                 activeCommentId={activeCommentId}
                 draftPins={draftPins}
                 activeDraftId={activeDraftId}
@@ -793,6 +880,12 @@ export const App: React.FC = () => {
                 onStartDraft={startNewDraft}
                 onSelectDraft={selectDraft}
                 onDismissDraft={dismissActiveDraft}
+                onSelectBeforeRevision={(itemId, revisionId) => {
+                  setBeforeRevisionOverrides((prev) => ({ ...prev, [itemId]: revisionId }));
+                }}
+                onSelectViewRevision={(itemId, revisionId) => {
+                  setViewRevisionOverrides((prev) => ({ ...prev, [itemId]: revisionId }));
+                }}
                 onMoveComment={async (commentId, x, y) => {
                   const targetPageId = pageDetail.page.id;
                   await api.updateComment(commentId, { x, y });
@@ -972,13 +1065,28 @@ export const App: React.FC = () => {
         {rightOpen && pageDetail && (
           <RightPanel
             comments={pageDetail.comments}
+            items={pageDetail.items}
             history={history}
             activeCommentId={activeCommentId}
             filter={commentFilter}
             onFilterChange={setCommentFilter}
             onSelectComment={(c) => {
               dismissActiveDraft();
-              canvasRef.current?.focusComment(c);
+              if (c.itemId && c.revisionId) {
+                const targetItem = pageDetail.items.find((i) => i.id === c.itemId);
+                if (targetItem && targetItem.revisions.length > 1) {
+                  const latestRev = targetItem.revisions[targetItem.revisions.length - 1];
+                  const shownAfterId = viewRevisionOverrides[targetItem.id] || latestRev?.id;
+                  if (compareMode) {
+                    if (c.revisionId !== shownAfterId) {
+                      setBeforeRevisionOverrides((prev) => ({ ...prev, [targetItem.id]: c.revisionId! }));
+                    }
+                  } else if (c.revisionId !== shownAfterId) {
+                    setViewRevisionOverrides((prev) => ({ ...prev, [targetItem.id]: c.revisionId! }));
+                  }
+                }
+              }
+              setTimeout(() => canvasRef.current?.focusComment(c), 20);
             }}
             onToggleResolve={async (c) => {
               const targetPageId = pageDetail.page.id;

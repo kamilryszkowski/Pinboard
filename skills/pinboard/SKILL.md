@@ -33,8 +33,7 @@ Multiple AI threads often run in parallel across different repos and git worktre
 - **Sections**: Group related visuals on the canvas into titled sections (`--section "Billing Flow"`, `--section "Settings"`, `--section "Before vs After"`).
 - **Review Brief**: Add a short sticky note (`pinboard note add` or `notes` in `batch`) summarizing what changed and any specific feedback questions.
 - **Metadata**: Include human-readable `--title`, repo-relative `--source-path`, and `--badge` (`BEFORE`, `AFTER`, `DESKTOP`, `MOBILE`, `EMPTY`, `ERROR`, `GIF`).
-- **Before / After Pairs**: For redesigns or asset updates, use `--before old.png new.png` (or `beforeFile` + `afterFile` in `batch`).
-- **Revision Stacking (`--slot`)**: Give each visual a stable `--slot` key (e.g. `team-access-desktop`). When fixing feedback, re-upload with the same `--slot` and `--revision-label "Fixed padding"` to stack `v2` on the same card while preserving pins.
+- **Before / After & Revisions (`--slot`)**: Give every visual a stable `--slot` key (e.g. `team-access-desktop`). Initial before/after redesigns (`--before old.png new.png` or `beforeFile` + `afterFile` in `batch`) create **one card** with `v1` (Before) and `v2` (After/Latest). When fixing feedback in later rounds, re-upload with the same `--slot` and `--revision-label "Fixed padding"` to stack `v2`/`v3` onto that card — Pinboard opens side-by-side compare live (previous revision on the left with its comments intact, latest on the right), while initial opens show only Latest and a global **Side by side** toggle (`Shift+C`) flips compare on/off.
 - **Author Attribution**: Always pass `--author "AI (Antigravity)"` or `--author "AI (Codex)"`.
 
 ---
