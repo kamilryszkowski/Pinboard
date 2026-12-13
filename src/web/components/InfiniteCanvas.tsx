@@ -172,10 +172,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       [compareMode, beforeRevisionOverrides, viewRevisionOverrides]
     );
 
-    // Render-time display geometry: when side-by-side compare is ON, expanded multi-revision cards
-    // shift sibling cards to their right on the same row and widen enclosing sections cleanly
-    // without mutating persisted DB coordinates.
+    // Render-time display geometry:
+    // 1. Horizontal: when side-by-side compare is ON, expanded multi-revision cards shift sibling
+    //    cards to their right on the same row and widen enclosing sections cleanly.
+    // 2. Vertical: when a card's displayed revision is shorter or taller than its initial (v1)
+    //    revision (e.g. v2 shrank a tall page, or side-by-side opened a taller v1), pull up or
+    //    push down subsequent rows and stacked sections so there are never huge dead gaps or
+    //    overlaps — all at render time with zero DB mutation.
     const displayLayout = useMemo(() => {
+      const CARD_CHROME_H = 76;
+      const SECTION_PAD_X = 48;
+      const SECTION_PAD_BOTTOM = 48;
+
       const itemGeom = new Map<
         string,
         {
@@ -188,17 +196,10 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           afterH: number;
         }
       >();
-      const sectionGeom = new Map<string, { width: number; height: number }>();
+      const sectionGeom = new Map<string, { y: number; width: number; height: number }>();
 
-      const buckets = new Map<string, CanvasItem[]>();
-      for (const it of items) {
-        const key = it.sectionId ?? "__root__";
-        const list = buckets.get(key) || [];
-        list.push(it);
-        buckets.set(key, list);
-      }
-
-      for (const bucket of buckets.values()) {
+      // Helper to lay out rows inside a container (a section or root canvas)
+      const layoutBucket = (bucket: CanvasItem[], containerShiftY: number) => {
         const sorted = [...bucket].sort((a, b) => a.y - b.y || a.x - b.x);
         const rows: CanvasItem[][] = [];
         for (const it of sorted) {
@@ -209,59 +210,115 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             rows.push([it]);
           }
         }
+
+        let rowShiftY = 0;
+        let maxRight = -Infinity;
+        let maxBottom = -Infinity;
+
         for (const row of rows) {
           row.sort((a, b) => a.x - b.x);
           let shiftX = 0;
+          let rowBaselineH = 0;
+          let rowDisplayedH = 0;
+
           for (const it of row) {
+            const displayY = it.y + containerShiftY + rowShiftY;
             if (it.kind !== "image") {
               itemGeom.set(it.id, {
                 x: it.x + shiftX,
-                y: it.y,
+                y: displayY,
                 width: it.width,
                 height: it.height,
                 isCompare: false,
                 beforeH: it.height,
                 afterH: it.height,
               });
+              rowBaselineH = Math.max(rowBaselineH, it.height);
+              rowDisplayedH = Math.max(rowDisplayedH, it.height);
+              maxRight = Math.max(maxRight, it.x + shiftX + it.width);
+              maxBottom = Math.max(maxBottom, displayY + it.height + 24);
               continue;
             }
+
             const { beforeRev, afterRev, isCompare } = resolveRevisions(it);
+            const firstRev = it.revisions[0];
+            const baselineH = getRevisionHeight(it.width, firstRev, it.height);
             const beforeH = getRevisionHeight(it.width, beforeRev, it.height);
             const afterH = getRevisionHeight(it.width, afterRev, it.height);
             const displayW = isCompare ? it.width * 2 + COMPARE_GAP : it.width;
             const displayH = isCompare
               ? Math.max(beforeH, afterH) + COMPARE_SUBHEADER_OFFSET
               : afterH;
+
+            const displayX = it.x + shiftX;
             itemGeom.set(it.id, {
-              x: it.x + shiftX,
-              y: it.y,
+              x: displayX,
+              y: displayY,
               width: displayW,
               height: displayH,
               isCompare,
               beforeH,
               afterH,
             });
+
+            rowBaselineH = Math.max(rowBaselineH, baselineH);
+            rowDisplayedH = Math.max(rowDisplayedH, displayH);
+            maxRight = Math.max(maxRight, displayX + displayW);
+            maxBottom = Math.max(maxBottom, displayY + displayH + CARD_CHROME_H);
+
             if (isCompare) {
               shiftX += it.width + COMPARE_GAP;
             }
           }
+
+          rowShiftY += rowDisplayedH - rowBaselineH;
         }
+
+        return { maxRight, maxBottom };
+      };
+
+      // 1. Root (unsectioned) items
+      const rootItems = items.filter((it) => !it.sectionId);
+      if (rootItems.length > 0) {
+        layoutBucket(rootItems, 0);
       }
 
-      for (const sec of sections) {
-        let maxR = sec.x + sec.width;
-        let maxB = sec.y + sec.height;
-        for (const it of items) {
-          if (it.sectionId !== sec.id) continue;
-          const g = itemGeom.get(it.id);
-          if (!g) continue;
-          maxR = Math.max(maxR, g.x + g.width + 48);
-          maxB = Math.max(maxB, g.y + g.height + 76 + 48);
+      // 2. Sections in vertical order — tighten each section around its displayed items and
+      //    keep stacked sections cleanly spaced below one another.
+      const sortedSections = [...sections].sort((a, b) => a.y - b.y || a.x - b.x);
+      let prevSecStoredBottom: number | null = null;
+      let prevSecDisplayBottom: number | null = null;
+
+      for (const sec of sortedSections) {
+        let secDisplayY = sec.y;
+        if (
+          prevSecStoredBottom !== null &&
+          prevSecDisplayBottom !== null &&
+          sec.y >= prevSecStoredBottom - 20
+        ) {
+          const origGap = sec.y - prevSecStoredBottom;
+          secDisplayY = prevSecDisplayBottom + origGap;
         }
-        sectionGeom.set(sec.id, {
-          width: Math.max(sec.width, maxR - sec.x),
-          height: Math.max(sec.height, maxB - sec.y),
-        });
+
+        const secShiftY = secDisplayY - sec.y;
+        const secItems = items.filter((it) => it.sectionId === sec.id);
+
+        let displayW = sec.width;
+        let displayH = sec.height;
+        if (secItems.length > 0) {
+          const { maxRight, maxBottom } = layoutBucket(secItems, secShiftY);
+          displayW = Math.max(sec.width, maxRight - sec.x + SECTION_PAD_X);
+          displayH = Math.max(240, maxBottom - secDisplayY + SECTION_PAD_BOTTOM);
+        }
+
+        sectionGeom.set(sec.id, { y: secDisplayY, width: displayW, height: displayH });
+
+        const storedBottom = sec.y + sec.height;
+        const displayBottom = secDisplayY + displayH;
+        if (prevSecStoredBottom === null || storedBottom > prevSecStoredBottom) {
+          prevSecStoredBottom = storedBottom;
+          prevSecDisplayBottom = displayBottom;
+        }
       }
 
       return { items: itemGeom, sections: sectionGeom };
@@ -301,7 +358,12 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
       for (const s of sections) {
         const sg = displayLayout.sections.get(s.id);
-        boxes.push({ x: s.x, y: s.y, w: sg?.width ?? s.width, h: sg?.height ?? s.height });
+        boxes.push({
+          x: s.x,
+          y: sg?.y ?? s.y,
+          w: sg?.width ?? s.width,
+          h: sg?.height ?? s.height,
+        });
       }
       for (const it of items) {
         const g = displayLayout.items.get(it.id);
@@ -356,6 +418,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           if (it) {
             const g = displayLayout.items.get(it.id);
             const baseX = g?.x ?? it.x;
+            const baseY = g?.y ?? it.y;
             const dx =
               (itemDrag?.id === it.id ? itemDrag.dx : 0) +
               (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dx : 0);
@@ -371,13 +434,13 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               const paneH = onAfterPane ? g.afterH : g.beforeH;
               return {
                 wx: paneX + dx + (px / 100) * it.width,
-                wy: it.y + dy + CARD_HEADER_OFFSET + COMPARE_SUBHEADER_OFFSET + (py / 100) * paneH,
+                wy: baseY + dy + CARD_HEADER_OFFSET + COMPARE_SUBHEADER_OFFSET + (py / 100) * paneH,
               };
             }
             const renderedH = g?.height ?? it.height;
             return {
               wx: baseX + dx + (px / 100) * it.width,
-              wy: it.y + dy + CARD_HEADER_OFFSET + (py / 100) * renderedH,
+              wy: baseY + dy + CARD_HEADER_OFFSET + (py / 100) * renderedH,
             };
           }
         }
@@ -829,9 +892,10 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         }
         const g = displayLayout.items.get(it.id);
         const x = g?.x ?? it.x;
+        const y = g?.y ?? it.y;
         const w = g?.width ?? it.width;
         const h = (g?.height ?? it.height) + 96;
-        return x + w >= vpLeft && x <= vpRight && it.y + h >= vpTop && it.y <= vpBottom;
+        return x + w >= vpLeft && x <= vpRight && y + h >= vpTop && y <= vpBottom;
       });
     }, [items, displayLayout, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPins, comments]);
 
@@ -939,7 +1003,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 className="canvas-section"
                 style={{
                   left: sec.x + sdx,
-                  top: sec.y + sdy,
+                  top: (sg?.y ?? sec.y) + sdy,
                   width: sg?.width ?? sec.width,
                   height: sg?.height ?? sec.height,
                   borderColor: `${sec.color}44`,
@@ -971,6 +1035,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
 
             const g = displayLayout.items.get(item.id);
             const baseX = g?.x ?? item.x;
+            const baseY = g?.y ?? item.y;
 
             if (item.kind === "note") {
               return (
@@ -979,7 +1044,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   className="note-card"
                   style={{
                     left: baseX + dx,
-                    top: item.y + dy,
+                    top: baseY + dy,
                     width: item.width,
                     minHeight: item.height,
                     background: item.noteColor || "#FEF9C3",
@@ -1117,7 +1182,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 className={`canvas-card ${isCompare ? "compare-card" : ""} ${selectedItemId === item.id ? "selected" : ""}`}
                 style={{
                   left: baseX + dx,
-                  top: item.y + dy,
+                  top: baseY + dy,
                   width: g?.width ?? item.width,
                 }}
               >
@@ -1372,7 +1437,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   <rect
                     key={s.id}
                     x={s.x}
-                    y={s.y}
+                    y={sg?.y ?? s.y}
                     width={sg?.width ?? s.width}
                     height={sg?.height ?? s.height}
                     rx={24}
@@ -1388,7 +1453,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   <rect
                     key={it.id}
                     x={g?.x ?? it.x}
-                    y={it.y}
+                    y={g?.y ?? it.y}
                     width={g?.width ?? it.width}
                     height={g?.height ?? it.height}
                     rx={12}
