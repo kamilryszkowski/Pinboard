@@ -516,11 +516,11 @@ Uploading Visuals & Notes (auto-starts server):
     --source-path <rel>       Repo-relative file path for reference
     --badge <tag>             Badge pill (e.g. BEFORE, AFTER, DESKTOP, MOBILE, GIF)
     --before <file>           Upload a side-by-side Before/After pair (pass After as positional file)
+    --group <key>             Place related visuals side-by-side horizontally on the same row
     --slot <key>              Stable slot key — re-uploading adds v2/v3 onto the same card!
     --replace <itemId>        Add a new revision onto an existing item ID
     --revision-label <text>   Label for this revision (e.g. "Fixed spacing")
-    --layout <mode>           grid | row | column | compare (default: grid)
-    --auto-layout             Tidy entire page layout after upload
+    --layout <mode>           column | row | grid | compare (default: column)
     --author <name>           Actor name (default: "AI" or $PINBOARD_ACTOR)
     --json                    Structured JSON output
 
@@ -575,8 +575,11 @@ interface BatchManifest {
     sourcePath?: string;
     section?: string;
     badge?: string;
+    group?: string;
     slotKey?: string;
     revisionLabel?: string;
+    x?: number;
+    y?: number;
   }>;
 }
 
@@ -595,6 +598,8 @@ async function uploadSingleFile(
     sectionTitle?: string;
     layout?: string;
     revisionLabel?: string;
+    x?: number;
+    y?: number;
     actor: string;
     actorType: ActorType;
   }
@@ -622,8 +627,10 @@ async function uploadSingleFile(
         slotKey: opts.slotKey ?? null,
         replaceItemId: opts.replaceItemId ?? null,
         sectionTitle: opts.sectionTitle ?? null,
-        layout: opts.layout || "grid",
+        layout: opts.layout || "column",
         revisionLabel: opts.revisionLabel ?? null,
+        x: opts.x,
+        y: opts.y,
         actor: opts.actor,
         actorType: opts.actorType,
       }),
@@ -848,7 +855,8 @@ export async function main(argv: string[]): Promise<void> {
       const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
       const { actor, actorType } = getActor(flags);
       const sectionTitle = getStr(flags, "section");
-      const layout = getStr(flags, "layout") || (beforeFile ? "compare" : "grid");
+      const groupKey = getStr(flags, "group");
+      const layout = getStr(flags, "layout") || (beforeFile ? "compare" : "column");
       const uploaded: CanvasItem[] = [];
 
       if (beforeFile) {
@@ -857,7 +865,7 @@ export async function main(argv: string[]): Promise<void> {
         const baseTitle =
           getStr(flags, "title") || path.basename(afterFile, path.extname(afterFile));
         const slotBase = getStr(flags, "slot");
-        const pairGroup = slotBase || `pair_${crypto.randomBytes(4).toString("hex")}`;
+        const pairGroup = groupKey || slotBase || `pair_${crypto.randomBytes(4).toString("hex")}`;
 
         const resBefore = await uploadSingleFile(config, page!.id, beforeFile, {
           title: baseTitle,
@@ -894,6 +902,7 @@ export async function main(argv: string[]): Promise<void> {
             caption: getStr(flags, "caption"),
             sourcePath: getStr(flags, "source-path"),
             badge: getStr(flags, "badge"),
+            pairGroup: groupKey,
             slotKey: files.length === 1 ? getStr(flags, "slot") : undefined,
             replaceItemId: files.length === 1 ? getStr(flags, "replace") : undefined,
             sectionTitle,
@@ -904,13 +913,6 @@ export async function main(argv: string[]): Promise<void> {
           });
           uploaded.push(res.item);
         }
-      }
-
-      if (getBool(flags, "auto-layout") || beforeFile) {
-        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
-          method: "POST",
-          body: JSON.stringify({ actor, actorType }),
-        });
       }
 
       const url = buildPageUrl(
@@ -1006,10 +1008,12 @@ export async function main(argv: string[]): Promise<void> {
         createdItems.push(res.item);
       }
 
-      // 3. Visual items (single or before/after pairs)
+      // 3. Visual items (single, grouped horizontal rows, or before/after pairs)
+      let hasManualCoords = false;
       for (const entry of manifest.items || []) {
+        if (entry.x !== undefined || entry.y !== undefined) hasManualCoords = true;
         if (entry.beforeFile && entry.afterFile) {
-          const pairGroup = entry.slotKey || `pair_${crypto.randomBytes(4).toString("hex")}`;
+          const pairGroup = entry.group || entry.slotKey || `pair_${crypto.randomBytes(4).toString("hex")}`;
           const bRes = await uploadSingleFile(
             config,
             page!.id,
@@ -1052,9 +1056,12 @@ export async function main(argv: string[]): Promise<void> {
             caption: entry.caption,
             sourcePath: entry.sourcePath,
             badge: entry.badge,
+            pairGroup: entry.group,
             slotKey: entry.slotKey,
             sectionTitle: entry.section,
             revisionLabel: entry.revisionLabel,
+            x: entry.x,
+            y: entry.y,
             actor,
             actorType,
           });
@@ -1062,7 +1069,7 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      if (manifest.autoLayout !== false) {
+      if (manifest.autoLayout !== false && !hasManualCoords) {
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
           method: "POST",
           body: JSON.stringify({ actor, actorType }),

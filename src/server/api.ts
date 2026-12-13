@@ -483,6 +483,7 @@ async function handleRequest(
       caption?: string | null;
       sourcePath?: string | null;
       badge?: string | null;
+      group?: string | null;
       pairGroup?: string | null;
       slotKey?: string | null;
       replaceItemId?: string | null;
@@ -535,10 +536,12 @@ async function handleRequest(
           ? db.getItemBySlot(pageId, body.slotKey)
           : null;
 
+    const pairGroup = body.pairGroup ?? body.group ?? null;
+
     let x = body.x;
     let y = body.y;
     if (!existingForSlot && (x === undefined || y === undefined)) {
-      const pos = computeNextPlacement(db, pageId, sectionId, width, height, body.layout || "grid");
+      const pos = computeNextPlacement(db, pageId, sectionId, width, height, body.layout || "column", pairGroup);
       x = x ?? pos.x;
       y = y ?? pos.y;
     }
@@ -557,7 +560,7 @@ async function handleRequest(
       caption: body.caption,
       sourcePath: body.sourcePath,
       badge: body.badge,
-      pairGroup: body.pairGroup,
+      pairGroup,
       x,
       y,
       width,

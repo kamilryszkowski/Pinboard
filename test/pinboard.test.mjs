@@ -627,6 +627,57 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.ok(helpOut.includes("pinboard upload"));
   });
 
+  it("stacks independent items vertically and places grouped items side-by-side horizontally", () => {
+    const manifest = {
+      project: "AcmeApp",
+      page: "vertical-group-layout",
+      pageTitle: "Vertical + Group Layout",
+      author: "AI (Antigravity)",
+      sections: [{ title: "Screens", color: "#2563EB" }],
+      items: [
+        { file: imgSvg, section: "Screens", title: "Home — Wide", group: "home", slotKey: "home-wide" },
+        { file: imgA, section: "Screens", title: "Home — Compact", group: "home", slotKey: "home-compact" },
+        { file: imgSvg, section: "Screens", title: "Settings — Standalone", slotKey: "settings" },
+        { file: imgA, section: "Screens", title: "Profile — Standalone", slotKey: "profile" },
+      ],
+    };
+
+    const res = runCli(["batch", "--manifest", "-", "--json"], {
+      json: true,
+      input: JSON.stringify(manifest),
+    });
+    assert.equal(res.count, 4);
+
+    const exported = runCli(["export", "--project", "AcmeApp", "--page", "vertical-group-layout", "--format", "json"], {
+      json: true,
+    });
+    const bySlot = Object.fromEntries(exported.items.map((i) => [i.slotKey, i]));
+
+    // Grouped items sit horizontally side-by-side on the same row
+    assert.equal(bySlot["home-wide"].y, bySlot["home-compact"].y);
+    assert.ok(bySlot["home-compact"].x > bySlot["home-wide"].x + bySlot["home-wide"].width);
+
+    // Ungrouped items stack vertically on their own rows (even small ones!)
+    assert.equal(bySlot["settings"].x, bySlot["home-wide"].x);
+    assert.ok(bySlot["settings"].y > bySlot["home-wide"].y + bySlot["home-wide"].height);
+    assert.equal(bySlot["profile"].x, bySlot["settings"].x);
+    assert.ok(bySlot["profile"].y > bySlot["settings"].y + bySlot["settings"].height);
+
+    // Sequential `pinboard upload --group` also places items horizontally without reflowing earlier cards
+    const seq1 = runCli(
+      ["upload", imgA, "--project", "AcmeApp", "--page", "vertical-group-layout", "--section", "Screens", "--title", "Modal A", "--group", "modal-pair", "--slot", "modal-a", "--json"],
+      { json: true }
+    );
+    const seq2 = runCli(
+      ["upload", imgA, "--project", "AcmeApp", "--page", "vertical-group-layout", "--section", "Screens", "--title", "Modal B", "--group", "modal-pair", "--slot", "modal-b", "--json"],
+      { json: true }
+    );
+    assert.equal(seq1.items[0].x, bySlot["profile"].x);
+    assert.ok(seq1.items[0].y > bySlot["profile"].y + bySlot["profile"].height);
+    assert.equal(seq2.items[0].y, seq1.items[0].y);
+    assert.ok(seq2.items[0].x > seq1.items[0].x + seq1.items[0].width);
+  });
+
   it("stops the background server cleanly", () => {
     const stopped = runCli(["stop", "--json"], { json: true });
     assert.equal(stopped.stopped, true);

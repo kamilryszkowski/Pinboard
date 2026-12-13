@@ -78,12 +78,6 @@ export const api = {
   deletePage: (pageId: string) =>
     req<{ ok: boolean }>(`/api/pages/${encodeURIComponent(pageId)}`, { method: "DELETE" }),
 
-  autoLayoutPage: (pageId: string) =>
-    req<PageDetail>(`/api/pages/${encodeURIComponent(pageId)}/auto-layout`, {
-      method: "POST",
-      body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
-    }),
-
   createSection: (pageId: string, input: { title: string; color?: string; x?: number; y?: number }) =>
     req<{ section: Section }>(`/api/pages/${encodeURIComponent(pageId)}/sections`, {
       method: "POST",

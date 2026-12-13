@@ -27,7 +27,10 @@ Multiple AI threads often run in parallel across different repos and git worktre
 
 ## Visual Organization Rules
 
-- **Sections**: Group related visuals on the canvas into titled sections (`--section "Desktop States"`, `--section "Narrow / Mobile"`, `--section "Before vs After"`).
+- **Stack Vertically by Default, Pair Related Visuals Horizontally:**
+  - Stack distinct screens, steps, or sections **vertically** (top to bottom) so tall screenshots are easy to scan without awkward wrapping.
+  - Whenever visuals are directly related (e.g. Before/After, two views of the same screen, light/dark variants, empty/loaded states), put them **side-by-side horizontally** on the same row using `--group <key>` (or `"group": "<key>"` in `batch`, or `--before` / `beforeFile`+`afterFile`).
+- **Sections**: Group related visuals on the canvas into titled sections (`--section "Billing Flow"`, `--section "Settings"`, `--section "Before vs After"`).
 - **Review Brief**: Add a short sticky note (`pinboard note add` or `notes` in `batch`) summarizing what changed and any specific feedback questions.
 - **Metadata**: Include human-readable `--title`, repo-relative `--source-path`, and `--badge` (`BEFORE`, `AFTER`, `DESKTOP`, `MOBILE`, `EMPTY`, `ERROR`, `GIF`).
 - **Before / After Pairs**: For redesigns or asset updates, use `--before old.png new.png` (or `beforeFile` + `afterFile` in `batch`).
@@ -40,7 +43,7 @@ Multiple AI threads often run in parallel across different repos and git worktre
 
 ### Single Screenshot or Before/After Pair
 ```bash
-# Single visual (auto-detects canonical repo and binds this worktree to the page)
+# Single visual (auto-detects canonical repo and binds this worktree to the page; stacks vertically by default)
 pinboard upload ./screenshots/team-access.png \
   --page pr-201-team-access \
   --page-title "PR #201 — Team Access" \
@@ -49,7 +52,16 @@ pinboard upload ./screenshots/team-access.png \
   --badge DESKTOP \
   --source-path app/src/TeamAccess.tsx \
   --slot team-access-desktop \
-  --auto-layout \
+  --author "AI (Antigravity)"
+
+# Pair related visuals side-by-side horizontally using the same --group key
+pinboard upload ./screenshots/team-access-narrow.png \
+  --page pr-201-team-access \
+  --section "Admin Panel" \
+  --title "Team Access — Narrow" \
+  --badge NARROW \
+  --group team-access \
+  --slot team-access-narrow \
   --author "AI (Antigravity)"
 
 # Side-by-side Before / After comparison
@@ -59,45 +71,53 @@ pinboard upload ./after/hero.png \
   --page-title "PR #206 — Website Assets" \
   --section "Landing Page" \
   --title "Hero Demo" \
-  --source-path website/static/images/demoGif.gif \
+  --source-path website/static/images/hero.png \
   --slot website-hero \
   --author "AI (Antigravity)"
 ```
 
 ### Multi-Visual Organized Board (Preferred for 3+ Visuals)
-Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards:
+Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards. Distinct screens stack vertically; items sharing a `"group"` (or `beforeFile`+`afterFile`) sit side-by-side horizontally on the same row:
 ```bash
 pinboard batch --manifest - --json <<'EOF'
 {
   "page": "pr-206-admin-panel",
   "pageTitle": "PR #206 — Admin Panel",
   "author": "AI (Antigravity)",
-  "autoLayout": true,
   "notes": [
     {
       "slotKey": "review-brief",
       "title": "Review Brief — PR #206",
-      "body": "Updated spacing, Garden controls, and responsive states.\n\nDrop pins anywhere that feels cramped or unclear."
+      "body": "Updated spacing, controls, and responsive states.\n\nDrop pins anywhere that feels cramped or unclear."
     }
   ],
   "sections": [
-    { "title": "Desktop States", "color": "#2563EB" },
-    { "title": "Narrow / Responsive", "color": "#7C3AED" }
+    { "title": "Admin Screens", "color": "#2563EB" }
   ],
   "items": [
     {
       "beforeFile": "./tmp/before/training-sources.png",
       "afterFile": "./tmp/after/training-sources.png",
-      "section": "Desktop States",
+      "section": "Admin Screens",
       "title": "Training Sources",
       "sourcePath": "app/src/TrainingSources.tsx",
       "slotKey": "training-sources"
     },
     {
+      "file": "./tmp/after/team-access-wide.png",
+      "section": "Admin Screens",
+      "title": "Team Access — Wide",
+      "badge": "WIDE",
+      "group": "team-access",
+      "sourcePath": "app/src/TeamAccess.tsx",
+      "slotKey": "team-access-wide"
+    },
+    {
       "file": "./tmp/after/team-access-narrow.png",
-      "section": "Narrow / Responsive",
-      "title": "Team Access (Narrow 480px)",
+      "section": "Admin Screens",
+      "title": "Team Access — Narrow",
       "badge": "NARROW",
+      "group": "team-access",
       "sourcePath": "app/src/TeamAccess.tsx",
       "slotKey": "team-access-narrow"
     }
@@ -155,7 +175,7 @@ When the user says they left comments on Pinboard:
 | Inspect repo/worktree binding | `pinboard context --json` |
 | Check/start single local server | `pinboard status` / `pinboard start` |
 | List projects & pages | `pinboard project list --json` / `pinboard page list --json` |
-| Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--slot <k>]` |
+| Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--group <g>] [--slot <k>]` |
 | Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t>` |
 | Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |

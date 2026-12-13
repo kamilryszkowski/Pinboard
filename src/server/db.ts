@@ -738,11 +738,14 @@ export class PinboardDB {
     const palette = ["#2563EB", "#7C3AED", "#0D9488", "#D97706", "#DB2777", "#4F46E5"];
     const color = input.color || palette[existingSections.length % palette.length];
 
-    // Place below existing sections if coordinates not specified
+    // Place below existing sections and unsectioned items if coordinates not specified
     let defaultY = 80;
-    if (existingSections.length > 0) {
-      const maxBottom = Math.max(...existingSections.map((s) => s.y + s.height));
-      defaultY = maxBottom + 120;
+    const bottoms: number[] = existingSections.map((s) => s.y + s.height);
+    for (const item of this.listItems(input.pageId)) {
+      if (!item.sectionId) bottoms.push(item.y + item.height + 76);
+    }
+    if (bottoms.length > 0) {
+      defaultY = Math.max(...bottoms) + 120;
     }
 
     const id = makeId("sec");

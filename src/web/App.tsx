@@ -4,7 +4,6 @@ import {
   Eye,
   EyeOff,
   Hand,
-  LayoutGrid,
   MessageSquare,
   MessageSquarePlus,
   MousePointer2,
@@ -597,23 +596,6 @@ export const App: React.FC = () => {
               >
                 <StickyNote size={13} />
                 Note
-              </button>
-              <button
-                className="icon-btn"
-                title="Auto-layout canvas"
-                disabled={isNavigating}
-                onClick={async () => {
-                  const targetPageId = pageDetail.page.id;
-                  if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
-                  await api.autoLayoutPage(targetPageId);
-                  await refreshPageIfActive(targetPageId);
-                  if (selectedPageIdRef.current === targetPageId) {
-                    setTimeout(() => canvasRef.current?.fitAll(), 40);
-                  }
-                  toast("Tidied canvas layout");
-                }}
-              >
-                <LayoutGrid size={15} />
               </button>
               <button
                 className={`icon-btn ${hidePins ? "active" : ""}`}

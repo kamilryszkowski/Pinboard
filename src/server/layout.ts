@@ -9,18 +9,24 @@ const GAP_X = 56;
 const GAP_Y = 72;
 const SECTION_GAP_Y = 120;
 
-export type LayoutMode = "grid" | "row" | "column" | "compare";
+export type LayoutMode = "column" | "row" | "grid" | "compare";
 
 /**
  * Computes a clean next position for a newly added item on a page (inside a section or free canvas).
+ *
+ * Default behavior:
+ * - Items sharing a `pairGroup` (e.g. Before/After or any related visuals grouped via `--group` / `group`)
+ *   are placed horizontally side-by-side on the same row.
+ * - Independent items stack vertically (one per row) so tall screens never wrap unpredictably.
  */
 export function computeNextPlacement(
   db: PinboardDB,
   pageId: string,
   sectionId: string | null,
   itemWidth: number,
-  itemHeight: number,
-  layout: LayoutMode = "grid"
+  _itemHeight: number,
+  layout: LayoutMode = "column",
+  pairGroup: string | null = null
 ): { x: number; y: number } {
   const items = db.listItems(pageId).filter((i) => (i.sectionId ?? null) === (sectionId ?? null));
   const section = sectionId ? db.getSection(sectionId) : null;
@@ -32,9 +38,15 @@ export function computeNextPlacement(
     return { x: originX, y: originY };
   }
 
-  if (layout === "column") {
-    const maxBottom = Math.max(...items.map((i) => i.y + i.height + CARD_CHROME_HEIGHT));
-    return { x: originX, y: maxBottom + GAP_Y };
+  // If this item belongs to a horizontal group that already has items in this container,
+  // place it immediately to the right of the rightmost item in that group, aligned on y.
+  if (pairGroup) {
+    const siblings = items.filter((i) => i.pairGroup === pairGroup);
+    if (siblings.length > 0) {
+      const maxRight = Math.max(...siblings.map((i) => i.x + i.width));
+      const rowY = Math.min(...siblings.map((i) => i.y));
+      return { x: maxRight + GAP_X, y: rowY };
+    }
   }
 
   if (layout === "row") {
@@ -42,19 +54,18 @@ export function computeNextPlacement(
     return { x: maxRight + GAP_X, y: originY };
   }
 
-  // Default grid: 2 columns for wide items (>= 560px), 3 columns for smaller items
-  const cols = layout === "compare" ? 2 : itemWidth >= 560 ? 2 : 3;
-  const maxRowWidth = originX + cols * (Math.max(itemWidth, 560) + GAP_X);
-
-  // Find last row items
-  const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
-  const last = sorted[sorted.length - 1];
-  const candidateX = last.x + last.width + GAP_X;
-
-  if (candidateX + itemWidth <= maxRowWidth) {
-    return { x: candidateX, y: last.y };
+  if (layout === "grid") {
+    const cols = itemWidth >= 560 ? 2 : 3;
+    const maxRowWidth = originX + cols * (Math.max(itemWidth, 560) + GAP_X);
+    const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+    const last = sorted[sorted.length - 1];
+    const candidateX = last.x + last.width + GAP_X;
+    if (candidateX + itemWidth <= maxRowWidth) {
+      return { x: candidateX, y: last.y };
+    }
   }
 
+  // Default ("column" and first item of a "compare"/group row): stack cleanly below existing items
   const maxBottom = Math.max(...items.map((i) => i.y + i.height + CARD_CHROME_HEIGHT));
   return { x: originX, y: maxBottom + GAP_Y };
 }
@@ -89,8 +100,9 @@ export function fitSectionBounds(db: PinboardDB, sectionId: string): Section | n
 }
 
 /**
- * Tidy auto-layout for an entire page: lays out unsectioned notes/items at the top,
- * then stacks each section vertically with clean grid/compare rows inside.
+ * Organizes a page vertically: unsectioned notes/items at the top, then each section stacked vertically.
+ * Inside each container, unrelated items stack vertically (one per row), while items sharing a
+ * `pairGroup` / `group` are placed side-by-side horizontally on a shared row.
  */
 export function autoLayoutPage(db: PinboardDB, pageId: string, actor = "You", actorType: "human" | "ai" = "human"): void {
   const sections = db.listSections(pageId);
@@ -167,67 +179,42 @@ function layoutItemGroup(
   actor: string,
   actorType: "human" | "ai"
 ): number {
-  // Group paired items (e.g., Before + After) side-by-side on their own row!
-  const pairGroups = new Map<string, CanvasItem[]>();
-  const orderedBlocks: Array<{ type: "pair"; items: CanvasItem[] } | { type: "single"; item: CanvasItem }> = [];
-  const emittedPairs = new Set<string>();
+  // Group related items sharing a `pairGroup` side-by-side horizontally on one row;
+  // stack every ungrouped item vertically on its own row.
+  const groups = new Map<string, CanvasItem[]>();
+  const rows: CanvasItem[][] = [];
+  const emittedGroups = new Set<string>();
 
   for (const it of items) {
     if (it.pairGroup) {
-      const list = pairGroups.get(it.pairGroup) || [];
+      const list = groups.get(it.pairGroup) || [];
       list.push(it);
-      pairGroups.set(it.pairGroup, list);
+      groups.set(it.pairGroup, list);
     }
   }
 
   for (const it of items) {
     if (it.pairGroup) {
-      if (!emittedPairs.has(it.pairGroup)) {
-        emittedPairs.add(it.pairGroup);
-        orderedBlocks.push({ type: "pair", items: pairGroups.get(it.pairGroup)! });
+      if (!emittedGroups.has(it.pairGroup)) {
+        emittedGroups.add(it.pairGroup);
+        rows.push(groups.get(it.pairGroup)!);
       }
     } else {
-      orderedBlocks.push({ type: "single", item: it });
+      rows.push([it]);
     }
   }
 
   let y = originY;
-  let pendingSingles: CanvasItem[] = [];
-
-  const flushSingles = () => {
-    if (!pendingSingles.length) return;
-    const avgWidth = pendingSingles.reduce((s, i) => s + i.width, 0) / pendingSingles.length;
-    const cols = avgWidth >= 560 ? 2 : 3;
-    for (let i = 0; i < pendingSingles.length; i += cols) {
-      const row = pendingSingles.slice(i, i + cols);
-      let x = originX;
-      let rowH = 0;
-      for (const item of row) {
-        db.updateItem(item.id, { x, y, actor, actorType, silentHistory: true });
-        x += item.width + GAP_X;
-        rowH = Math.max(rowH, item.height + CARD_CHROME_HEIGHT);
-      }
-      y += rowH + GAP_Y;
+  for (const row of rows) {
+    let x = originX;
+    let rowH = 0;
+    for (const item of row) {
+      db.updateItem(item.id, { x, y, actor, actorType, silentHistory: true });
+      x += item.width + GAP_X;
+      rowH = Math.max(rowH, item.height + CARD_CHROME_HEIGHT);
     }
-    pendingSingles = [];
-  };
-
-  for (const block of orderedBlocks) {
-    if (block.type === "single") {
-      pendingSingles.push(block.item);
-    } else {
-      flushSingles();
-      let x = originX;
-      let rowH = 0;
-      for (const item of block.items) {
-        db.updateItem(item.id, { x, y, actor, actorType, silentHistory: true });
-        x += item.width + GAP_X;
-        rowH = Math.max(rowH, item.height + CARD_CHROME_HEIGHT);
-      }
-      y += rowH + GAP_Y;
-    }
+    y += rowH + GAP_Y;
   }
-  flushSingles();
 
   return Math.max(originY, y - GAP_Y);
 }
