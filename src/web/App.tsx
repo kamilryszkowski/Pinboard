@@ -125,9 +125,47 @@ export const App: React.FC = () => {
 
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [draftPin, setDraftPin] = useState<DraftPin | null>(null);
+  const [draftPins, setDraftPins] = useState<DraftPin[]>([]);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const dismissActiveDraft = useCallback(() => {
+    setDraftPins((prev) => prev.filter((d) => d.body.trim().length > 0));
+    setActiveDraftId(null);
+  }, []);
+
+  const clearAllDrafts = useCallback(() => {
+    setDraftPins([]);
+    setActiveDraftId(null);
+  }, []);
+
+  const startNewDraft = useCallback((pos: Omit<DraftPin, "id" | "body">) => {
+    const id = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const created: DraftPin = { ...pos, id, body: "" };
+    setDraftPins((prev) => [...prev.filter((d) => d.body.trim().length > 0), created]);
+    setActiveCommentId(null);
+    setActiveDraftId(id);
+  }, []);
+
+  const selectDraft = useCallback((draft: DraftPin, anchor: { x: number; y: number }) => {
+    setDraftPins((prev) =>
+      prev
+        .filter((d) => d.id === draft.id || d.body.trim().length > 0)
+        .map((d) => (d.id === draft.id ? { ...d, screenX: anchor.x, screenY: anchor.y } : d))
+    );
+    setActiveCommentId(null);
+    setActiveDraftId(draft.id);
+  }, []);
+
+  const updateDraftBody = useCallback((draftId: string, body: string) => {
+    setDraftPins((prev) => prev.map((d) => (d.id === draftId ? { ...d, body } : d)));
+  }, []);
+
+  const discardDraft = useCallback((draftId: string) => {
+    setDraftPins((prev) => prev.filter((d) => d.id !== draftId));
+    setActiveDraftId((cur) => (cur === draftId ? null : cur));
+  }, []);
 
   // Modals
   const [projectModal, setProjectModal] = useState(false);
@@ -210,7 +248,7 @@ export const App: React.FC = () => {
         window.history.pushState(null, "", nextUrl);
       }
       setActiveCommentId(null);
-      setDraftPin(null);
+      clearAllDrafts();
       try {
         await loadPage(page.id);
       } finally {
@@ -230,7 +268,7 @@ export const App: React.FC = () => {
     setIsNavigating(true);
     setNoteModal(false);
     setActiveCommentId(null);
-    setDraftPin(null);
+    clearAllDrafts();
 
     try {
       const route = parseBrowserRoute();
@@ -386,7 +424,7 @@ export const App: React.FC = () => {
         else if (e.key === "Escape") {
           setLightbox(null);
           setActiveCommentId(null);
-          setDraftPin(null);
+          dismissActiveDraft();
           setProjectModal(false);
           setPageModal(null);
           setNoteModal(false);
@@ -395,7 +433,9 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [dismissActiveDraft]);
+
+  const activeDraft = activeDraftId ? draftPins.find((d) => d.id === activeDraftId) || null : null;
 
   const activeComment =
     pageDetail && activeCommentId
@@ -654,7 +694,7 @@ export const App: React.FC = () => {
                 } else {
                   setPageDetail(null);
                   setActiveCommentId(null);
-                  setDraftPin(null);
+                  clearAllDrafts();
                   window.history.replaceState(null, "", "/");
                 }
               }
@@ -676,7 +716,7 @@ export const App: React.FC = () => {
                 } else {
                   setPageDetail(null);
                   setActiveCommentId(null);
-                  setDraftPin(null);
+                  clearAllDrafts();
                   window.history.replaceState(null, "", "/");
                 }
               }
@@ -709,12 +749,15 @@ export const App: React.FC = () => {
                 hidePins={hidePins}
                 showResolvedPins={showResolvedPins}
                 activeCommentId={activeCommentId}
-                draftPin={draftPin}
+                draftPins={draftPins}
+                activeDraftId={activeDraftId}
                 onSelectComment={(c, anchor) => {
                   setActiveCommentId(c ? c.id : null);
                   if (anchor) setPopoverAnchor(anchor);
                 }}
-                onDraftPin={(d) => setDraftPin(d)}
+                onStartDraft={startNewDraft}
+                onSelectDraft={selectDraft}
+                onDismissDraft={dismissActiveDraft}
                 onMoveComment={async (commentId, x, y) => {
                   const targetPageId = pageDetail.page.id;
                   await api.updateComment(commentId, { x, y });
@@ -777,26 +820,28 @@ export const App: React.FC = () => {
               )}
 
               <CommentPopover
-                draftPin={draftPin}
+                draftPin={activeDraft}
                 activeComment={activeComment}
                 anchorScreen={popoverAnchor}
                 items={pageDetail.items}
                 onClose={() => {
-                  setDraftPin(null);
+                  dismissActiveDraft();
                   setActiveCommentId(null);
                 }}
-                onCreateComment={async (body) => {
-                  if (!draftPin) return;
+                onDraftChange={updateDraftBody}
+                onDiscardDraft={discardDraft}
+                onCreateComment={async (draft, body) => {
                   const targetPageId = pageDetail.page.id;
                   const { comment } = await api.createComment(targetPageId, {
-                    itemId: draftPin.itemId,
-                    revisionId: draftPin.revisionId,
-                    x: draftPin.x,
-                    y: draftPin.y,
+                    itemId: draft.itemId,
+                    revisionId: draft.revisionId,
+                    x: draft.x,
+                    y: draft.y,
                     body,
                   });
                   if (selectedPageIdRef.current === targetPageId) {
-                    setDraftPin(null);
+                    setDraftPins((prev) => prev.filter((d) => d.id !== draft.id));
+                    setActiveDraftId((cur) => (cur === draft.id ? null : cur));
                     setActiveCommentId(comment.id);
                   }
                   await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
@@ -862,7 +907,7 @@ export const App: React.FC = () => {
             filter={commentFilter}
             onFilterChange={setCommentFilter}
             onSelectComment={(c) => {
-              setDraftPin(null);
+              dismissActiveDraft();
               canvasRef.current?.focusComment(c);
             }}
             onToggleResolve={async (c) => {

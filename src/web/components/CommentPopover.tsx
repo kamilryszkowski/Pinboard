@@ -3,12 +3,14 @@ import { Check, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
 import type { CanvasItem, CommentThread } from "../../shared/types.js";
 
 export interface DraftPin {
+  id: string;
   itemId: string | null;
   revisionId: string | null;
   x: number;
   y: number;
   screenX: number;
   screenY: number;
+  body: string;
 }
 
 interface CommentPopoverProps {
@@ -17,7 +19,9 @@ interface CommentPopoverProps {
   anchorScreen: { x: number; y: number } | null;
   items: CanvasItem[];
   onClose: () => void;
-  onCreateComment: (body: string) => Promise<void>;
+  onDraftChange: (draftId: string, body: string) => void;
+  onDiscardDraft: (draftId: string) => void;
+  onCreateComment: (draft: DraftPin, body: string) => Promise<void>;
   onReply: (commentId: string, body: string) => Promise<void>;
   onUpdateComment: (commentId: string, patch: { body?: string; status?: "open" | "resolved" }) => Promise<void>;
   onDeleteComment: (commentId: string) => Promise<void>;
@@ -39,6 +43,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   anchorScreen,
   items,
   onClose,
+  onDraftChange,
+  onDiscardDraft,
   onCreateComment,
   onReply,
   onUpdateComment,
@@ -55,9 +61,15 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     setText("");
     setEditing(false);
     setEditText(activeComment?.body || "");
-    const t = setTimeout(() => inputRef.current?.focus(), 20);
+    const t = setTimeout(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }, 20);
     return () => clearTimeout(t);
-  }, [draftPin?.x, draftPin?.y, draftPin?.itemId, activeComment?.id]);
+  }, [draftPin?.id, activeComment?.id]);
 
   if (!draftPin && !activeComment) return null;
 
@@ -83,13 +95,14 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
 
   if (draftPin) {
     const targetItem = draftPin.itemId ? items.find((i) => i.id === draftPin.itemId) : null;
+    const draftBody = draftPin.body;
+    const hasDraftText = draftBody.trim().length > 0;
     const submit = async () => {
-      const trimmed = text.trim();
+      const trimmed = draftBody.trim();
       if (!trimmed || busy) return;
       setBusy(true);
       try {
-        await onCreateComment(trimmed);
-        setText("");
+        await onCreateComment(draftPin, trimmed);
       } finally {
         setBusy(false);
       }
@@ -104,16 +117,34 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
       >
         <div className="pop-head">
           <div style={{ minWidth: 0 }}>
-            <div className="pop-title">New pin {targetItem ? `· ${targetItem.title}` : "· Canvas"}</div>
+            <div className="pop-title">
+              {hasDraftText ? "Pending draft" : "New pin"}{" "}
+              {targetItem ? `· ${targetItem.title}` : "· Canvas"}
+            </div>
             <div className="pop-coords">
               {targetItem
                 ? `${draftPin.x.toFixed(1)}%, ${draftPin.y.toFixed(1)}%`
                 : `canvas (${Math.round(draftPin.x)}, ${Math.round(draftPin.y)})`}
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} title="Close">
-            <X size={15} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+            {hasDraftText && (
+              <button
+                className="icon-btn danger"
+                onClick={() => onDiscardDraft(draftPin.id)}
+                title="Discard draft"
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
+            <button
+              className="icon-btn"
+              onClick={onClose}
+              title={hasDraftText ? "Minimize pending draft" : "Close"}
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
 
         <div className="pop-composer" style={{ borderTop: 0 }}>
@@ -121,8 +152,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
             ref={inputRef}
             className="pop-textarea"
             placeholder="Leave visual feedback for AI..."
-            value={text}
-            onChange={(e) => setText(e.target.value)}
+            value={draftBody}
+            onChange={(e) => onDraftChange(draftPin.id, e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
@@ -134,7 +165,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           />
           <div className="pop-foot">
             <span>⌘ + Enter to post</span>
-            <button className="btn primary" disabled={busy || !text.trim()} onClick={() => void submit()}>
+            <button className="btn primary" disabled={busy || !hasDraftText} onClick={() => void submit()}>
               <Send size={12} /> Post
             </button>
           </div>

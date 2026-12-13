@@ -37,9 +37,12 @@ interface InfiniteCanvasProps {
   hidePins: boolean;
   showResolvedPins: boolean;
   activeCommentId: string | null;
-  draftPin: DraftPin | null;
+  draftPins: DraftPin[];
+  activeDraftId: string | null;
   onSelectComment: (comment: CommentThread | null, screenAnchor?: { x: number; y: number }) => void;
-  onDraftPin: (draft: DraftPin | null) => void;
+  onStartDraft: (draft: Omit<DraftPin, "id" | "body">) => void;
+  onSelectDraft: (draft: DraftPin, anchor: { x: number; y: number }) => void;
+  onDismissDraft: () => void;
   onMoveComment: (commentId: string, x: number, y: number) => void;
   onMoveItem: (itemId: string, x: number, y: number) => void;
   onMoveSection: (sectionId: string, x: number, y: number, dx: number, dy: number) => void;
@@ -92,9 +95,12 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       hidePins,
       showResolvedPins,
       activeCommentId,
-      draftPin,
+      draftPins,
+      activeDraftId,
       onSelectComment,
-      onDraftPin,
+      onStartDraft,
+      onSelectDraft,
+      onDismissDraft,
       onMoveComment,
       onMoveItem,
       onMoveSection,
@@ -422,20 +428,20 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           return;
         }
         setSelectedItemId(null);
-        if (activeCommentId || draftPin) {
+        if (activeCommentId || activeDraftId) {
           // Dismissing an open thread or draft must not also trigger a new comment on the clicked card
           suppressNextImageClickRef.current = true;
           setTimeout(() => {
             suppressNextImageClickRef.current = false;
           }, 80);
           onSelectComment(null);
-          onDraftPin(null);
+          onDismissDraft();
         } else if (tool === "comment" && ev.altKey) {
           // Alt+click on blank canvas drops a free canvas pin
           const rect = stageRef.current!.getBoundingClientRect();
           const wx = (ev.clientX - rect.left - camRef.current.x) / camRef.current.zoom;
           const wy = (ev.clientY - rect.top - camRef.current.y) / camRef.current.zoom;
-          onDraftPin({
+          onStartDraft({
             itemId: null,
             revisionId: null,
             x: wx,
@@ -518,9 +524,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         setSelectedItemId(item.id);
         return;
       }
-      if (activeCommentId || draftPin) {
+      if (activeCommentId || activeDraftId) {
         onSelectComment(null);
-        onDraftPin(null);
+        onDismissDraft();
         return;
       }
       // Measure against the rendered <img> element so pin coordinates always map 1:1 to image pixels
@@ -529,7 +535,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const x = clamp(((e.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
       const y = clamp(((e.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
       onSelectComment(null);
-      onDraftPin({
+      onStartDraft({
         itemId: item.id,
         revisionId: item.currentRevisionId,
         x: Number(x.toFixed(2)),
@@ -584,7 +590,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             onMoveComment(c.id, latestPos.x, latestPos.y);
           }
         } else {
-          onDraftPin(null);
+          onDismissDraft();
           if (activeCommentId === c.id) {
             onSelectComment(null);
           } else {
@@ -643,7 +649,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           it.id === selectedItemId ||
           it.id === itemDrag?.id ||
           it.id === activeCommentItemId ||
-          it.id === draftPin?.itemId ||
+          draftPins.some((d) => d.itemId === it.id) ||
           (sectionDrag && it.sectionId === sectionDrag.id)
         ) {
           return true;
@@ -651,7 +657,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         const h = getRenderedItemHeight(it) + 96;
         return it.x + it.width >= vpLeft && it.x <= vpRight && it.y + h >= vpTop && it.y <= vpBottom;
       });
-    }, [items, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPin, comments]);
+    }, [items, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPins, comments]);
 
     // Minimap geometry
     const minimapData = useMemo(() => {
@@ -946,19 +952,37 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     );
                   })}
 
-                  {/* Draft pin preview */}
-                  {draftPin && draftPin.itemId === item.id && (
-                    <div
-                      className="pin-marker draft"
-                      style={{
-                        left: `${draftPin.x}%`,
-                        top: `${draftPin.y}%`,
-                        transform: `translate(0, -100%) scale(${pinScale})`,
-                      }}
-                    >
-                      +
-                    </div>
-                  )}
+                  {/* Draft / pending pin previews */}
+                  {draftPins
+                    .filter((d) => d.itemId === item.id)
+                    .map((d) => {
+                      const hasText = d.body.trim().length > 0;
+                      const isActive = d.id === activeDraftId;
+                      return (
+                        <div
+                          key={d.id}
+                          className={`pin-marker draft ${hasText ? "pending" : ""} ${isActive ? "active" : ""}`}
+                          style={{
+                            left: `${d.x}%`,
+                            top: `${d.y}%`,
+                            transform: `translate(0, -100%) scale(${pinScale})`,
+                          }}
+                          title={hasText ? `Pending draft (not posted): ${d.body}` : "New draft comment"}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isActive) {
+                              onDismissDraft();
+                            } else {
+                              const r = e.currentTarget.getBoundingClientRect();
+                              onSelectDraft(d, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                            }
+                          }}
+                        >
+                          {hasText ? "…" : "+"}
+                        </div>
+                      );
+                    })}
                 </div>
 
                 {(item.sourcePath || item.caption) && (
@@ -999,18 +1023,36 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             );
           })}
 
-          {draftPin && !draftPin.itemId && (
-            <div
-              className="pin-marker draft"
-              style={{
-                left: draftPin.x,
-                top: draftPin.y,
-                transform: `translate(0, -100%) scale(${pinScale})`,
-              }}
-            >
-              +
-            </div>
-          )}
+          {draftPins
+            .filter((d) => !d.itemId)
+            .map((d) => {
+              const hasText = d.body.trim().length > 0;
+              const isActive = d.id === activeDraftId;
+              return (
+                <div
+                  key={d.id}
+                  className={`pin-marker draft ${hasText ? "pending" : ""} ${isActive ? "active" : ""}`}
+                  style={{
+                    left: d.x,
+                    top: d.y,
+                    transform: `translate(0, -100%) scale(${pinScale})`,
+                  }}
+                  title={hasText ? `Pending draft (not posted): ${d.body}` : "New draft comment"}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isActive) {
+                      onDismissDraft();
+                    } else {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      onSelectDraft(d, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                    }
+                  }}
+                >
+                  {hasText ? "…" : "+"}
+                </div>
+              );
+            })}
         </div>
 
         {/* Drag & Drop Overlay */}
