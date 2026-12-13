@@ -398,8 +398,43 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         MAX_ZOOM
       );
       const x = (w - bounds.width * zoom) / 2 - bounds.minX * zoom;
-      const y = (h - bounds.height * zoom) / 2 - bounds.minY * zoom;
+      const fitsHeight = bounds.height * zoom <= h - pad * 2;
+      const y = fitsHeight ? (h - bounds.height * zoom) / 2 - bounds.minY * zoom : 48 - bounds.minY * zoom;
       setCam({ x, y, zoom });
+    }, [computeBounds, stageSize.w, stageSize.h]);
+
+    // Initial page framing: compact boards fit centered; tall vertical boards fit to width
+    // at a readable zoom and start at the TOP rather than the dead center.
+    const fitInitial = useCallback(() => {
+      const el = stageRef.current;
+      const w = el?.clientWidth || stageSize.w;
+      const h = el?.clientHeight || stageSize.h;
+      const bounds = computeBounds();
+      if (!bounds) {
+        setCam({ x: 80, y: 80, zoom: 1 });
+        return;
+      }
+      const pad = 72;
+      const widthZoom = clamp(Math.min((w - pad * 2) / Math.max(1, bounds.width), 0.95), MIN_ZOOM, 1.1);
+      const fullZoom = clamp(
+        Math.min((w - pad * 2) / Math.max(1, bounds.width), (h - pad * 2) / Math.max(1, bounds.height), 1.1),
+        MIN_ZOOM,
+        MAX_ZOOM
+      );
+
+      if (bounds.height * widthZoom > h - pad * 2 && fullZoom < 0.45) {
+        const x = (w - bounds.width * widthZoom) / 2 - bounds.minX * widthZoom;
+        const y = 48 - bounds.minY * widthZoom;
+        setCam({ x, y, zoom: widthZoom });
+        return;
+      }
+
+      const x = (w - bounds.width * fullZoom) / 2 - bounds.minX * fullZoom;
+      const fitsHeight = bounds.height * fullZoom <= h - pad * 2;
+      const y = fitsHeight
+        ? (h - bounds.height * fullZoom) / 2 - bounds.minY * fullZoom
+        : 48 - bounds.minY * fullZoom;
+      setCam({ x, y, zoom: fullZoom });
     }, [computeBounds, stageSize.w, stageSize.h]);
 
     // Auto-fit when switching to a new page with content
@@ -407,9 +442,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     useEffect(() => {
       if (pageId && pageId !== lastFittedPageRef.current && (items.length > 0 || sections.length > 0)) {
         lastFittedPageRef.current = pageId;
-        fitAll();
+        fitInitial();
       }
-    }, [pageId, items.length, sections.length, fitAll]);
+    }, [pageId, items.length, sections.length, fitInitial]);
 
     const getCommentWorldPos = useCallback(
       (c: CommentThread): { wx: number; wy: number } => {
