@@ -215,6 +215,17 @@ select {
   background: #1e293b;
 }
 
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.btn.danger:hover {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
 .btn.active {
   background: var(--accent-soft);
   border-color: #93c5fd;
@@ -1350,6 +1361,17 @@ select {
   width: 100%;
   max-width: 440px;
   overflow: hidden;
+}
+
+.modal-card.confirm-modal {
+  max-width: 390px;
+}
+
+.confirm-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
 }
 
 .modal-head {

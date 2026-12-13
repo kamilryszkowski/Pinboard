@@ -480,11 +480,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           <button
             className="icon-btn danger"
             title="Delete comment"
-            onClick={() => {
-              if (confirm(`Delete comment #${activeComment.number}?`)) {
-                void onDeleteComment(activeComment.id);
-              }
-            }}
+            onClick={() => void onDeleteComment(activeComment.id)}
           >
             <Trash2 size={14} />
           </button>

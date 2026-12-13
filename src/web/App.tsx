@@ -181,6 +181,13 @@ export const App: React.FC = () => {
   const [projectModal, setProjectModal] = useState(false);
   const [pageModal, setPageModal] = useState<{ project: Project } | null>(null);
   const [noteModal, setNoteModal] = useState(false);
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
 
   // Form states
@@ -432,6 +439,7 @@ export const App: React.FC = () => {
         else if (e.key === "v" || e.key === "V") setTool("select");
         else if (e.key === "h" || e.key === "H") setTool("hand");
         else if (e.key === "Escape") {
+          setConfirmModal(null);
           setLightbox(null);
           setActiveCommentId(null);
           dismissActiveDraft();
@@ -689,48 +697,65 @@ export const App: React.FC = () => {
               setFormExtra("");
               setPageModal({ project });
             }}
-            onDeleteProject={async (proj) => {
-              if (pageDetail?.project.id === proj.id) {
-                navSeqRef.current++;
-                selectedPageIdRef.current = null;
-                activePageIdRef.current = null;
-              }
-              await api.deleteProject(proj.id);
-              const ws = await loadWorkspace();
-              if (pageDetail?.project.id === proj.id) {
-                const nextProj = ws.projects.find((p) => p.pages.length > 0);
-                if (nextProj) {
-                  await navigateToPage(nextProj, nextProj.pages[0]);
-                } else {
-                  setPageDetail(null);
-                  setActiveCommentId(null);
-                  clearAllDrafts();
-                  window.history.replaceState(null, "", "/");
-                }
-              }
-              toast(`Deleted project "${proj.name}"`);
+            onDeleteProject={(proj) => {
+              setConfirmModal({
+                title: `Delete project "${proj.name}"?`,
+                message: "This removes the project and all of its pages and comments from active boards.",
+                confirmLabel: "Delete project",
+                onConfirm: async () => {
+                  if (pageDetail?.project.id === proj.id) {
+                    navSeqRef.current++;
+                    selectedPageIdRef.current = null;
+                    activePageIdRef.current = null;
+                  }
+                  await api.deleteProject(proj.id);
+                  const ws = await loadWorkspace();
+                  if (pageDetail?.project.id === proj.id) {
+                    const nextProj = ws.projects.find((p) => p.pages.length > 0);
+                    if (nextProj) {
+                      await navigateToPage(nextProj, nextProj.pages[0]);
+                    } else {
+                      setPageDetail(null);
+                      setActiveCommentId(null);
+                      clearAllDrafts();
+                      window.history.replaceState(null, "", "/");
+                    }
+                  }
+                  toast(`Deleted project "${proj.name}"`);
+                },
+              });
             }}
-            onDeletePage={async (pg) => {
-              if (activePageId === pg.id) {
-                navSeqRef.current++;
-                selectedPageIdRef.current = null;
-                activePageIdRef.current = null;
-              }
-              await api.deletePage(pg.id);
-              const ws = await loadWorkspace();
-              if (activePageId === pg.id) {
-                const sameProject = ws.projects.find((p) => p.id === pg.projectId && p.pages.length > 0);
-                const fallbackProject = sameProject || ws.projects.find((p) => p.pages.length > 0);
-                if (fallbackProject && fallbackProject.pages[0]) {
-                  await navigateToPage(fallbackProject, fallbackProject.pages[0]);
-                } else {
-                  setPageDetail(null);
-                  setActiveCommentId(null);
-                  clearAllDrafts();
-                  window.history.replaceState(null, "", "/");
-                }
-              }
-              toast(`Deleted page "${pg.title}"`);
+            onDeletePage={(pg) => {
+              setConfirmModal({
+                title: `Delete page "${pg.title}"?`,
+                message: "This removes the page, its visuals, and its comments from active boards.",
+                confirmLabel: "Delete page",
+                onConfirm: async () => {
+                  if (activePageId === pg.id) {
+                    navSeqRef.current++;
+                    selectedPageIdRef.current = null;
+                    activePageIdRef.current = null;
+                  }
+                  await api.deletePage(pg.id);
+                  const ws = await loadWorkspace();
+                  if (activePageId === pg.id) {
+                    const sameProject = ws.projects.find(
+                      (p) => p.id === pg.projectId && p.pages.length > 0
+                    );
+                    const fallbackProject =
+                      sameProject || ws.projects.find((p) => p.pages.length > 0);
+                    if (fallbackProject && fallbackProject.pages[0]) {
+                      await navigateToPage(fallbackProject, fallbackProject.pages[0]);
+                    } else {
+                      setPageDetail(null);
+                      setActiveCommentId(null);
+                      clearAllDrafts();
+                      window.history.replaceState(null, "", "/");
+                    }
+                  }
+                  toast(`Deleted page "${pg.title}"`);
+                },
+              });
             }}
           />
         )}
@@ -788,11 +813,24 @@ export const App: React.FC = () => {
                   await api.updateItem(itemId, { currentRevisionId: revisionId });
                   await refreshPageIfActive(targetPageId);
                 }}
-                onDeleteItem={async (itemId) => {
+                onDeleteItem={(itemId) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.deleteItem(itemId);
-                  await refreshPageIfActive(targetPageId);
-                  toast("Deleted item");
+                  const target = pageDetail.items.find((i) => i.id === itemId);
+                  const isNote = target?.kind === "note";
+                  setConfirmModal({
+                    title: isNote
+                      ? `Delete note "${target?.title || "Note"}"?`
+                      : `Delete "${target?.title || "item"}"?`,
+                    message: isNote
+                      ? "This removes the sticky note from the board."
+                      : "This removes the visual and any comments pinned to it from the board.",
+                    confirmLabel: isNote ? "Delete note" : "Delete item",
+                    onConfirm: async () => {
+                      await api.deleteItem(itemId);
+                      await refreshPageIfActive(targetPageId);
+                      toast(isNote ? "Deleted note" : "Deleted item");
+                    },
+                  });
                 }}
                 onUploadRevision={(item) => {
                   revisionTargetRef.current = item;
@@ -885,9 +923,17 @@ export const App: React.FC = () => {
                 }}
                 onDeleteComment={async (commentId) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.deleteComment(commentId);
-                  if (selectedPageIdRef.current === targetPageId) setActiveCommentId(null);
-                  await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+                  const target = pageDetail.comments.find((c) => c.id === commentId);
+                  setConfirmModal({
+                    title: `Delete comment #${target?.number ?? ""}?`.replace(" #?", "?"),
+                    message: "This removes the comment thread and its replies from the board.",
+                    confirmLabel: "Delete comment",
+                    onConfirm: async () => {
+                      await api.deleteComment(commentId);
+                      if (selectedPageIdRef.current === targetPageId) setActiveCommentId(null);
+                      await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+                    },
+                  });
                 }}
                 onDeleteReply={async (replyId) => {
                   const targetPageId = pageDetail.page.id;
@@ -1087,6 +1133,55 @@ export const App: React.FC = () => {
                 }}
               >
                 Add Note
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Modal */}
+      {confirmModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!confirmBusy) setConfirmModal(null);
+          }}
+        >
+          <div
+            className="modal-card confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">{confirmModal.title}</div>
+            <div className="modal-body">
+              <p className="confirm-message">{confirmModal.message}</p>
+            </div>
+            <div className="modal-foot">
+              <button
+                className="btn"
+                autoFocus
+                disabled={confirmBusy}
+                onClick={() => setConfirmModal(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn danger"
+                disabled={confirmBusy}
+                onClick={async () => {
+                  setConfirmBusy(true);
+                  try {
+                    await confirmModal.onConfirm();
+                    setConfirmModal(null);
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Action failed");
+                  } finally {
+                    setConfirmBusy(false);
+                  }
+                }}
+              >
+                {confirmModal.confirmLabel || "Delete"}
               </button>
             </div>
           </div>

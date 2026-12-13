@@ -104,11 +104,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <button
                       className="mini-icon-btn"
                       title="Delete project"
-                      onClick={() => {
-                        if (confirm(`Delete project "${project.name}" and all its pages?`)) {
-                          onDeleteProject(project);
-                        }
-                      }}
+                      onClick={() => onDeleteProject(project)}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -147,11 +143,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               <button
                                 className="mini-icon-btn"
                                 title="Delete page"
-                                onClick={() => {
-                                  if (confirm(`Delete page "${page.title}" and its comments?`)) {
-                                    onDeletePage(page);
-                                  }
-                                }}
+                                onClick={() => onDeletePage(page)}
                               >
                                 <Trash2 size={12} />
                               </button>

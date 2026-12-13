@@ -814,7 +814,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (confirm(`Delete note "${item.title}"?`)) onDeleteItem(item.id);
+                        onDeleteItem(item.id);
                       }}
                     >
                       <Trash2 size={13} />
@@ -899,9 +899,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                       <button
                         className="card-action-btn"
                         title="Delete item"
-                        onClick={() => {
-                          if (confirm(`Delete "${item.title}" and its comments?`)) onDeleteItem(item.id);
-                        }}
+                        onClick={() => onDeleteItem(item.id)}
                       >
                         <Trash2 size={12} />
                       </button>
