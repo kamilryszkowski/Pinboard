@@ -169,6 +169,11 @@ export function createPinboardServer(config: PinboardConfig): PinboardServerHand
     }
   });
 
+  // Keep idle HTTP/1.1 sockets open longer than Node's 5s default to avoid
+  // undici keep-alive reuse races (UND_ERR_SOCKET) on Node 24.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
   return {
     server,
     db,
@@ -176,7 +181,10 @@ export function createPinboardServer(config: PinboardConfig): PinboardServerHand
     config,
     close: async () => {
       events.closeAll();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+      });
       db.close();
     },
   };
