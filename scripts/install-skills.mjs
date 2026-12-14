@@ -44,7 +44,7 @@ const MANAGED_TOP_ENTRIES = new Set([
   ".pinboard-runtime.json",
 ]);
 
-function walkRelativeFiles(rootDir, relPrefix = "") {
+function walkRelativeEntries(rootDir, relPrefix = "") {
   const results = [];
   for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -52,13 +52,25 @@ function walkRelativeFiles(rootDir, relPrefix = "") {
     if (entry.isSymbolicLink()) {
       results.push({ rel, kind: "symlink" });
     } else if (entry.isDirectory()) {
-      results.push(...walkRelativeFiles(full, rel));
+      results.push({ rel, kind: "dir" });
+      results.push(...walkRelativeEntries(full, rel));
     } else {
       results.push({ rel, kind: "file" });
     }
   }
   return results;
 }
+
+const LEGACY_DIST_FILE_RE =
+  /^dist\/(?:cli\.js(?:\.map)?|server\.js(?:\.map)?|web\/(?:index\.html|favicon\.svg|assets\/index-[A-Za-z0-9_-]+\.(?:js|css)(?:\.map)?))$/;
+const LEGACY_ALLOWED_DIRS = new Set([
+  "bin",
+  "dist",
+  "dist/web",
+  "dist/web/assets",
+  "skills",
+  "skills/pinboard",
+]);
 
 /**
  * Verifies an existing `installRoot` contains ONLY Pinboard-managed runtime files
@@ -94,11 +106,20 @@ function inspectExistingInstallRoot(dir) {
   // Must look like a Pinboard runtime (manifest or bin/pinboard.mjs + dist/cli.js)
   const manifestPath = path.join(dir, ".pinboard-runtime.json");
   let manifestFiles = null;
+  let manifestDirs = null;
   if (fs.existsSync(manifestPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       if (parsed?.app === "pinboard" && Array.isArray(parsed.files)) {
         manifestFiles = new Set([...parsed.files, ".pinboard-runtime.json"]);
+        manifestDirs = new Set();
+        for (const rel of parsed.files) {
+          let cur = path.posix.dirname(rel);
+          while (cur && cur !== ".") {
+            manifestDirs.add(cur);
+            cur = path.posix.dirname(cur);
+          }
+        }
       }
     } catch {
       // corrupt manifest -> treat as unmanaged
@@ -119,23 +140,28 @@ function inspectExistingInstallRoot(dir) {
     };
   }
 
-  const allFiles = walkRelativeFiles(dir);
-  for (const f of allFiles) {
-    if (f.kind === "symlink") {
-      unexpected.push(f.rel);
+  const allEntries = walkRelativeEntries(dir);
+  for (const entry of allEntries) {
+    if (entry.kind === "symlink") {
+      unexpected.push(entry.rel);
+      continue;
+    }
+    if (entry.kind === "dir") {
+      const allowedDir = manifestDirs ? manifestDirs.has(entry.rel) : LEGACY_ALLOWED_DIRS.has(entry.rel);
+      if (!allowedDir) unexpected.push(`${entry.rel}/`);
       continue;
     }
     if (manifestFiles) {
-      if (!manifestFiles.has(f.rel)) unexpected.push(f.rel);
+      if (!manifestFiles.has(entry.rel)) unexpected.push(entry.rel);
     } else {
       const allowedLegacy =
-        f.rel === "bin/pinboard.mjs" ||
-        f.rel === "skills/pinboard/SKILL.md" ||
-        f.rel === "package.json" ||
-        f.rel === "LICENSE" ||
-        f.rel === "THIRD_PARTY_NOTICES.md" ||
-        f.rel.startsWith("dist/");
-      if (!allowedLegacy) unexpected.push(f.rel);
+        entry.rel === "bin/pinboard.mjs" ||
+        entry.rel === "skills/pinboard/SKILL.md" ||
+        entry.rel === "package.json" ||
+        entry.rel === "LICENSE" ||
+        entry.rel === "THIRD_PARTY_NOTICES.md" ||
+        LEGACY_DIST_FILE_RE.test(entry.rel);
+      if (!allowedLegacy) unexpected.push(entry.rel);
     }
   }
 
@@ -186,7 +212,10 @@ function installStandaloneRuntime() {
 
     fs.chmodSync(path.join(stageDir, "bin", "pinboard.mjs"), 0o755);
 
-    const stagedFiles = walkRelativeFiles(stageDir).map((f) => f.rel).sort();
+    const stagedFiles = walkRelativeEntries(stageDir)
+      .filter((f) => f.kind === "file")
+      .map((f) => f.rel)
+      .sort();
     fs.writeFileSync(
       path.join(stageDir, ".pinboard-runtime.json"),
       JSON.stringify({ app: "pinboard", files: stagedFiles }, null, 2)

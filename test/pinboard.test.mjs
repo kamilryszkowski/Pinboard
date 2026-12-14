@@ -993,6 +993,98 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       "important unrelated user data",
       "Unrelated files in installRoot must remain untouched"
     );
+
+    // 11. Upgrading a legacy installation (no .pinboard-runtime.json) must NOT delete unrelated files inside dist/
+    const legacyHome = path.join(tmpDir, "legacy-install-home");
+    const legacyInstallDir = path.join(legacyHome, "install");
+    fs.mkdirSync(path.join(legacyInstallDir, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(legacyInstallDir, "dist", "web", "assets"), { recursive: true });
+    fs.writeFileSync(path.join(legacyInstallDir, "bin", "pinboard.mjs"), "#!/usr/bin/env node\n");
+    fs.writeFileSync(path.join(legacyInstallDir, "dist", "cli.js"), "// legacy cli\n");
+    fs.writeFileSync(path.join(legacyInstallDir, "dist", "server.js"), "// legacy server\n");
+    fs.writeFileSync(path.join(legacyInstallDir, "dist", "my-custom-notes.txt"), "do not delete me");
+
+    let refusedLegacyDist = false;
+    try {
+      execFileSync(process.execPath, [path.join(repoRoot, "scripts", "install-skills.mjs")], {
+        env: { ...process.env, HOME: legacyHome, PINBOARD_HOME: legacyHome },
+        encoding: "utf8",
+      });
+    } catch {
+      refusedLegacyDist = true;
+    }
+    assert.equal(refusedLegacyDist, true, "Legacy upgrade must refuse to delete unrelated files inside dist/");
+    assert.equal(
+      fs.readFileSync(path.join(legacyInstallDir, "dist", "my-custom-notes.txt"), "utf8"),
+      "do not delete me"
+    );
+  });
+
+  it("prevents failed CLI operations from rebinding worktrees and rejects invalid/empty batches atomically", () => {
+    const repoDir = path.join(tmpDir, "binding-safety-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# test\n");
+    execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    // Bind repo to board-a via a valid upload
+    const upA = runCli(["upload", imgA, "--page", "board-a", "--json"], { cwd: repoDir, json: true });
+    assert.equal(upA.page.slug, "board-a");
+    const ctxBefore = runCli(["context", "--json"], { cwd: repoDir, json: true });
+    assert.equal(ctxBefore.binding.page, "board-a");
+
+    // Failed note add (missing --body) targeting board-b must NOT rebind worktree to board-b
+    const noteErr = runCliExpectFail(["note", "add", "--page", "board-b"], { cwd: repoDir });
+    assert.ok(noteErr.includes("Missing --body"));
+    assert.equal(runCli(["context", "--json"], { cwd: repoDir, json: true }).binding.page, "board-a");
+
+    // Failed section ensure (missing --title) targeting board-b must NOT rebind worktree to board-b
+    const secErr = runCliExpectFail(["section", "ensure", "--page", "board-b"], { cwd: repoDir });
+    assert.ok(secErr.includes("Missing --title"));
+    assert.equal(runCli(["context", "--json"], { cwd: repoDir, json: true }).binding.page, "board-a");
+
+    // Empty batch manifest must fail and must NOT create board-empty or rebind
+    const emptyManifest = path.join(tmpDir, "empty-batch.json");
+    fs.writeFileSync(emptyManifest, JSON.stringify({ page: "board-empty", items: [] }));
+    const emptyErr = runCliExpectFail(["batch", "--manifest", emptyManifest], { cwd: repoDir });
+    assert.ok(emptyErr.includes("nothing to publish"));
+
+    // Batch item missing file must fail and must NOT publish sections/notes partially
+    const brokenManifest = path.join(tmpDir, "broken-batch.json");
+    fs.writeFileSync(
+      brokenManifest,
+      JSON.stringify({
+        page: "board-broken",
+        sections: [{ title: "Should Not Exist" }],
+        notes: [{ title: "Should Not Exist", body: "Nope" }],
+        items: [{ title: "Missing File Entry" }],
+      })
+    );
+    const brokenErr = runCliExpectFail(["batch", "--manifest", brokenManifest], { cwd: repoDir });
+    assert.ok(brokenErr.includes("Batch aborted before modifying Pinboard"));
+
+    // Batch with nested items inside sections must fail loudly instead of reporting 0 items
+    const nestedManifest = path.join(tmpDir, "nested-batch.json");
+    fs.writeFileSync(
+      nestedManifest,
+      JSON.stringify({
+        page: "board-nested",
+        sections: [{ title: "Nested", items: [{ file: imgA, title: "Wrong Place" }] }],
+      })
+    );
+    const nestedErr = runCliExpectFail(["batch", "--manifest", nestedManifest], { cwd: repoDir });
+    assert.ok(nestedErr.includes("nested \"items\""));
+
+    // Worktree binding must STILL point to board-a and none of the aborted boards should exist
+    assert.equal(runCli(["context", "--json"], { cwd: repoDir, json: true }).binding.page, "board-a");
+    const pagesRes = runCli(["page", "list", "--json"], { cwd: repoDir, json: true });
+    assert.deepEqual(
+      pagesRes.pages.map((p) => p.slug),
+      ["board-a"]
+    );
   });
 
   it("stops the background server cleanly", () => {

@@ -392,7 +392,7 @@ async function ensureProjectAndPage(
   config: PinboardConfig,
   flags: ParsedArgs["flags"],
   opts?: { requirePage?: boolean; bindWorktree?: boolean }
-): Promise<{ project: Project; page?: Page }> {
+): Promise<{ project: Project; page?: Page; commitBinding: () => void }> {
   const ctx = detectRepoContext();
   const binding = readWorktreeBinding(ctx);
   const rawUrl = getStr(flags, "url");
@@ -400,7 +400,7 @@ async function ensureProjectAndPage(
 
   if (urlParsed.pageId) {
     const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
-    return { project: detail.project, page: detail.page };
+    return { project: detail.project, page: detail.page, commitBinding: () => {} };
   }
 
   const flagProject = getStr(flags, "project");
@@ -451,7 +451,7 @@ async function ensureProjectAndPage(
         "Missing --page <slug> (pass --page <name>, --url <pinboard-url>, or run from a feature branch/bound worktree)"
       );
     }
-    return { project };
+    return { project, commitBinding: () => {} };
   }
 
   const parentPath = getStr(flags, "parent");
@@ -480,16 +480,19 @@ async function ensureProjectAndPage(
     }
   );
 
-  // Bind this worktree to the page ONLY when targeting this repo (and not writing to a foreign explicit --url)
+  // Bind this worktree to the page ONLY when targeting this repo (not foreign --url) AND ONLY
+  // after the caller's operation succeeds so failed CLI commands never redirect subsequent feedback.
   const matchesCurrentRepo =
     !urlParsed.project &&
     ((project.repoPath && path.resolve(project.repoPath) === path.resolve(ctx.repoPath)) ||
       (!project.repoPath && !explicitProject && project.slug === ctx.slug));
-  if (opts?.bindWorktree !== false && matchesCurrentRepo) {
-    writeWorktreeBinding(ctx, project.slug, page.path);
-  }
+  const commitBinding = () => {
+    if (opts?.bindWorktree !== false && matchesCurrentRepo) {
+      writeWorktreeBinding(ctx, project.slug, page.path);
+    }
+  };
 
-  return { project, page };
+  return { project, page, commitBinding };
 }
 
 /**
@@ -768,6 +771,121 @@ interface BatchManifest {
   }>;
 }
 
+function validateBatchManifest(raw: unknown, baseDir: string): { manifest: BatchManifest; files: string[] } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid batch manifest: root must be a JSON object.");
+  }
+  const manifest = raw as BatchManifest;
+  const errors: string[] = [];
+  const files: string[] = [];
+
+  if (manifest.sections !== undefined) {
+    if (!Array.isArray(manifest.sections)) {
+      errors.push('Manifest "sections" must be an array.');
+    } else {
+      manifest.sections.forEach((sec, idx) => {
+        if (!sec || typeof sec !== "object" || Array.isArray(sec)) {
+          errors.push(`sections[${idx}] must be an object.`);
+          return;
+        }
+        if (typeof sec.title !== "string" || !sec.title.trim()) {
+          errors.push(`sections[${idx}] is missing a non-empty "title".`);
+        }
+        if ("items" in sec && Array.isArray((sec as Record<string, unknown>).items)) {
+          errors.push(
+            `sections[${idx}] ("${sec.title || idx}") has nested "items" — move items to top-level "items" with "section": "${sec.title || ""}".`
+          );
+        }
+      });
+    }
+  }
+
+  if (manifest.notes !== undefined) {
+    if (!Array.isArray(manifest.notes)) {
+      errors.push('Manifest "notes" must be an array.');
+    } else {
+      manifest.notes.forEach((note, idx) => {
+        if (!note || typeof note !== "object" || Array.isArray(note)) {
+          errors.push(`notes[${idx}] must be an object.`);
+          return;
+        }
+        if (typeof note.title !== "string" || !note.title.trim()) {
+          errors.push(`notes[${idx}] is missing a non-empty "title".`);
+        }
+        if (typeof note.body !== "string" || !note.body.trim()) {
+          errors.push(`notes[${idx}] is missing a non-empty "body".`);
+        }
+      });
+    }
+  }
+
+  if (manifest.items !== undefined) {
+    if (!Array.isArray(manifest.items)) {
+      errors.push('Manifest "items" must be an array.');
+    } else {
+      manifest.items.forEach((entry, idx) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          errors.push(`items[${idx}] must be an object.`);
+          return;
+        }
+        const label = typeof entry.title === "string" && entry.title.trim() ? `"${entry.title}"` : `items[${idx}]`;
+        const hasFile = typeof entry.file === "string" && entry.file.trim().length > 0;
+        const hasBefore = typeof entry.beforeFile === "string" && entry.beforeFile.trim().length > 0;
+        const hasAfter = typeof entry.afterFile === "string" && entry.afterFile.trim().length > 0;
+
+        if (entry.file !== undefined && !hasFile) {
+          errors.push(`Batch item ${label} has an empty or non-string "file".`);
+        }
+        if (entry.beforeFile !== undefined && !hasBefore) {
+          errors.push(`Batch item ${label} has an empty or non-string "beforeFile".`);
+        }
+        if (entry.afterFile !== undefined && !hasAfter) {
+          errors.push(`Batch item ${label} has an empty or non-string "afterFile".`);
+        }
+
+        if (hasFile && (hasBefore || hasAfter)) {
+          errors.push(`Batch item ${label} cannot combine "file" with "beforeFile"/"afterFile".`);
+        } else if (hasBefore !== hasAfter) {
+          errors.push(
+            `Batch item ${label} specifies only one side of a before/after pair — provide both beforeFile and afterFile.`
+          );
+        } else if (!hasFile && !hasBefore && !hasAfter) {
+          errors.push(`Batch item ${label} must specify either "file" or both "beforeFile" and "afterFile".`);
+        } else if (hasBefore && hasAfter) {
+          files.push(path.resolve(baseDir, entry.beforeFile!), path.resolve(baseDir, entry.afterFile!));
+        } else if (hasFile) {
+          files.push(path.resolve(baseDir, entry.file!));
+        }
+
+        if (entry.title !== undefined && (typeof entry.title !== "string" || !entry.title.trim())) {
+          errors.push(`Batch item items[${idx}] has an invalid "title".`);
+        }
+        if (entry.x !== undefined && (typeof entry.x !== "number" || !Number.isFinite(entry.x))) {
+          errors.push(`Batch item ${label} has a non-finite "x" coordinate.`);
+        }
+        if (entry.y !== undefined && (typeof entry.y !== "number" || !Number.isFinite(entry.y))) {
+          errors.push(`Batch item ${label} has a non-finite "y" coordinate.`);
+        }
+      });
+    }
+  }
+
+  const itemCount = Array.isArray(manifest.items) ? manifest.items.length : 0;
+  const noteCount = Array.isArray(manifest.notes) ? manifest.notes.length : 0;
+  if (errors.length === 0 && itemCount === 0 && noteCount === 0) {
+    errors.push('Batch manifest has nothing to publish (provide at least one entry in "items" or "notes").');
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Batch aborted before modifying Pinboard:\n${errors.map((e) => `- ${e}`).join("\n")}`);
+  }
+
+  if (files.length > 0) {
+    validateImageFilesUpFront(files);
+  }
+  return { manifest, files };
+}
+
 async function uploadSingleFile(
   config: PinboardConfig,
   pageId: string,
@@ -1012,7 +1130,8 @@ export async function main(argv: string[]): Promise<void> {
         return;
       }
       if (sub === "ensure" || sub === "create") {
-        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const { project, page, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        commitBinding();
         const url = buildPageUrl(config, project, page!);
         output(asJson, { project, page, url }, `Page ready: ${url}`);
         return;
@@ -1038,9 +1157,9 @@ export async function main(argv: string[]): Promise<void> {
     // ---------- Sections ----------
     if (cmd === "section" || cmd === "sections") {
       if (sub === "ensure" || sub === "create") {
-        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
         const title = getStr(flags, "title") || positionals[2];
         if (!title) throw new Error("Missing --title <section name>");
+        const { project, page, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
         const { actor, actorType } = getActor(flags);
         const { section } = await apiRequest<{ section: Section }>(
           config,
@@ -1056,6 +1175,7 @@ export async function main(argv: string[]): Promise<void> {
             }),
           }
         );
+        commitBinding();
         const url = buildPageUrl(config, project, page!);
         output(asJson, { section, url }, `Section ready: "${section.title}" on ${url}`);
         return;
@@ -1077,7 +1197,7 @@ export async function main(argv: string[]): Promise<void> {
       // Validate ALL image files up front before creating/mutating any board state
       validateImageFilesUpFront(beforeFile ? [beforeFile, files[0]] : files);
 
-      const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+      const { project, page, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
       const { actor, actorType } = getActor(flags);
       const sectionTitle = getStr(flags, "section");
       const groupKey = getStr(flags, "group");
@@ -1141,6 +1261,7 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
+      commitBinding();
       const url = buildPageUrl(
         config,
         project,
@@ -1165,24 +1286,16 @@ export async function main(argv: string[]): Promise<void> {
         manifestArg === "-"
           ? fs.readFileSync(0, "utf8")
           : fs.readFileSync(path.resolve(manifestArg), "utf8");
-      const manifest = JSON.parse(rawText) as BatchManifest;
+      let parsedManifest: unknown;
+      try {
+        parsedManifest = JSON.parse(rawText);
+      } catch (err) {
+        throw new Error(`Invalid batch manifest JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const baseDir = manifestArg === "-" ? process.cwd() : path.dirname(path.resolve(manifestArg));
 
-      // Validate ALL referenced image files BEFORE mutating Pinboard (atomic pre-flight check)
-      const manifestFiles: string[] = [];
-      for (const entry of manifest.items || []) {
-        if (entry.beforeFile || entry.afterFile) {
-          if (!entry.beforeFile || !entry.afterFile) {
-            throw new Error(
-              `Batch item "${entry.title}" specifies only one side of a before/after pair — provide both beforeFile and afterFile.`
-            );
-          }
-          manifestFiles.push(path.resolve(baseDir, entry.beforeFile), path.resolve(baseDir, entry.afterFile));
-        } else if (entry.file) {
-          manifestFiles.push(path.resolve(baseDir, entry.file));
-        }
-      }
-      validateImageFilesUpFront(manifestFiles);
+      // Validate manifest schema and ALL referenced image files BEFORE mutating Pinboard (atomic pre-flight check)
+      const { manifest } = validateBatchManifest(parsedManifest, baseDir);
 
       const mergedFlags: ParsedArgs["flags"] = { ...flags };
       if (!mergedFlags.project && manifest.project) mergedFlags.project = manifest.project;
@@ -1195,7 +1308,7 @@ export async function main(argv: string[]): Promise<void> {
       }
       if (!mergedFlags.author && manifest.author) mergedFlags.author = manifest.author;
 
-      const { project, page } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
+      const { project, page, commitBinding } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
       const { actor, actorType } = getActor(mergedFlags);
 
       // 1. Sections
@@ -1305,6 +1418,7 @@ export async function main(argv: string[]): Promise<void> {
         });
       }
 
+      commitBinding();
       const url = buildPageUrl(config, project, page!);
       output(
         asJson,
@@ -1317,11 +1431,11 @@ export async function main(argv: string[]): Promise<void> {
     // ---------- Note ----------
     if (cmd === "note" || cmd === "notes") {
       if (sub === "add" || sub === "create" || !sub) {
-        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
-        const { actor, actorType } = getActor(flags);
         const title = getStr(flags, "title") || "Review Brief";
         const body = getStr(flags, "body");
         if (!body) throw new Error("Missing --body <markdown/text>");
+        const { project, page, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const { actor, actorType } = getActor(flags);
         const res = await apiRequest<{ item: CanvasItem }>(
           config,
           `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
@@ -1338,6 +1452,7 @@ export async function main(argv: string[]): Promise<void> {
             }),
           }
         );
+        commitBinding();
         const url = buildPageUrl(config, project, page!);
         output(asJson, { item: res.item, url }, `Added note "${title}" on ${url}`);
         return;

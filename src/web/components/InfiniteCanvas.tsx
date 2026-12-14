@@ -216,8 +216,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     //    overlaps — all at render time with zero DB mutation.
     const displayLayout = useMemo(() => {
       const CARD_CHROME_H = 76;
+      const MIN_ROW_GAP = 44;
+      const MIN_COL_GAP = 36;
       const SECTION_PAD_X = 48;
       const SECTION_PAD_BOTTOM = 48;
+      const MIN_SECTION_GAP = 48;
 
       const itemGeom = new Map<
         string,
@@ -231,10 +234,10 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           afterH: number;
         }
       >();
-      const sectionGeom = new Map<string, { y: number; width: number; height: number }>();
+      const sectionGeom = new Map<string, { x: number; y: number; width: number; height: number }>();
 
       // Helper to lay out rows inside a container (a section or root canvas)
-      const layoutBucket = (bucket: CanvasItem[], containerShiftY: number) => {
+      const layoutBucket = (bucket: CanvasItem[], containerShiftX: number, containerShiftY: number) => {
         const sorted = [...bucket].sort((a, b) => a.y - b.y || a.x - b.x);
         const rows: CanvasItem[][] = [];
         for (const it of sorted) {
@@ -247,20 +250,40 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         }
 
         let rowShiftY = 0;
+        let prevRowDisplayBottom: number | null = null;
         let maxRight = -Infinity;
         let maxBottom = -Infinity;
 
         for (const row of rows) {
           row.sort((a, b) => a.x - b.x);
+
+          // Enforce non-overlap floor against the previous row's actual rendered bottom
+          if (prevRowDisplayBottom !== null) {
+            const candidateRowTop = row[0].y + containerShiftY + rowShiftY;
+            const minAllowedTop = prevRowDisplayBottom + MIN_ROW_GAP;
+            if (candidateRowTop < minAllowedTop) {
+              rowShiftY += minAllowedTop - candidateRowTop;
+            }
+          }
+
           let shiftX = 0;
+          let prevRight: number | null = null;
           let rowBaselineH = 0;
           let rowDisplayedH = 0;
+          let thisRowDisplayBottom = -Infinity;
 
           for (const it of row) {
             const displayY = it.y + containerShiftY + rowShiftY;
+            let displayX = it.x + containerShiftX + shiftX;
+            if (prevRight !== null && displayX < prevRight + MIN_COL_GAP) {
+              const bumpX = prevRight + MIN_COL_GAP - displayX;
+              shiftX += bumpX;
+              displayX += bumpX;
+            }
+
             if (it.kind !== "image") {
               itemGeom.set(it.id, {
-                x: it.x + shiftX,
+                x: displayX,
                 y: displayY,
                 width: it.width,
                 height: it.height,
@@ -270,14 +293,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               });
               rowBaselineH = Math.max(rowBaselineH, it.height);
               rowDisplayedH = Math.max(rowDisplayedH, it.height);
-              maxRight = Math.max(maxRight, it.x + shiftX + it.width);
-              maxBottom = Math.max(maxBottom, displayY + it.height + 24);
+              prevRight = displayX + it.width;
+              maxRight = Math.max(maxRight, prevRight);
+              const cardBottom = displayY + it.height + 24;
+              thisRowDisplayBottom = Math.max(thisRowDisplayBottom, cardBottom);
+              maxBottom = Math.max(maxBottom, cardBottom);
               continue;
             }
 
             const { beforeRev, afterRev, isCompare } = resolveRevisions(it);
-            const firstRev = it.revisions[0];
-            const baselineH = getRevisionHeight(it.width, firstRev, it.height);
+            // Baseline against the item's stored DB height (which tracks latest uploaded revision)
+            // so shorter revisions never cause negative shifts that collide with earlier cards.
+            const baselineH = it.height;
             const beforeH = getRevisionHeight(it.width, beforeRev, it.height);
             const afterH = getRevisionHeight(it.width, afterRev, it.height);
             const displayW = isCompare ? it.width * 2 + COMPARE_GAP : it.width;
@@ -285,7 +312,6 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               ? Math.max(beforeH, afterH) + COMPARE_SUBHEADER_OFFSET
               : afterH;
 
-            const displayX = it.x + shiftX;
             itemGeom.set(it.id, {
               x: displayX,
               y: displayY,
@@ -298,14 +324,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
 
             rowBaselineH = Math.max(rowBaselineH, baselineH);
             rowDisplayedH = Math.max(rowDisplayedH, displayH);
-            maxRight = Math.max(maxRight, displayX + displayW);
-            maxBottom = Math.max(maxBottom, displayY + displayH + CARD_CHROME_H);
+            prevRight = displayX + displayW;
+            maxRight = Math.max(maxRight, prevRight);
+            const cardBottom = displayY + displayH + CARD_CHROME_H;
+            thisRowDisplayBottom = Math.max(thisRowDisplayBottom, cardBottom);
+            maxBottom = Math.max(maxBottom, cardBottom);
 
             if (isCompare) {
               shiftX += it.width + COMPARE_GAP;
             }
           }
 
+          prevRowDisplayBottom = thisRowDisplayBottom;
           rowShiftY += rowDisplayedH - rowBaselineH;
         }
 
@@ -315,45 +345,93 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       // 1. Root (unsectioned) items
       const rootItems = items.filter((it) => !it.sectionId);
       if (rootItems.length > 0) {
-        layoutBucket(rootItems, 0);
+        layoutBucket(rootItems, 0, 0);
       }
 
-      // 2. Sections in vertical order — tighten each section around its displayed items and
-      //    keep stacked sections cleanly spaced below one another.
+      // 2. Sections in top-to-bottom, left-to-right order — tighten each section around its displayed
+      //    items and prevent vertical or horizontal overlap across sections and root items.
       const sortedSections = [...sections].sort((a, b) => a.y - b.y || a.x - b.x);
-      let prevSecStoredBottom: number | null = null;
-      let prevSecDisplayBottom: number | null = null;
+      const placedSections: Array<{
+        storedX: number;
+        storedY: number;
+        storedRight: number;
+        storedBottom: number;
+        displayX: number;
+        displayY: number;
+        displayRight: number;
+        displayBottom: number;
+      }> = [];
 
       for (const sec of sortedSections) {
+        let secDisplayX = sec.x;
         let secDisplayY = sec.y;
-        if (
-          prevSecStoredBottom !== null &&
-          prevSecDisplayBottom !== null &&
-          sec.y >= prevSecStoredBottom - 20
-        ) {
-          const origGap = sec.y - prevSecStoredBottom;
-          secDisplayY = prevSecDisplayBottom + origGap;
+
+        // Avoid overlapping root items placed above this section
+        for (const rootIt of rootItems) {
+          const rg = itemGeom.get(rootIt.id);
+          if (!rg) continue;
+          const horizOverlap =
+            rg.x < sec.x + sec.width - 10 && rg.x + rg.width > sec.x + 10;
+          if (horizOverlap && rootIt.y < sec.y) {
+            const rootBottom = rg.y + rg.height + (rootIt.kind === "image" ? CARD_CHROME_H : 24);
+            secDisplayY = Math.max(secDisplayY, rootBottom + MIN_SECTION_GAP);
+          }
         }
 
+        // Pull up or push down relative to earlier placed sections without ever overlapping
+        let pulledY: number | null = null;
+        let minFloorY = -Infinity;
+        for (const p of placedSections) {
+          const horizOverlap =
+            sec.x < p.storedRight - 10 && sec.x + sec.width > p.storedX + 10;
+          if (horizOverlap && sec.y >= p.storedY) {
+            const origGap = sec.y - p.storedBottom;
+            if (origGap >= -20) {
+              const candidate = p.displayBottom + Math.max(MIN_SECTION_GAP, origGap);
+              pulledY = pulledY === null ? candidate : Math.max(pulledY, candidate);
+            }
+            minFloorY = Math.max(minFloorY, p.displayBottom + MIN_SECTION_GAP);
+          }
+        }
+        if (pulledY !== null) {
+          secDisplayY = Math.max(pulledY, minFloorY);
+        } else if (minFloorY > secDisplayY) {
+          secDisplayY = minFloorY;
+        }
+
+        // Prevent horizontal overlap with earlier placed sections on the same vertical band
+        for (const p of placedSections) {
+          const vertOverlap =
+            secDisplayY < p.displayBottom - 10 && secDisplayY + sec.height > p.displayY + 10;
+          if (vertOverlap && sec.x >= p.storedRight - 20) {
+            const origGapX = Math.max(MIN_SECTION_GAP, sec.x - p.storedRight);
+            secDisplayX = Math.max(secDisplayX, p.displayRight + origGapX);
+          }
+        }
+
+        const secShiftX = secDisplayX - sec.x;
         const secShiftY = secDisplayY - sec.y;
         const secItems = items.filter((it) => it.sectionId === sec.id);
 
         let displayW = sec.width;
         let displayH = sec.height;
         if (secItems.length > 0) {
-          const { maxRight, maxBottom } = layoutBucket(secItems, secShiftY);
-          displayW = Math.max(sec.width, maxRight - sec.x + SECTION_PAD_X);
+          const { maxRight, maxBottom } = layoutBucket(secItems, secShiftX, secShiftY);
+          displayW = Math.max(sec.width, maxRight - secDisplayX + SECTION_PAD_X);
           displayH = Math.max(240, maxBottom - secDisplayY + SECTION_PAD_BOTTOM);
         }
 
-        sectionGeom.set(sec.id, { y: secDisplayY, width: displayW, height: displayH });
-
-        const storedBottom = sec.y + sec.height;
-        const displayBottom = secDisplayY + displayH;
-        if (prevSecStoredBottom === null || storedBottom > prevSecStoredBottom) {
-          prevSecStoredBottom = storedBottom;
-          prevSecDisplayBottom = displayBottom;
-        }
+        sectionGeom.set(sec.id, { x: secDisplayX, y: secDisplayY, width: displayW, height: displayH });
+        placedSections.push({
+          storedX: sec.x,
+          storedY: sec.y,
+          storedRight: sec.x + sec.width,
+          storedBottom: sec.y + sec.height,
+          displayX: secDisplayX,
+          displayY: secDisplayY,
+          displayRight: secDisplayX + displayW,
+          displayBottom: secDisplayY + displayH,
+        });
       }
 
       return { items: itemGeom, sections: sectionGeom };
@@ -370,10 +448,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       return () => ro.disconnect();
     }, []);
 
-    // Track Spacebar for Figma-style temporary hand pan
+    // Track Spacebar for Figma-style temporary hand pan (never hijack interactive controls!)
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
-        if (e.code === "Space" && !(e.target as HTMLElement)?.matches("input,textarea,select")) {
+        const target = e.target as HTMLElement | null;
+        if (
+          e.code === "Space" &&
+          !target?.closest("input,textarea,select,button,a,[role='button'],[contenteditable='true']")
+        ) {
           e.preventDefault();
           setSpacePressed(true);
         }
@@ -394,7 +476,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       for (const s of sections) {
         const sg = displayLayout.sections.get(s.id);
         boxes.push({
-          x: s.x,
+          x: sg?.x ?? s.x,
           y: sg?.y ?? s.y,
           w: sg?.width ?? s.width,
           h: sg?.height ?? s.height,
@@ -1189,7 +1271,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 key={sec.id}
                 className="canvas-section"
                 style={{
-                  left: sec.x + sdx,
+                  left: (sg?.x ?? sec.x) + sdx,
                   top: (sg?.y ?? sec.y) + sdy,
                   width: sg?.width ?? sec.width,
                   height: sg?.height ?? sec.height,
@@ -1301,6 +1383,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     return (
                       <div
                         key={c.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Comment #${c.number} by ${c.author}: ${c.body || "Attachment"}`}
                         className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
                           c.authorType === "ai" ? "ai" : ""
                         } ${c.id === activeCommentId ? "active" : ""}`}
@@ -1313,6 +1398,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                         onPointerDown={(e) =>
                           startPinInteraction(e, c, e.currentTarget.parentElement)
                         }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const r = e.currentTarget.getBoundingClientRect();
+                            onSelectComment(c, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                          }
+                        }}
                         onClick={(e) => e.stopPropagation()}
                       >
                         {c.number}
@@ -1335,6 +1428,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     return (
                       <div
                         key={d.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={hasContent ? `Pending draft: ${previewText}` : "New draft comment"}
                         className={`pin-marker draft ${hasContent ? "pending" : ""} ${isActive ? "active" : ""}`}
                         style={{
                           left: `${d.x}%`,
@@ -1345,6 +1441,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                           hasContent ? `Pending draft (not posted): ${previewText}` : "New draft comment"
                         }
                         onPointerDown={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (isActive) {
+                              onDismissDraft();
+                            } else {
+                              const r = e.currentTarget.getBoundingClientRect();
+                              onSelectDraft(d, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                            }
+                          }
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (isActive) {
@@ -1515,6 +1623,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             return (
               <div
                 key={c.id}
+                role="button"
+                tabIndex={0}
+                aria-label={`Comment #${c.number} by ${c.author}: ${c.body || "Attachment"}`}
                 className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
                   c.authorType === "ai" ? "ai" : ""
                 } ${c.id === activeCommentId ? "active" : ""}`}
@@ -1525,6 +1636,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 }}
                 title={`#${c.number}: ${c.body}`}
                 onPointerDown={(e) => startPinInteraction(e, c, null)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const r = e.currentTarget.getBoundingClientRect();
+                    onSelectComment(c, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                  }
+                }}
                 onClick={(e) => e.stopPropagation()}
               >
                 {c.number}
@@ -1650,7 +1769,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 return (
                   <rect
                     key={s.id}
-                    x={s.x}
+                    x={sg?.x ?? s.x}
                     y={sg?.y ?? s.y}
                     width={sw}
                     height={sh}

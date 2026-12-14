@@ -350,6 +350,10 @@ export const App: React.FC = () => {
   // background refreshes use refreshSeqRef so they can NEVER cancel a pending Back/Forward navigation!
   const navSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
+  // While an explicit navigation is in flight, defer background SSE refreshes so a live upload
+  // can NEVER cancel `navigateToPage`'s `loadPage` and leave displayed board & URL out of sync!
+  const navigatingRef = useRef(false);
+  const pendingSseRefreshRef = useRef(false);
 
   const loadWorkspace = useCallback(async () => {
     const ws = await api.getWorkspace();
@@ -358,8 +362,11 @@ export const App: React.FC = () => {
   }, []);
 
   const loadPage = useCallback(async (pageId: string, opts?: { refreshOnly?: boolean }) => {
-    if (opts?.refreshOnly && selectedPageIdRef.current !== pageId) {
-      return null;
+    if (opts?.refreshOnly) {
+      if (navigatingRef.current || selectedPageIdRef.current !== pageId) {
+        if (navigatingRef.current) pendingSseRefreshRef.current = true;
+        return null;
+      }
     }
     const navSeq = opts?.refreshOnly ? navSeqRef.current : ++navSeqRef.current;
     const refreshSeq = ++refreshSeqRef.current;
@@ -394,6 +401,8 @@ export const App: React.FC = () => {
       const navSeq = navSeqRef.current + 1;
       const previousPageId = activePageIdRef.current;
       selectedPageIdRef.current = page.id;
+      navigatingRef.current = true;
+      pendingSseRefreshRef.current = false;
       setIsNavigating(true);
       setNoteModal(false);
       setActiveCommentId(null);
@@ -415,11 +424,16 @@ export const App: React.FC = () => {
         }
       } finally {
         if (navSeqRef.current === navSeq) {
+          navigatingRef.current = false;
           setIsNavigating(false);
+          if (pendingSseRefreshRef.current && selectedPageIdRef.current) {
+            pendingSseRefreshRef.current = false;
+            void refreshPageIfActive(selectedPageIdRef.current).catch(() => {});
+          }
         }
       }
     },
-    [loadPage, clearAllDrafts, toast]
+    [loadPage, refreshPageIfActive, clearAllDrafts, toast]
   );
 
   // Initial & browser history (Back/Forward) route resolution
@@ -427,6 +441,8 @@ export const App: React.FC = () => {
     const navSeq = ++navSeqRef.current;
     // Clear selectedPageIdRef immediately and disable writes until destination loads
     selectedPageIdRef.current = null;
+    navigatingRef.current = true;
+    pendingSseRefreshRef.current = false;
     setIsNavigating(true);
     setLoadError(null);
     setNoteModal(false);
@@ -508,11 +524,16 @@ export const App: React.FC = () => {
       }
     } finally {
       if (navSeq === navSeqRef.current) {
+        navigatingRef.current = false;
         setInitialLoaded(true);
         setIsNavigating(false);
+        if (pendingSseRefreshRef.current && selectedPageIdRef.current) {
+          pendingSseRefreshRef.current = false;
+          void refreshPageIfActive(selectedPageIdRef.current).catch(() => {});
+        }
       }
     }
-  }, [loadWorkspace, clearAllDrafts]);
+  }, [loadWorkspace, refreshPageIfActive, clearAllDrafts]);
 
   useEffect(() => {
     void resolveInitial();
@@ -537,7 +558,9 @@ export const App: React.FC = () => {
           // ignore transient network errors
         });
         const curPage = selectedPageIdRef.current;
-        if (curPage) {
+        if (navigatingRef.current) {
+          pendingSseRefreshRef.current = true;
+        } else if (curPage) {
           void refreshPageIfActive(curPage).catch(() => {
             // page may have been deleted while offline
           });
@@ -550,7 +573,11 @@ export const App: React.FC = () => {
             // ignore transient network errors
           });
           const curPage = selectedPageIdRef.current;
-          if (curPage && (!data.pageId || data.pageId === curPage)) {
+          if (navigatingRef.current) {
+            if (!curPage || !data.pageId || data.pageId === curPage) {
+              pendingSseRefreshRef.current = true;
+            }
+          } else if (curPage && (!data.pageId || data.pageId === curPage)) {
             void refreshPageIfActive(curPage).catch(() => {
               // page may have just been deleted
             });
@@ -664,10 +691,25 @@ export const App: React.FC = () => {
   }, [pageDetail]);
 
   // Keyboard shortcuts
+  const anyModalOpen = Boolean(projectModal || pageModal || noteModal || confirmModal || lightbox);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (!confirmBusy) setConfirmModal(null);
+        setLightbox(null);
+        setActiveCommentId(null);
+        dismissActiveDraft();
+        if (!modalBusy) {
+          setProjectModal(false);
+          setPageModal(null);
+          setNoteModal(false);
+        }
+        return;
+      }
+
+      if (anyModalOpen) return;
       const target = e.target as HTMLElement | null;
-      if (target?.matches("input, textarea, select")) return;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
@@ -693,20 +735,11 @@ export const App: React.FC = () => {
         if (e.key === "c" || e.key === "C") setTool("comment");
         else if (e.key === "v" || e.key === "V") setTool("select");
         else if (e.key === "h" || e.key === "H") setTool("hand");
-        else if (e.key === "Escape") {
-          setConfirmModal(null);
-          setLightbox(null);
-          setActiveCommentId(null);
-          dismissActiveDraft();
-          setProjectModal(false);
-          setPageModal(null);
-          setNoteModal(false);
-        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dismissActiveDraft, multiRevCount]);
+  }, [dismissActiveDraft, multiRevCount, anyModalOpen, modalBusy, confirmBusy]);
 
   const activeDraft = activeDraftId ? draftPins.find((d) => d.id === activeDraftId) || null : null;
 
@@ -1420,8 +1453,9 @@ export const App: React.FC = () => {
             <div className="modal-head">New Project</div>
             <div className="modal-body">
               <div className="field">
-                <label>Project / Repo Name</label>
+                <label htmlFor="pb-proj-name">Project / Repo Name</label>
                 <input
+                  id="pb-proj-name"
                   autoFocus
                   placeholder="e.g. my-web-app"
                   value={formName}
@@ -1429,8 +1463,9 @@ export const App: React.FC = () => {
                 />
               </div>
               <div className="field">
-                <label>Local Repo Path (optional)</label>
+                <label htmlFor="pb-proj-path">Local Repo Path (optional)</label>
                 <input
+                  id="pb-proj-path"
                   placeholder="/path/to/my-web-app"
                   value={formExtra}
                   onChange={(e) => setFormExtra(e.target.value)}
@@ -1491,8 +1526,9 @@ export const App: React.FC = () => {
             <div className="modal-head">New Page in {pageModal.project.name}</div>
             <div className="modal-body">
               <div className="field">
-                <label>Title</label>
+                <label htmlFor="pb-page-title">Title</label>
                 <input
+                  id="pb-page-title"
                   autoFocus
                   placeholder="e.g. PR #206 Redesign or Admin Panel"
                   value={formName}
@@ -1500,8 +1536,9 @@ export const App: React.FC = () => {
                 />
               </div>
               <div className="field">
-                <label>Description (optional)</label>
+                <label htmlFor="pb-page-desc">Description (optional)</label>
                 <input
+                  id="pb-page-desc"
                   placeholder="Short context for this review board"
                   value={formExtra}
                   onChange={(e) => setFormExtra(e.target.value)}
@@ -1562,16 +1599,18 @@ export const App: React.FC = () => {
             <div className="modal-head">Add Sticky Note</div>
             <div className="modal-body">
               <div className="field">
-                <label>Title</label>
+                <label htmlFor="pb-note-title">Title</label>
                 <input
+                  id="pb-note-title"
                   autoFocus
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
                 />
               </div>
               <div className="field">
-                <label>Content</label>
+                <label htmlFor="pb-note-body">Content</label>
                 <textarea
+                  id="pb-note-body"
                   rows={5}
                   placeholder="Context, questions, or review instructions..."
                   value={formExtra}
@@ -1612,6 +1651,7 @@ export const App: React.FC = () => {
             className="modal-card confirm-modal"
             role="alertdialog"
             aria-modal="true"
+            aria-label={confirmModal.title}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-head">{confirmModal.title}</div>
@@ -1651,7 +1691,13 @@ export const App: React.FC = () => {
 
       {/* Lightbox */}
       {lightbox && (
-        <div className="lightbox" onClick={() => setLightbox(null)}>
+        <div
+          className="lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.caption || "Image preview"}
+          onClick={() => setLightbox(null)}
+        >
           <img src={lightbox.src} alt={lightbox.caption} />
           <div className="lightbox-caption">{lightbox.caption} (click anywhere or press Esc to close)</div>
         </div>

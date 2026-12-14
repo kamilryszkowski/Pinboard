@@ -79,6 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   aria-expanded={!isCollapsed}
                   onClick={() => toggleProject(project.id)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       toggleProject(project.id);
@@ -128,6 +129,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             aria-current={isActive ? "page" : undefined}
                             onClick={() => onSelectPage(project, page)}
                             onKeyDown={(e) => {
+                              if (e.target !== e.currentTarget) return;
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
                                 onSelectPage(project, page);

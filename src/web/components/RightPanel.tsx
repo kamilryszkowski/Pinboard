@@ -42,8 +42,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
   return (
     <aside className="rightbar">
-      <div className="panel-tabs">
+      <div className="panel-tabs" role="tablist" aria-label="Panel view">
         <button
+          role="tab"
+          aria-selected={tab === "comments"}
           className={`panel-tab ${tab === "comments" ? "active" : ""}`}
           onClick={() => setTab("comments")}
         >
@@ -52,6 +54,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           <span className={`count-pill ${openCount === 0 ? "zero" : ""}`}>{openCount}</span>
         </button>
         <button
+          role="tab"
+          aria-selected={tab === "history"}
           className={`panel-tab ${tab === "history" ? "active" : ""}`}
           onClick={() => setTab("history")}
         >
@@ -62,20 +66,23 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
       {tab === "comments" ? (
         <>
-          <div className="panel-filters">
+          <div className="panel-filters" role="group" aria-label="Filter comments">
             <button
+              aria-pressed={filter === "open"}
               className={`filter-pill ${filter === "open" ? "active" : ""}`}
               onClick={() => onFilterChange("open")}
             >
               Open ({openCount})
             </button>
             <button
+              aria-pressed={filter === "resolved"}
               className={`filter-pill ${filter === "resolved" ? "active" : ""}`}
               onClick={() => onFilterChange("resolved")}
             >
               Resolved ({resolvedCount})
             </button>
             <button
+              aria-pressed={filter === "all"}
               className={`filter-pill ${filter === "all" ? "active" : ""}`}
               onClick={() => onFilterChange("all")}
             >
@@ -101,6 +108,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   tabIndex={0}
                   onClick={() => onSelectComment(c)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       onSelectComment(c);
