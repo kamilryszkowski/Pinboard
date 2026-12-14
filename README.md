@@ -35,24 +35,19 @@ to Pinboard, and open the board locally so I can pin comments.
 
 ![Pinboard infinite canvas in light mode showing consolidated Before and Latest mobile screens side-by-side with numbered workflow callouts: 1 Agent uploads Before/After, 2 Drop pinned comments on screens, 3 AI reads pins and resolves](docs/images/hero-canvas.png)
 
-*Sample mobile app (`acme-mobile`, light mode): consolidated side-by-side Before/Latest review with resolved pins on `v1` and an open follow-up pin on `Latest · v2`.*
-
 ![Pinboard in dark mode showing the consolidated Before and Latest screens unobstructed on the left with resolved pin #1's thread popover beside them, displaying exact coordinates, Alex's comment, the AI's reply, and image attachment support](docs/images/comment-thread.png)
-
-*Dark mode: clicking any pin opens its thread with exact `(x%, y%)` + pixel coordinates, agent replies, and image attachments right beside both screens.*
 
 ---
 
 ## Key Features
 
+- **Revision history & side-by-side compare:** Stack `v1` → `v2` → `v3` revisions onto the same card (`--slot`) with descriptive labels while keeping every historical version accessible. Comment pins stay anchored to the exact revision they were left on, new revisions automatically open side-by-side against the previous version over live SSE, and you can switch or compare any earlier revision against Latest (`Shift+C`).
 - **One local hub, safe across repos & git worktrees:** Every repo and review board lives at `http://localhost:4789` in a resizable 2-level sidebar (**Repo → Pages**, sorted by last updated). Git worktrees resolve to their canonical repo (`--git-common-dir`), use collision-safe branch slugs, and bind invisibly (`<git-dir>/pinboard.json`) so parallel AI threads never cross-contaminate comments.
-- **Built for visual iteration:** Consolidated Before/After and `v1` → `v2` revision cards (`--slot`), automatic live side-by-side comparison on new revisions, vertical stacking with horizontal grouping (`--group`), drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`), pending draft pins, and image attachments on comments/replies.
+- **Built for visual feedback:** Exact `(x%, y%)` + pixel coordinates, pending draft pins, image attachments on comments and replies (paste, drop, picker, or CLI), vertical stacking with horizontal grouping (`--group`), and drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`).
 - **Light & dark mode:** Follows your OS color scheme by default, with a minimal theme toggle (`System` / `Light` / `Dark`) in the top bar.
-- **Zero runtime dependencies:** Uses Node 24+'s built-in `node:sqlite` (WAL mode) with an append-only history log — no native compilation or external database required.
+- **Zero runtime dependencies:** Uses Node 24+'s built-in `node:sqlite` (WAL mode) with an append-only activity log — no native compilation or external database required.
 
 ![Pinboard in dark mode reviewing its own 2-level sidebar component in src/web/components/Sidebar.tsx](docs/images/real-board.png)
-
-*Real-world board (dark mode): Pinboard reviewing its own `Sidebar.tsx` layout polish.*
 
 ### How Pinboard Compares
 
