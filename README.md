@@ -11,7 +11,7 @@ Reviewing an agent's UI change shouldn't mean pasting screenshots into chat and 
 Paste this into your AI coding agent inside any UI project (requires Node.js `>= 24` and `pnpm`):
 
 ```text
-Install Pinboard from https://github.com/kamilryszkowski/pinboard if it isn't
+Install Pinboard from https://github.com/kamilryszkowski/Pinboard if it isn't
 installed yet. Then capture screenshots of a few UI screens I recently worked
 on, upload them to Pinboard, and open the board locally so I can pin comments.
 ```
@@ -62,8 +62,8 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 Requires **Node.js `>= 24.0.0`** (uses built-in `node:sqlite` — no native compilation) and **pnpm**. Works on macOS and Linux (Windows works via Node/npm; the global symlink helper targets POSIX `~/.local/bin`).
 
 ```bash
-git clone https://github.com/kamilryszkowski/pinboard.git
-cd pinboard
+git clone https://github.com/kamilryszkowski/Pinboard.git
+cd Pinboard
 pnpm install
 pnpm build
 pnpm install:global

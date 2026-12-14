@@ -10,8 +10,8 @@ Thanks for your interest in contributing to Pinboard!
 ## Development Setup
 
 ```bash
-git clone https://github.com/kamilryszkowski/pinboard.git
-cd pinboard
+git clone https://github.com/kamilryszkowski/Pinboard.git
+cd Pinboard
 pnpm install
 pnpm build
 ```
@@ -28,10 +28,10 @@ pnpm dev:web
 
 ## Project Layout
 
-- `src/shared/` — Shared TypeScript types and build-injected version constant
+- `src/shared/` — Shared TypeScript types (`types.ts`), pure utilities (`utils.ts`), and build-injected version (`version.ts`)
 - `src/server/` — Zero-dependency Node HTTP + SSE server, SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`)
 - `src/cli/` — `pinboard` CLI, background daemon lifecycle (`client.ts`), git worktree isolation, and skill installer
-- `src/web/` — React + TypeScript infinite canvas UI (`App.tsx`, `InfiniteCanvas.tsx`, `CommentPopover.tsx`, `Sidebar.tsx`, `RightPanel.tsx`, `styles.css`)
+- `src/web/` — React + TypeScript infinite canvas UI (`App.tsx`, `InfiniteCanvas.tsx`, `CommentPopover.tsx`, `Sidebar.tsx`, `RightPanel.tsx`, `utils.ts`, `styles.css`)
 - `skills/pinboard/SKILL.md` — Agent skill instructions for Antigravity, Codex, and Claude Code
 - `test/pinboard.test.mjs` — End-to-end integration tests running in isolated temp directories
 

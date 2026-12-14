@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import { Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
 import type { CanvasItem, CommentThread, ItemRevision, Section } from "../../shared/types.js";
+import { MOD_KEY } from "../utils.js";
 import type { DraftPin } from "./CommentPopover.js";
 
 export type CanvasTool = "comment" | "select" | "hand";
@@ -57,9 +58,6 @@ interface InfiniteCanvasProps {
   onOpenLightbox: (src: string, caption: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
 }
-
-const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-const MOD_KEY = IS_MAC ? "⌘" : "Ctrl";
 
 const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 6;

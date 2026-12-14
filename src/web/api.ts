@@ -81,22 +81,10 @@ export const api = {
       body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
     }),
 
-  renamePage: (pageId: string, title: string) =>
-    req<{ page: Page }>(`/api/pages/${encodeURIComponent(pageId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ title, actor: getHumanActor(), actorType: "human" }),
-    }),
-
   deletePage: (pageId: string) =>
     req<{ ok: boolean }>(`/api/pages/${encodeURIComponent(pageId)}`, {
       method: "DELETE",
       headers: humanActorHeaders(),
-    }),
-
-  createSection: (pageId: string, input: { title: string; color?: string; x?: number; y?: number }) =>
-    req<{ section: Section }>(`/api/pages/${encodeURIComponent(pageId)}/sections`, {
-      method: "POST",
-      body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
     }),
 
   updateSection: (
@@ -113,12 +101,6 @@ export const api = {
     req<{ section: Section }>(`/api/sections/${encodeURIComponent(sectionId)}`, {
       method: "PATCH",
       body: JSON.stringify({ ...patch, actor: getHumanActor(), actorType: "human" }),
-    }),
-
-  deleteSection: (sectionId: string) =>
-    req<{ ok: boolean }>(`/api/sections/${encodeURIComponent(sectionId)}`, {
-      method: "DELETE",
-      headers: humanActorHeaders(),
     }),
 
   uploadImage: (
@@ -218,12 +200,6 @@ export const api = {
     req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}/replies`, {
       method: "POST",
       body: JSON.stringify({ body, attachments, author: getHumanActor(), authorType: "human" }),
-    }),
-
-  updateReply: (replyId: string, body: string) =>
-    req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ body, actor: getHumanActor(), actorType: "human" }),
     }),
 
   deleteReply: (replyId: string) =>

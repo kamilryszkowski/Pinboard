@@ -4,13 +4,13 @@
   "description": "Local infinite canvas for visual reviews and pinned comments that AI coding agents read and fix directly.",
   "author": "Kamil Ryszkowski",
   "license": "MIT",
-  "homepage": "https://github.com/kamilryszkowski/pinboard#readme",
+  "homepage": "https://github.com/kamilryszkowski/Pinboard#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kamilryszkowski/pinboard.git"
+    "url": "https://github.com/kamilryszkowski/Pinboard.git"
   },
   "bugs": {
-    "url": "https://github.com/kamilryszkowski/pinboard/issues"
+    "url": "https://github.com/kamilryszkowski/Pinboard/issues"
   },
   "keywords": [
     "ai-agents",

@@ -12,18 +12,19 @@ When a user asks you to install and use Pinboard from this repository:
    ```bash
    pnpm install && pnpm build && pnpm install:global
    ```
-   Then delete the temporary clone — `pnpm install:global` installs a self-contained runtime into `~/.pinboard/install/`, links `~/.local/bin/pinboard`, and non-destructively links `skills/pinboard/SKILL.md` into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if `~/.claude` exists). Never pass `--force` unless the user asks to replace an existing conflicting path.
+   Then delete the temporary clone — `pnpm install:global` installs a self-contained runtime with a `.pinboard-runtime.json` manifest into `~/.pinboard/install/`, links `~/.local/bin/pinboard`, and non-destructively links `skills/pinboard/SKILL.md` into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if `~/.claude` exists). Never pass `--force` unless the user asks to replace an existing conflicting path or unmanaged file.
 4. **PATH:** If `pinboard` is not found on `PATH`, run `~/.local/bin/pinboard` directly and let the user know to add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile.
-5. **Run & publish:** Follow `skills/pinboard/SKILL.md` when uploading visuals, organizing sections/groups/slots, and reading/replying to comments. Every `pinboard` command auto-starts the single local server at `http://localhost:4789` (never start separate servers on custom ports). Open the board locally with `pinboard open --page <slug>` and share the clickable board URL.
+5. **Run & publish:** Follow `skills/pinboard/SKILL.md` when uploading visuals, organizing sections/groups/slots, and reading/replying to comments. Every `pinboard` command auto-starts the single local server at `http://localhost:4789` (never start separate servers on custom ports). When using `pinboard batch`, put all visuals in the top-level `"items"` array (referencing `"section": "..."`, never nested inside `"sections"`) and include at least one item or note — invalid or empty batches abort before modifying Pinboard. Open the board locally with `pinboard open --page <slug>` and share the clickable board URL.
 
 ## Repo Layout
 
-- `src/shared/types.ts` — Shared TypeScript interfaces for projects, pages, sections, items, revisions, comments, and history.
-- `src/server/` — Zero-dependency Node HTTP + SSE server using built-in `node:sqlite` (`~/.pinboard/pinboard.db` + `~/.pinboard/assets/`).
-- `src/cli/` — `pinboard` CLI with background daemon auto-start, git repo auto-detection, batch manifest upload, revision stacking, and comment CRUD.
-- `src/web/` — React + TypeScript + Vite infinite canvas UI (GPU-composited camera, counter-scaled pins, minimap, live SSE sync).
+- `src/shared/` — Shared TypeScript types (`types.ts`), pure utilities (`utils.ts`: `slugify`, `computeDisplaySize`, `buildPagePath`), and build-injected version (`version.ts`).
+- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`) backed by built-in `node:sqlite` (`~/.pinboard/pinboard.db` + `~/.pinboard/assets/`).
+- `src/cli/` — `pinboard` CLI (`index.ts`), background daemon lifecycle (`client.ts`), git worktree isolation (worktree binding only updates after commands succeed), atomic `batch` validation, revision stacking, and comment CRUD.
+- `src/web/` — React + TypeScript + Vite infinite canvas UI (`App.tsx`, `InfiniteCanvas.tsx`, `CommentPopover.tsx`, `Sidebar.tsx`, `RightPanel.tsx`, `utils.ts`, `styles.css`) with dark/light/system theming, responsive topbar, aspect-adaptive minimap, keyboard accessibility, and live SSE sync.
+- `bin/pinboard.mjs` — CLI entrypoint with a Node `>= 24` runtime guard.
 - `skills/pinboard/SKILL.md` — Agent skill linked into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if present).
-- `test/` — Unit and integration tests (`pnpm test`).
+- `test/pinboard.test.mjs` — End-to-end integration tests (`pnpm test`) running in isolated temp directories.
 
 ## Development Commands
 

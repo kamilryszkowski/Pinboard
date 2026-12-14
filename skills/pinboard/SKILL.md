@@ -76,7 +76,7 @@ pinboard upload ./after/hero.png \
 ```
 
 ### Multi-Visual Organized Board (Preferred for 3+ Visuals)
-Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards. Distinct screens stack vertically; items sharing a `"group"` (or `beforeFile`+`afterFile`) sit side-by-side horizontally on the same row:
+Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards. Put all visuals in the top-level `"items"` array (using `"section": "..."` to assign them — never nest `items` inside `sections[]`). Distinct screens stack vertically; items sharing a `"group"` (or `beforeFile`+`afterFile`) sit side-by-side horizontally on the same row. Invalid or empty manifests abort before modifying Pinboard:
 ```bash
 pinboard batch --manifest - --json <<'EOF'
 {
@@ -144,7 +144,7 @@ When the user says they left comments on Pinboard:
    # Or read directly from a Pinboard URL pasted by the user
    pinboard comments list --url http://localhost:4789/p/<project>/<page> --status open --json
    ```
-   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `(x%, y%)`, `(pixelX, pixelY)`, `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, and `replies[]` (which may also include `attachments[]`).
+   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `revisionId`, `(x%, y%)`, `(pixelX, pixelY)`, `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, and `replies[]` (which may also include `attachments[]`).
 2. **Understand every pin precisely**:
    - Check `(x%, y%)` and `(pixelX, pixelY)` against the screenshot if needed.
    - If a comment or reply includes `attachments[]`, read those attached image files via `filePath` so you don't miss visual references or mockups the user attached.
@@ -184,4 +184,6 @@ When the user says they left comments on Pinboard:
 | Resolve / Reopen | `pinboard comments resolve <id>` / `pinboard comments reopen <id>` |
 | Edit / Delete comment | `pinboard comments edit <id> --body "..."` / `pinboard comments delete <id>` |
 | View CRUD history | `pinboard history --page <slug> --limit 50 --json` |
-| Open in browser | `pinboard open [--page <slug>]` |
+| Export board to Markdown / JSON | `pinboard export --page <slug> --format markdown` |
+| Re-link agent skills | `pinboard install-skills [--force]` |
+| Open in browser / check version | `pinboard open [--page <slug>]` / `pinboard --version` |

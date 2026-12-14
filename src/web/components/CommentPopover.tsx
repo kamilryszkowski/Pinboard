@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, ImagePlus, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
 import type { CanvasItem, CommentAttachment, CommentThread } from "../../shared/types.js";
+import { isSupportedImageFile, MOD_KEY, readFileAsDataUrl, SUPPORTED_IMAGE_ACCEPT } from "../utils.js";
 
 export interface PendingAttachment {
   id: string;
@@ -45,29 +46,11 @@ interface CommentPopoverProps {
   onError?: (msg: string) => void;
 }
 
-const SUPPORTED_IMAGE_RE = /\.(png|jpe?g|gif|webp|avif|svg)$/i;
-
-function isSupportedImage(file: File): boolean {
-  if (file.type && file.type.startsWith("image/")) {
-    return /^image\/(png|jpeg|jpg|gif|webp|avif|svg\+xml)$/i.test(file.type);
-  }
-  return SUPPORTED_IMAGE_RE.test(file.name);
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
 async function filesToPendingAttachments(
   files: File[],
   onError?: (msg: string) => void
 ): Promise<PendingAttachment[]> {
-  const valid = files.filter(isSupportedImage);
+  const valid = files.filter(isSupportedImageFile);
   const rejected = files.length - valid.length;
   if (rejected > 0 && onError) {
     onError(
@@ -104,14 +87,11 @@ function extractClipboardImageFiles(e: React.ClipboardEvent): File[] {
   }
   if (files.length === 0 && e.clipboardData?.files?.length) {
     for (const f of Array.from(e.clipboardData.files)) {
-      if (isSupportedImage(f)) files.push(f);
+      if (isSupportedImageFile(f)) files.push(f);
     }
   }
   return files;
 }
-
-const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-const MOD_KEY = IS_MAC ? "⌘" : "Ctrl";
 
 function formatTime(iso: string): string {
   try {
@@ -301,7 +281,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           ref={fileInputRef}
           type="file"
           multiple
-          accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml"
+          accept={SUPPORTED_IMAGE_ACCEPT}
           style={{ display: "none" }}
           onChange={(e) => {
             const files = Array.from(e.target.files || []);

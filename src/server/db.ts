@@ -18,7 +18,10 @@ import type {
   Section,
   WorkspaceTree,
 } from "../shared/types.js";
+import { computeDisplaySize, slugify } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
+
+export { computeDisplaySize, slugify };
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -26,32 +29,6 @@ function nowIso(): string {
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
-}
-
-export function slugify(input: string): string {
-  const s = input
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return s || "untitled";
-}
-
-export function computeDisplaySize(naturalWidth: number, naturalHeight: number, maxWidth = 720, maxHeight = 680): {
-  width: number;
-  height: number;
-} {
-  const nw = Math.max(1, naturalWidth || 800);
-  const nh = Math.max(1, naturalHeight || 600);
-  let scale = Math.min(1, maxWidth / nw, maxHeight / nh);
-  // Scale tiny icons uniformly while strictly preserving natural aspect ratio
-  if (nw * scale < 180 && nh * scale < 120) {
-    scale = Math.max(scale, Math.min(180 / nw, 120 / nh));
-  }
-  return {
-    width: Math.max(1, Math.round(nw * scale)),
-    height: Math.max(1, Math.round(nh * scale)),
-  };
 }
 
 export class PinboardDB {

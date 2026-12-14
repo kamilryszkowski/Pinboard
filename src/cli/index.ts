@@ -17,6 +17,7 @@ import type {
   Section,
   WorkspaceTree,
 } from "../shared/types.js";
+import { buildPagePath, slugify } from "../shared/utils.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
 import { apiRequest, checkHealth, ensureServerRunning, isMatchingInstance, stopServer } from "./client.js";
 
@@ -151,16 +152,6 @@ interface WorktreeBinding {
   updatedAt: string;
 }
 
-function slugifyLocal(input: string): string {
-  return (
-    input
-      .toLowerCase()
-      .trim()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "untitled"
-  );
-}
-
 function detectRepoContext(): RepoContext {
   const worktreeTop = runGit(["rev-parse", "--show-toplevel"]);
   if (!worktreeTop) {
@@ -168,7 +159,7 @@ function detectRepoContext(): RepoContext {
     const name = path.basename(cwd) || "workspace";
     return {
       name,
-      slug: slugifyLocal(name),
+      slug: slugify(name),
       repoPath: cwd,
       worktreePath: cwd,
       gitDir: null,
@@ -202,7 +193,7 @@ function detectRepoContext(): RepoContext {
 
   return {
     name: name || "workspace",
-    slug: slugifyLocal(name || "workspace"),
+    slug: slugify(name || "workspace"),
     repoPath: canonicalRepoPath,
     worktreePath: worktreeTop,
     gitDir,
@@ -257,7 +248,7 @@ function findMatchingProjectInTree(
   explicitProject?: string
 ): (Project & { pages: Page[] }) | null {
   if (explicitProject) {
-    const targetSlug = slugifyLocal(explicitProject);
+    const targetSlug = slugify(explicitProject);
     return ws.projects.find((p) => p.id === explicitProject || p.slug === targetSlug || p.slug === explicitProject) || null;
   }
   // 1. Exact canonical repoPath match first (disambiguates two unrelated repos with same folder name!)
@@ -352,7 +343,7 @@ function isFeatureBranch(branch: string | null): branch is string {
  * so distinct Git branches never collide on the same board.
  */
 function branchToPageSlug(branch: string): string {
-  const base = slugifyLocal(branch);
+  const base = slugify(branch);
   if (base === branch) return base;
   const hash = crypto.createHash("sha256").update(branch).digest("hex").slice(0, 6);
   return `${base}-${hash}`;
@@ -375,11 +366,7 @@ function getActor(flags: ParsedArgs["flags"]): { actor: string; actorType: Actor
 
 function buildPageUrl(config: PinboardConfig, project: Project, page: Page, query?: Record<string, string>): string {
   const base = getBaseUrl(config);
-  const encodedPath = page.path
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/");
-  const url = new URL(`${base}/p/${encodeURIComponent(project.slug)}/${encodedPath}`);
+  const url = new URL(`${base}${buildPagePath(project.slug, page.path)}`);
   if (query) {
     for (const [k, v] of Object.entries(query)) {
       if (v) url.searchParams.set(k, v);
@@ -405,7 +392,7 @@ async function ensureProjectAndPage(
 
   const flagProject = getStr(flags, "project");
   const flagPage = getStr(flags, "page");
-  if (flagProject && urlParsed.project && slugifyLocal(flagProject) !== slugifyLocal(urlParsed.project)) {
+  if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
     throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
   }
   if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
@@ -515,7 +502,7 @@ async function resolveExistingProjectAndPage(
 
   const flagProject = getStr(flags, "project");
   const flagPage = getStr(flags, "page");
-  if (flagProject && urlParsed.project && slugifyLocal(flagProject) !== slugifyLocal(urlParsed.project)) {
+  if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
     throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
   }
   if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
@@ -554,7 +541,7 @@ async function resolveExistingProjectAndPage(
   }
 
   const cleaned = pageInput.replace(/^\/+|\/+$/g, "");
-  const normalizedSlug = slugifyLocal(cleaned.replace(/\//g, "-"));
+  const normalizedSlug = slugify(cleaned.replace(/\//g, "-"));
   const page =
     project.pages.find((p) => p.id === cleaned) ||
     project.pages.find((p) => p.path === cleaned) ||
@@ -988,12 +975,7 @@ export async function main(argv: string[]): Promise<void> {
       const ctx = detectRepoContext();
       const binding = readWorktreeBinding(ctx);
       const base = getBaseUrl(config);
-      const boundUrl = binding
-        ? `${base}/p/${encodeURIComponent(binding.project)}/${binding.page
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/")}`
-        : null;
+      const boundUrl = binding ? `${base}${buildPagePath(binding.project, binding.page)}` : null;
       const suggestedPage = binding?.page || (isFeatureBranch(ctx.branch) ? branchToPageSlug(ctx.branch) : null);
       output(
         asJson,
@@ -1049,7 +1031,7 @@ export async function main(argv: string[]): Promise<void> {
           requirePage: !!getStr(flags, "page"),
         });
         if (page) url = buildPageUrl(config, project, page);
-        else url = `${getBaseUrl(config)}/p/${encodeURIComponent(project.slug)}`;
+        else url = `${getBaseUrl(config)}${buildPagePath(project.slug)}`;
       }
       let parsedOpenUrl: URL;
       try {
@@ -1541,10 +1523,7 @@ export async function main(argv: string[]): Promise<void> {
 
             const enriched = res.comments.map((c) => ({
               ...c,
-              url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${c.pagePath
-                .split("/")
-                .map(encodeURIComponent)
-                .join("/")}?comment=${encodeURIComponent(c.id)}`,
+              url: `${getBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}?comment=${encodeURIComponent(c.id)}`,
             }));
 
             const distinctPages = new Map<
@@ -1563,10 +1542,7 @@ export async function main(argv: string[]): Promise<void> {
                   pagePath: c.pagePath,
                   pageTitle: c.pageTitle,
                   count: 1,
-                  url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${c.pagePath
-                    .split("/")
-                    .map(encodeURIComponent)
-                    .join("/")}`,
+                  url: `${getBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}`,
                 });
               }
             }
@@ -1646,10 +1622,7 @@ export async function main(argv: string[]): Promise<void> {
 
         const enriched = res.comments.map((c) => ({
           ...c,
-          url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${c.pagePath
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/")}?comment=${encodeURIComponent(c.id)}`,
+          url: `${getBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}?comment=${encodeURIComponent(c.id)}`,
         }));
 
         const lines: string[] = [

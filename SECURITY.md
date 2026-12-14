@@ -8,4 +8,4 @@ Pinboard is a **100% local, unauthenticated single-user developer tool**:
 - **Private local storage:** Data under `~/.pinboard/` (`PINBOARD_HOME`) is created with `0700` directory permissions and `0600` file permissions on POSIX systems.
 - **Local process trust boundary:** Any local process running under your OS user account can talk to `127.0.0.1:4789` directly. Do **not** expose Pinboard to untrusted networks or shared multi-user hosts.
 
-To report a bug or security concern, open an issue on [GitHub Issues](https://github.com/kamilryszkowski/pinboard/issues).
+To report a bug or security concern, open an issue on [GitHub Issues](https://github.com/kamilryszkowski/Pinboard/issues).

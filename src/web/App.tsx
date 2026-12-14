@@ -26,7 +26,9 @@ import type {
   ServerEvent,
   WorkspaceTree,
 } from "../shared/types.js";
+import { buildPagePath, computeDisplaySize } from "../shared/utils.js";
 import { api } from "./api.js";
+import { isSupportedImageFile, readFileAsDataUrl, SUPPORTED_IMAGE_ACCEPT } from "./utils.js";
 import {
   CommentPopover,
   type DraftPin,
@@ -39,25 +41,6 @@ import {
 } from "./components/InfiniteCanvas.js";
 import { RightPanel, type CommentFilter } from "./components/RightPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
-function isSupportedImageFile(file: File): boolean {
-  if (file.type && file.type.startsWith("image/")) {
-    return ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"].includes(
-      file.type.toLowerCase()
-    );
-  }
-  const lower = file.name.toLowerCase();
-  return [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg"].some((ext) => lower.endsWith(ext));
-}
 
 function getNaturalImageSize(dataUrl: string): Promise<{ width: number; height: number } | null> {
   return new Promise((resolve) => {
@@ -72,19 +55,6 @@ function getNaturalImageSize(dataUrl: string): Promise<{ width: number; height: 
     img.onerror = () => resolve(null);
     img.src = dataUrl;
   });
-}
-
-function computeClientDisplaySize(naturalWidth: number, naturalHeight: number, maxWidth = 720, maxHeight = 680) {
-  const nw = Math.max(1, naturalWidth);
-  const nh = Math.max(1, naturalHeight);
-  let scale = Math.min(1, maxWidth / nw, maxHeight / nh);
-  if (nw * scale < 180 && nh * scale < 120) {
-    scale = Math.max(scale, Math.min(180 / nw, 120 / nh));
-  }
-  return {
-    width: Math.max(1, Math.round(nw * scale)),
-    height: Math.max(1, Math.round(nh * scale)),
-  };
 }
 
 function parseBrowserRoute(): {
@@ -410,11 +380,7 @@ export const App: React.FC = () => {
       try {
         const loaded = await loadPage(page.id);
         if (loaded && pushHistory && navSeqRef.current === navSeq) {
-          const nextUrl = `/p/${encodeURIComponent(project.slug)}/${page.path
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/")}`;
-          window.history.pushState(null, "", nextUrl);
+          window.history.pushState(null, "", buildPagePath(project.slug, page.path));
         }
       } catch (err) {
         if (navSeqRef.current === navSeq) {
@@ -490,11 +456,7 @@ export const App: React.FC = () => {
           if (proj.pages.length > 0) {
             detail = await api.getPageDetail(proj.pages[0].id);
             if (navSeq !== navSeqRef.current) return;
-            const nextUrl = `/p/${encodeURIComponent(proj.slug)}/${proj.pages[0].path
-              .split("/")
-              .map(encodeURIComponent)
-              .join("/")}`;
-            window.history.replaceState(null, "", nextUrl);
+            window.history.replaceState(null, "", buildPagePath(proj.slug, proj.pages[0].path));
             break;
           }
         }
@@ -772,14 +734,14 @@ export const App: React.FC = () => {
     for (let i = 0; i < targets.length; i++) {
       const file = targets[i];
       try {
-        const dataBase64 = await fileToBase64(file);
+        const dataBase64 = await readFileAsDataUrl(file);
         let x: number | undefined;
         let y: number | undefined;
 
         if (cursorX !== undefined && baseY !== undefined && !opts?.replaceItem) {
           const nat = await getNaturalImageSize(dataBase64);
           const display = nat
-            ? computeClientDisplaySize(nat.width, nat.height)
+            ? computeDisplaySize(nat.width, nat.height)
             : { width: 420, height: 320 };
           if (i === 0) {
             // Center the dropped image right under the user's cursor!
@@ -839,7 +801,7 @@ export const App: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".png,.jpg,.jpeg,.gif,.webp,.avif,.svg,image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml"
+        accept={SUPPORTED_IMAGE_ACCEPT}
         multiple
         style={{ display: "none" }}
         onChange={(e) => {
