@@ -10,6 +10,14 @@ Reviewing an agent's UI change usually means pasting screenshots into chat and r
 
 *Live loop recorded on a sample mobile app (`acme-mobile`): terminal on the left, Pinboard at `localhost:4789` on the right.*
 
+## Try It in One Prompt
+
+Paste this into your AI coding agent inside any UI project (requires Node.js `>= 24` and `pnpm`):
+
+```text
+Set up Pinboard locally if `pinboard` isn't installed yet: clone https://github.com/kamilryszkowski/pinboard.git to a temp folder, run `pnpm install && pnpm build && pnpm install:global`, remove the temp clone, and make sure `~/.local/bin` is on PATH. Then start Pinboard, capture screenshots of the key UI screens (or my current changes) in this project, upload them to a Pinboard page, and open the board locally so I can pin comments.
+```
+
 ---
 
 ## How It Works
