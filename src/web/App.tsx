@@ -855,28 +855,31 @@ export const App: React.FC = () => {
             <button
               className={`tool-btn ${tool === "comment" ? "active comment-active" : ""}`}
               title="Comment pin mode (C)"
+              aria-label="Comment pin mode"
               onClick={() => setTool("comment")}
             >
               <MessageSquarePlus size={14} />
-              Comment
+              <span className="btn-label">Comment</span>
               <span className="kbd">C</span>
             </button>
             <button
               className={`tool-btn ${tool === "select" ? "active" : ""}`}
               title="Select & arrange items (V)"
+              aria-label="Move tool"
               onClick={() => setTool("select")}
             >
               <MousePointer2 size={14} />
-              Move
+              <span className="btn-label">Move</span>
               <span className="kbd">V</span>
             </button>
             <button
               className={`tool-btn ${tool === "hand" ? "active" : ""}`}
               title="Pan canvas (H or hold Space)"
+              aria-label="Pan tool"
               onClick={() => setTool("hand")}
             >
               <Hand size={14} />
-              Pan
+              <span className="btn-label">Pan</span>
               <span className="kbd">H</span>
             </button>
           </div>
@@ -887,20 +890,22 @@ export const App: React.FC = () => {
           {pageDetail && (
             <>
               <button
-                className="btn"
+                className="btn topbar-action-btn"
                 title="Upload screenshots"
+                aria-label="Upload screenshots"
                 disabled={isNavigating}
                 onClick={() => {
                   revisionTargetRef.current = null;
                   fileInputRef.current?.click();
                 }}
               >
-                <Upload size={13} />
-                Upload
+                <Upload size={14} />
+                <span className="btn-label">Upload</span>
               </button>
               <button
-                className="btn"
+                className="btn topbar-action-btn"
                 title="Add sticky note"
+                aria-label="Add sticky note"
                 disabled={isNavigating}
                 onClick={() => {
                   setFormName("Review Notes");
@@ -908,21 +913,22 @@ export const App: React.FC = () => {
                   setNoteModal(true);
                 }}
               >
-                <StickyNote size={13} />
-                Note
+                <StickyNote size={14} />
+                <span className="btn-label">Note</span>
               </button>
               <button
-                className={`btn ${compareMode ? "active" : ""}`}
+                className={`btn topbar-compare-btn ${compareMode ? "active" : ""}`}
                 title={
                   multiRevCount > 0
                     ? `${compareMode ? "Hide" : "Show"} side-by-side revisions (Shift+C)`
                     : "No cards with multiple revisions yet"
                 }
+                aria-label="Toggle side-by-side revisions"
                 disabled={isNavigating || multiRevCount === 0}
                 onClick={() => setCompareMode((v) => !v)}
               >
-                <Columns2 size={13} />
-                Side by side
+                <Columns2 size={14} />
+                <span className="btn-label">Side by side</span>
               </button>
               <button
                 className={`icon-btn ${hidePins ? "active" : ""}`}

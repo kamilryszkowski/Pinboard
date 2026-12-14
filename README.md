@@ -4,7 +4,7 @@
 
 Reviewing an agent's UI change shouldn't mean pasting screenshots into chat and describing where things look wrong. Pinboard gives you and your coding agent a shared, local infinite canvas — no account, no cloud upload, no telemetry, and no rate limits. Built for **Antigravity**, **Codex**, **Claude Code**, and any CLI-capable agent.
 
-![Pinboard live loop: coding agent uploads v1, human drops a pinned comment on the canvas, agent reads the pin coordinates, edits code, opens v2 side-by-side live over SSE, and resolves the thread](docs/images/demo.gif)
+![Pinboard live loop: coding agent uploads v1, human drops two pinned comments on the canvas, agent reads the exact pin coordinates, edits code, opens v2 side-by-side live over SSE, and resolves both threads](docs/images/demo.webp)
 
 ## Quick Start
 

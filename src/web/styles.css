@@ -182,11 +182,15 @@ select {
 
 .topbar-left {
   min-width: 0;
-  flex: 1.35;
+  flex: 1 1 0;
+}
+
+.topbar-center {
+  flex: 0 0 auto;
 }
 
 .topbar-right {
-  flex: 1;
+  flex: 0 0 auto;
   justify-content: flex-end;
 }
 
@@ -1723,6 +1727,35 @@ select {
   box-shadow: var(--shadow-lg);
 }
 
+/* Responsive topbar: progressively collapse text labels to crisp icon-only buttons so breadcrumbs stay readable */
+@media (max-width: 1120px) {
+  .topbar-center .kbd {
+    display: none;
+  }
+
+  .topbar-action-btn .btn-label {
+    display: none;
+  }
+
+  .topbar-action-btn {
+    padding: 6px 8px;
+  }
+}
+
+@media (max-width: 960px) {
+  .topbar-compare-btn .btn-label {
+    display: none;
+  }
+
+  .topbar-compare-btn {
+    padding: 6px 8px;
+  }
+
+  .tool-btn {
+    padding: 5px 8px;
+  }
+}
+
 /* Responsive overlay sidebars so narrow screens (e.g. 390px) never crush canvas to 0 width */
 @media (max-width: 860px) {
   .sidebar-resizer {
@@ -1748,8 +1781,17 @@ select {
     box-shadow: var(--shadow-lg);
     z-index: 40;
   }
+}
 
-  .topbar-center .kbd {
+@media (max-width: 700px) {
+  .topbar-center .btn-label {
+    display: none;
+  }
+}
+
+@media (max-width: 580px) {
+  .crumb-btn:not(.current),
+  .crumb-sep {
     display: none;
   }
 }
