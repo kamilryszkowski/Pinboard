@@ -2,20 +2,18 @@
 
 **Your coding agent uploads UI screenshots to a local canvas. You pin comments. The agent reads the pins and fixes the code.**
 
-Reviewing an agent's UI change usually means pasting screenshots into chat and retyping where the problem is. Pinboard replaces that back-and-forth with a shared, local infinite canvas where your agent publishes screens and reads your exact pin coordinates directly over CLI.
-
-**100% local:** all data stays in `~/.pinboard/`, the server binds strictly to `127.0.0.1`, with no cloud account, no telemetry, and no rate limits. Built for **Antigravity**, **Codex**, **Claude Code**, and any CLI-capable agent.
+Reviewing an agent's UI change shouldn't mean pasting screenshots into chat and describing where things look wrong. Pinboard gives you and your coding agent a shared, local infinite canvas — no account, no cloud upload, no telemetry, and no rate limits. Built for **Antigravity**, **Codex**, **Claude Code**, and any CLI-capable agent.
 
 ![Pinboard live loop: coding agent uploads v1, human drops a pinned comment on the canvas, agent reads the pin coordinates, edits code, opens v2 side-by-side live over SSE, and resolves the thread](docs/images/demo.gif)
-
-*Live loop recorded on a sample mobile app (`acme-mobile`): AI coding agent on the left, Pinboard at `localhost:4789` on the right.*
 
 ## Quick Start
 
 Paste this into your AI coding agent inside any UI project (requires Node.js `>= 24` and `pnpm`):
 
 ```text
-Set up Pinboard locally if `pinboard` isn't installed yet: clone https://github.com/kamilryszkowski/pinboard.git to a temp folder, run `pnpm install && pnpm build && pnpm install:global`, remove the temp clone, and make sure `~/.local/bin` is on PATH. Then start Pinboard, capture screenshots of the key UI screens (or my current changes) in this project, upload them to a Pinboard page, and open the board locally so I can pin comments.
+Install Pinboard from https://github.com/kamilryszkowski/pinboard if it isn't
+installed yet. Then capture screenshots of the UI in this project, upload them
+to Pinboard, and open the board locally so I can pin comments.
 ```
 
 ---
