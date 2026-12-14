@@ -12,12 +12,16 @@ import type {
 } from "../shared/types.js";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (init?.headers) {
+    Object.assign(headers, init.headers);
+  }
   const res = await fetch(url, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
+    headers,
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
@@ -40,6 +44,11 @@ const getHumanActor = () => {
   }
 };
 
+const humanActorHeaders = () => ({
+  "X-Pinboard-Actor": getHumanActor(),
+  "X-Pinboard-Actor-Type": "human",
+});
+
 export const api = {
   getWorkspace: () => req<WorkspaceTree>("/api/workspace"),
 
@@ -58,7 +67,10 @@ export const api = {
     }),
 
   deleteProject: (idOrSlug: string) =>
-    req<{ ok: boolean }>(`/api/projects/${encodeURIComponent(idOrSlug)}`, { method: "DELETE" }),
+    req<{ ok: boolean }>(`/api/projects/${encodeURIComponent(idOrSlug)}`, {
+      method: "DELETE",
+      headers: humanActorHeaders(),
+    }),
 
   createPage: (
     projectId: string,
@@ -76,7 +88,10 @@ export const api = {
     }),
 
   deletePage: (pageId: string) =>
-    req<{ ok: boolean }>(`/api/pages/${encodeURIComponent(pageId)}`, { method: "DELETE" }),
+    req<{ ok: boolean }>(`/api/pages/${encodeURIComponent(pageId)}`, {
+      method: "DELETE",
+      headers: humanActorHeaders(),
+    }),
 
   createSection: (pageId: string, input: { title: string; color?: string; x?: number; y?: number }) =>
     req<{ section: Section }>(`/api/pages/${encodeURIComponent(pageId)}/sections`, {
@@ -101,7 +116,10 @@ export const api = {
     }),
 
   deleteSection: (sectionId: string) =>
-    req<{ ok: boolean }>(`/api/sections/${encodeURIComponent(sectionId)}`, { method: "DELETE" }),
+    req<{ ok: boolean }>(`/api/sections/${encodeURIComponent(sectionId)}`, {
+      method: "DELETE",
+      headers: humanActorHeaders(),
+    }),
 
   uploadImage: (
     pageId: string,
@@ -154,7 +172,10 @@ export const api = {
     }),
 
   deleteItem: (itemId: string) =>
-    req<{ ok: boolean }>(`/api/items/${encodeURIComponent(itemId)}`, { method: "DELETE" }),
+    req<{ ok: boolean }>(`/api/items/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+      headers: humanActorHeaders(),
+    }),
 
   createComment: (
     pageId: string,
@@ -184,7 +205,10 @@ export const api = {
     }),
 
   deleteComment: (commentId: string) =>
-    req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(commentId)}`, { method: "DELETE" }),
+    req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(commentId)}`, {
+      method: "DELETE",
+      headers: humanActorHeaders(),
+    }),
 
   addReply: (
     commentId: string,
@@ -203,7 +227,10 @@ export const api = {
     }),
 
   deleteReply: (replyId: string) =>
-    req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, { method: "DELETE" }),
+    req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, {
+      method: "DELETE",
+      headers: humanActorHeaders(),
+    }),
 
   getHistory: (opts: { pageId?: string; projectId?: string; limit?: number }) => {
     const q = new URLSearchParams();

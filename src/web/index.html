@@ -3,10 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <meta
       name="description"
       content="Local infinite canvas for visual reviews and pinned comments with local AI coding agents."
     />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("pinboard.theme");
+          var resolved =
+            pref === "dark" || pref === "light"
+              ? pref
+              : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light";
+          document.documentElement.dataset.theme = resolved;
+        } catch (e) {}
+      })();
+    </script>
     <link
       rel="icon"
       type="image/svg+xml"

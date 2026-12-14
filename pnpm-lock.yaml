@@ -165,16 +165,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      lucide-react:
-        specifier: ^0.511.0
-        version: 0.511.0(react@19.3.1)
-      react:
-        specifier: ^19.1.0
-        version: 19.3.1
-      react-dom:
-        specifier: ^19.1.0
-        version: 19.3.1(react@19.3.1)
     devDependencies:
       '@types/node':
         specifier: ^22.15.0
@@ -191,6 +181,15 @@ importers:
       esbuild:
         specifier: ^0.25.4
         version: 0.25.12
+      lucide-react:
+        specifier: ^0.511.0
+        version: 0.511.0(react@19.3.1)
+      react:
+        specifier: ^19.1.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.1.0
+        version: 19.3.1(react@19.3.1)
       typescript:
         specifier: ^5.8.3
         version: 5.9.3

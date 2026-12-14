@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js";
@@ -16,9 +17,12 @@ import type {
   Section,
   WorkspaceTree,
 } from "../shared/types.js";
+import { PINBOARD_VERSION } from "../shared/version.js";
 import { apiRequest, checkHealth, ensureServerRunning, isMatchingInstance, stopServer } from "./client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const BOOLEAN_FLAGS = new Set(["json", "help", "version", "all", "resolve", "force"]);
 
 interface ParsedArgs {
   positionals: string[];
@@ -44,12 +48,16 @@ function parseArgs(argv: string[]): ParsedArgs {
         val = token.slice(eq + 1);
       } else {
         key = token.slice(2);
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith("--")) {
-          val = next;
-          i++;
-        } else {
+        if (BOOLEAN_FLAGS.has(key)) {
           val = true;
+        } else {
+          const next = argv[i + 1];
+          if (next !== undefined && !next.startsWith("--")) {
+            val = next;
+            i++;
+          } else {
+            val = true;
+          }
         }
       }
       if (key in flags) {
@@ -68,9 +76,11 @@ function parseArgs(argv: string[]): ParsedArgs {
         m: "body",
         j: "json",
         h: "help",
+        v: "version",
+        V: "version",
       };
       const key = shortMap[token[1]] || token[1];
-      if (key === "json" || key === "help") {
+      if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
       } else {
         const next = argv[i + 1];
@@ -427,7 +437,7 @@ async function ensureProjectAndPage(
     ((project.repoPath && path.resolve(project.repoPath) === path.resolve(ctx.repoPath)) ||
       (!project.repoPath && !explicitProject && project.slug === ctx.slug));
   if (opts?.bindWorktree !== false && matchesCurrentRepo) {
-    writeWorktreeBinding(ctx, project.slug, page.slug);
+    writeWorktreeBinding(ctx, project.slug, page.path);
   }
 
   return { project, page };
@@ -495,8 +505,102 @@ function output(asJson: boolean, data: unknown, humanText: string): void {
   }
 }
 
+function installAgentSkills(force: boolean): { linked: string[]; skipped: string[]; sourceDir: string } {
+  const candidates = [
+    path.resolve(__dirname, "../skills/pinboard"),
+    path.resolve(__dirname, "../../skills/pinboard"),
+  ];
+  const sourceDir = candidates.find((c) => fs.existsSync(path.join(c, "SKILL.md")));
+  if (!sourceDir) {
+    throw new Error(`Could not locate skills/pinboard/SKILL.md (checked ${candidates.join(", ")})`);
+  }
+
+  const home = os.homedir();
+  const targets = [
+    path.join(home, ".agents", "skills", "pinboard"),
+    path.join(home, ".codex", "skills", "pinboard"),
+  ];
+  if (fs.existsSync(path.join(home, ".claude"))) {
+    targets.push(path.join(home, ".claude", "skills", "pinboard"));
+  }
+
+  const linked: string[] = [];
+  const skipped: string[] = [];
+  const resolvedTarget = path.resolve(sourceDir);
+
+  for (const linkPath of targets) {
+    fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+    let existingStat: fs.Stats | null = null;
+    try {
+      existingStat = fs.lstatSync(linkPath);
+    } catch {
+      // does not exist yet
+    }
+
+    if (existingStat) {
+      if (existingStat.isSymbolicLink()) {
+        const curTarget = path.resolve(path.dirname(linkPath), fs.readlinkSync(linkPath));
+        if (curTarget === resolvedTarget) {
+          linked.push(linkPath);
+          continue;
+        }
+        if (!force) {
+          skipped.push(`${linkPath} (already points to ${curTarget})`);
+          continue;
+        }
+        fs.unlinkSync(linkPath);
+      } else {
+        if (!force) {
+          skipped.push(`${linkPath} (already exists as ${existingStat.isDirectory() ? "directory" : "file"})`);
+          continue;
+        }
+        if (existingStat.isDirectory()) {
+          fs.rmSync(linkPath, { recursive: true, force: true });
+        } else {
+          fs.unlinkSync(linkPath);
+        }
+      }
+    }
+
+    fs.symlinkSync(resolvedTarget, linkPath, process.platform === "win32" ? "junction" : undefined);
+    linked.push(linkPath);
+  }
+
+  return { linked, skipped, sourceDir: resolvedTarget };
+}
+
+function formatCommentLines(
+  comments: Array<CommentThread & { projectName?: string; pageTitle?: string; url?: string }>,
+  opts?: { includePrefix?: boolean }
+): string[] {
+  const lines: string[] = [];
+  for (const c of comments) {
+    const loc = c.itemTitle
+      ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
+          c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
+        }`
+      : `Canvas @ (${c.x}, ${c.y})`;
+    const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
+    const prefix = opts?.includePrefix && c.projectName && c.pageTitle ? `[${c.projectName} / ${c.pageTitle}] ` : "";
+    lines.push(`${prefix}#${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
+    if (c.body) lines.push(`  ${c.author}: ${c.body}`);
+    for (const att of c.attachments || []) {
+      lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+    }
+    for (const r of c.replies) {
+      if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
+      for (const att of r.attachments || []) {
+        lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
+      }
+    }
+    if (c.url) lines.push(`  ${c.url}`);
+    lines.push("");
+  }
+  return lines;
+}
+
 function printHelp(): void {
-  console.log(`Pinboard — Local Figma-like visual review canvas for humans & AI agents
+  console.log(`Pinboard v${PINBOARD_VERSION} — Local Figma-like visual review canvas for humans & AI agents
 
 Usage:
   pinboard <command> [options]
@@ -507,12 +611,14 @@ Server & Browser:
   pinboard start                          Start background Pinboard server
   pinboard stop                           Stop background Pinboard server
   pinboard open [--project p --page pg]   Open Pinboard (or a specific page) in browser
+  pinboard --version                      Print Pinboard CLI version
 
 Projects, Pages & Sections:
   pinboard project list [--json]
   pinboard project ensure [--project <name>] [--repo-path <path>] [--json]
   pinboard page list [--project <p>] [--json]
   pinboard page ensure --page <path> [--project <p>] [--parent <parent>] [--page-title <t>] [--json]
+  pinboard page auto-layout --page <path> [--project <p>] [--json]
   pinboard section ensure --page <path> --title <name> [--color <#hex>] [--project <p>] [--json]
 
 Uploading Visuals & Notes (auto-starts server):
@@ -526,6 +632,7 @@ Uploading Visuals & Notes (auto-starts server):
     --source-path <rel>       Repo-relative file path for reference
     --badge <tag>             Badge pill (e.g. DESKTOP, MOBILE, EMPTY, ERROR, GIF)
     --before <file>           Upload a consolidated Before (v1) + After (v2) card (pass After as positional file)
+    --before-label <text>     Custom revision label for the --before image (default: "Before")
     --group <key>             Place related visuals side-by-side horizontally on the same row
     --slot <key>              Stable slot key — re-uploading adds v2/v3 onto the same card!
     --replace <itemId>        Add a new revision onto an existing item ID
@@ -546,12 +653,12 @@ Comments & Feedback Loop:
   pinboard comments resolve <commentId> [--author <name>]
   pinboard comments reopen <commentId> [--author <name>]
   pinboard comments edit <commentId> --body <text> [--author <name>]
-  pinboard comments delete <commentId>
+  pinboard comments delete <commentId> [--author <name>]
 
 History, Export & Skills:
   pinboard history [--project <p>] [--page <pg>] [--limit 50] [--json]
   pinboard export --page <path> [--project <p>] [--format markdown|json]
-  pinboard install-skills                 Install SKILL.md for Antigravity & Codex + global CLI link
+  pinboard install-skills [--force]       Link SKILL.md into Antigravity, Codex, and Claude Code
 `);
 }
 
@@ -661,6 +768,11 @@ export async function main(argv: string[]): Promise<void> {
   const cmd = positionals[0];
   const sub = positionals[1];
 
+  if (getBool(flags, "version") || cmd === "version") {
+    output(asJson, { version: PINBOARD_VERSION }, `pinboard v${PINBOARD_VERSION}`);
+    return;
+  }
+
   if (!cmd || cmd === "help" || getBool(flags, "help")) {
     printHelp();
     return;
@@ -689,7 +801,10 @@ export async function main(argv: string[]): Promise<void> {
       const binding = readWorktreeBinding(ctx);
       const base = getBaseUrl(config);
       const boundUrl = binding
-        ? `${base}/p/${encodeURIComponent(binding.project)}/${encodeURIComponent(binding.page)}`
+        ? `${base}/p/${encodeURIComponent(binding.project)}/${binding.page
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}`
         : null;
       const suggestedPage = binding?.page || (isFeatureBranch(ctx.branch) ? branchToPageSlug(ctx.branch) : null);
       output(
@@ -748,16 +863,41 @@ export async function main(argv: string[]): Promise<void> {
         if (page) url = buildPageUrl(config, project, page);
         else url = `${getBaseUrl(config)}/p/${encodeURIComponent(project.slug)}`;
       }
-      const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-      const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-      spawn(opener, args, { detached: true, stdio: "ignore" }).unref();
-      output(asJson, { url }, `Opened ${url}`);
+      let parsedOpenUrl: URL;
+      try {
+        parsedOpenUrl = new URL(url);
+      } catch {
+        throw new Error(`Invalid URL: ${url}`);
+      }
+      if (parsedOpenUrl.protocol !== "http:" && parsedOpenUrl.protocol !== "https:") {
+        throw new Error(`Refusing to open non-HTTP(S) URL: ${url}`);
+      }
+      const safeUrl = parsedOpenUrl.toString();
+      if (process.platform === "darwin") {
+        spawn("open", [safeUrl], { detached: true, stdio: "ignore" }).unref();
+      } else if (process.platform === "win32") {
+        spawn("powershell", ["-NoProfile", "-Command", "Start-Process", "-FilePath", safeUrl], {
+          detached: true,
+          stdio: "ignore",
+        }).unref();
+      } else {
+        spawn("xdg-open", [safeUrl], { detached: true, stdio: "ignore" }).unref();
+      }
+      output(asJson, { url: safeUrl }, `Opened ${safeUrl}`);
       return;
     }
 
     if (cmd === "install-skills") {
-      const script = path.resolve(__dirname, "../scripts/install-skills.mjs");
-      execFileSync(process.execPath, [script], { stdio: "inherit" });
+      const force = getBool(flags, "force");
+      const res = installAgentSkills(force);
+      const lines = [
+        ...res.linked.map((p) => `✓ Linked skill: ${p} -> ${res.sourceDir}`),
+        ...res.skipped.map((p) => `! Skipped skill: ${p} (re-run with --force to replace)`),
+      ];
+      output(asJson, res, lines.join("\n"));
+      if (res.skipped.length > 0) {
+        process.exitCode = 1;
+      }
       return;
     }
 
@@ -808,7 +948,7 @@ export async function main(argv: string[]): Promise<void> {
         return;
       }
       if (sub === "auto-layout") {
-        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const { project, page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
         const { actor, actorType } = getActor(flags);
         const detail = await apiRequest<PageDetail>(
           config,
@@ -859,6 +999,9 @@ export async function main(argv: string[]): Promise<void> {
       const beforeFile = getStr(flags, "before");
       if (files.length === 0) {
         throw new Error("Provide one or more image file paths to upload (e.g. `pinboard upload ./shot.png --page review`)");
+      }
+      if (beforeFile && files.length > 1) {
+        throw new Error("`--before` accepts exactly one positional After image file.");
       }
 
       // Validate ALL image files up front before creating/mutating any board state
@@ -1174,7 +1317,9 @@ export async function main(argv: string[]): Promise<void> {
           }
 
           if (binding && binding.project === matchedProject.slug) {
-            const boundPage = matchedProject.pages.find((pg) => pg.slug === binding.page);
+            const boundPage =
+              matchedProject.pages.find((pg) => pg.path === binding.page) ||
+              matchedProject.pages.find((pg) => pg.slug === binding.page);
             if (boundPage) {
               scopedProject = matchedProject;
               scopedPage = boundPage;
@@ -1215,10 +1360,10 @@ export async function main(argv: string[]): Promise<void> {
 
             const distinctPages = new Map<
               string,
-              { projectSlug: string; projectName: string; pageSlug: string; pageTitle: string; count: number; url: string }
+              { projectSlug: string; projectName: string; pageSlug: string; pagePath: string; pageTitle: string; count: number; url: string }
             >();
             for (const c of enriched) {
-              const key = `${c.projectSlug}/${c.pageSlug}`;
+              const key = `${c.projectSlug}/${c.pagePath}`;
               const existing = distinctPages.get(key);
               if (existing) existing.count++;
               else {
@@ -1226,9 +1371,13 @@ export async function main(argv: string[]): Promise<void> {
                   projectSlug: c.projectSlug,
                   projectName: c.projectName,
                   pageSlug: c.pageSlug,
+                  pagePath: c.pagePath,
                   pageTitle: c.pageTitle,
                   count: 1,
-                  url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${encodeURIComponent(c.pageSlug)}`,
+                  url: `${getBaseUrl(config)}/p/${encodeURIComponent(c.projectSlug)}/${c.pagePath
+                    .split("/")
+                    .map(encodeURIComponent)
+                    .join("/")}`,
                 });
               }
             }
@@ -1241,7 +1390,7 @@ export async function main(argv: string[]): Promise<void> {
                 msg,
                 "",
                 ...pagesSummary.map(
-                  (p) => `- ${p.projectName} / ${p.pageTitle} (--project ${p.projectSlug} --page ${p.pageSlug}): ${p.count} comment(s) — ${p.url}`
+                  (p) => `- ${p.projectName} / ${p.pageTitle} (--project ${p.projectSlug} --page ${p.pagePath}): ${p.count} comment(s) — ${p.url}`
                 ),
               ];
               output(asJson, { ambiguous: true, message: msg, pages: pagesSummary, comments: [] }, lines.join("\n"));
@@ -1252,7 +1401,7 @@ export async function main(argv: string[]): Promise<void> {
             if (isFeatureBranch(ctx.branch) && distinctPages.size === 1) {
               const onlyPage = Array.from(distinctPages.values())[0];
               if (onlyPage.pageSlug !== branchToPageSlug(ctx.branch)) {
-                const msg = `Branch "${ctx.branch}" has no Pinboard page yet (another page "${onlyPage.pageSlug}" has ${onlyPage.count} comment(s)). Pass --page ${onlyPage.pageSlug} explicitly if you want that board.`;
+                const msg = `Branch "${ctx.branch}" has no Pinboard page yet (another page "${onlyPage.pagePath}" has ${onlyPage.count} comment(s)). Pass --page ${onlyPage.pagePath} explicitly if you want that board.`;
                 output(
                   asJson,
                   { ambiguous: true, message: msg, pages: [onlyPage], comments: [] },
@@ -1262,28 +1411,11 @@ export async function main(argv: string[]): Promise<void> {
               }
             }
 
-            const lines: string[] = [`Comments (${status}: ${enriched.length})`, ""];
-            for (const c of enriched) {
-              const loc = c.itemTitle
-                ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
-                    c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
-                  }`
-                : `Canvas @ (${c.x}, ${c.y})`;
-              const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
-              lines.push(`[${c.projectName} / ${c.pageTitle}] #${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
-              if (c.body) lines.push(`  ${c.author}: ${c.body}`);
-              for (const att of c.attachments || []) {
-                lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
-              }
-              for (const r of c.replies) {
-                if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
-                for (const att of r.attachments || []) {
-                  lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
-                }
-              }
-              lines.push(`  ${c.url}`);
-              lines.push("");
-            }
+            const lines: string[] = [
+              `Comments (${status}: ${enriched.length})`,
+              "",
+              ...formatCommentLines(enriched, { includePrefix: true }),
+            ];
             output(asJson, { comments: enriched }, lines.join("\n").trimEnd());
             return;
           }
@@ -1303,27 +1435,8 @@ export async function main(argv: string[]): Promise<void> {
             `Comments on ${scopedProject.name} / ${scopedPage.title} (${status}: ${res.comments.length})`,
             `URL: ${url}`,
             "",
+            ...formatCommentLines(res.comments),
           ];
-          for (const c of res.comments) {
-            const loc = c.itemTitle
-              ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
-                  c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
-                }`
-              : `Canvas @ (${c.x}, ${c.y})`;
-            const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
-            lines.push(`#${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
-            if (c.body) lines.push(`  ${c.author}: ${c.body}`);
-            for (const att of c.attachments || []) {
-              lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
-            }
-            for (const r of c.replies) {
-              if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
-              for (const att of r.attachments || []) {
-                lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
-              }
-            }
-            lines.push("");
-          }
           output(asJson, { project: scopedProject, page: scopedPage, url, comments: res.comments }, lines.join("\n").trimEnd());
           return;
         }
@@ -1350,28 +1463,11 @@ export async function main(argv: string[]): Promise<void> {
             .join("/")}?comment=${encodeURIComponent(c.id)}`,
         }));
 
-        const lines: string[] = [`Comments (${status}: ${enriched.length})`, ""];
-        for (const c of enriched) {
-          const loc = c.itemTitle
-            ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
-                c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
-              }`
-            : `Canvas @ (${c.x}, ${c.y})`;
-          const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
-          lines.push(`[${c.projectName} / ${c.pageTitle}] #${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
-          if (c.body) lines.push(`  ${c.author}: ${c.body}`);
-          for (const att of c.attachments || []) {
-            lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
-          }
-          for (const r of c.replies) {
-            if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
-            for (const att of r.attachments || []) {
-              lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
-            }
-          }
-          lines.push(`  ${c.url}`);
-          lines.push("");
-        }
+        const lines: string[] = [
+          `Comments (${status}: ${enriched.length})`,
+          "",
+          ...formatCommentLines(enriched, { includePrefix: true }),
+        ];
         output(asJson, { comments: enriched }, lines.join("\n").trimEnd());
         return;
       }
@@ -1509,10 +1605,17 @@ export async function main(argv: string[]): Promise<void> {
       if (sub === "delete") {
         const commentId = positionals[2] || getStr(flags, "id");
         if (!commentId) throw new Error("Provide comment ID: `pinboard comments delete <commentId>`");
+        const { actor, actorType } = getActor(flags);
         const res = await apiRequest<{ ok: boolean }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}`,
-          { method: "DELETE" }
+          {
+            method: "DELETE",
+            headers: {
+              "X-Pinboard-Actor": actor,
+              "X-Pinboard-Actor-Type": actorType,
+            },
+          }
         );
         output(asJson, res, `Deleted comment ${commentId}`);
         return;

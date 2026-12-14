@@ -15,12 +15,17 @@ export class EventHub {
     this.clients.add(res);
 
     const heartbeat = setInterval(() => {
-      if (res.writableEnded) {
+      if (res.writableEnded || res.destroyed) {
         clearInterval(heartbeat);
         this.clients.delete(res);
         return;
       }
-      res.write(": ping\n\n");
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        clearInterval(heartbeat);
+        this.clients.delete(res);
+      }
     }, 25000);
 
     res.on("close", () => {
@@ -36,11 +41,15 @@ export class EventHub {
     };
     const msg = `event: update\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const client of this.clients) {
-      if (client.writableEnded) {
+      if (client.writableEnded || client.destroyed) {
         this.clients.delete(client);
         continue;
       }
-      client.write(msg);
+      try {
+        client.write(msg);
+      } catch {
+        this.clients.delete(client);
+      }
     }
   }
 

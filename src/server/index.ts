@@ -53,9 +53,12 @@ export async function startServer(overrides?: { port?: number; host?: string; ho
   return handle;
 }
 
+const entryArg = process.argv[1]?.replace(/\\/g, "/");
 const isEntry =
-  process.argv[1] &&
-  (process.argv[1].endsWith("server.js") || process.argv[1].endsWith("server/index.ts"));
+  Boolean(entryArg) &&
+  (entryArg!.endsWith("/server.js") ||
+    entryArg === "server.js" ||
+    entryArg!.endsWith("/server/index.ts"));
 
 if (isEntry) {
   startServer().catch((err) => {

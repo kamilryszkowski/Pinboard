@@ -64,6 +64,7 @@ export class PinboardDB {
       // ignore on platforms without POSIX chmod
     }
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.initSchema();
   }
@@ -1001,7 +1002,11 @@ export class PinboardDB {
 
     let existing: CanvasItem | null = null;
     if (input.replaceItemId) {
-      existing = this.getItem(input.replaceItemId);
+      const candidate = this.getItem(input.replaceItemId);
+      if (candidate && candidate.pageId !== input.pageId) {
+        throw new Error(`Item ${input.replaceItemId} does not belong to page ${input.pageId}`);
+      }
+      existing = candidate;
     } else if (input.slotKey) {
       existing = this.getItemBySlot(input.pageId, input.slotKey);
     }

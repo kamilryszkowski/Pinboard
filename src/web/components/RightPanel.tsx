@@ -97,7 +97,15 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   className={`comment-list-card ${c.status === "resolved" ? "resolved" : ""} ${
                     c.id === activeCommentId ? "active" : ""
                   }`}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onSelectComment(c)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectComment(c);
+                    }
+                  }}
                 >
                   <div className="clist-top">
                     <span
@@ -134,6 +142,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <button
                       className="mini-icon-btn"
                       title={c.status === "resolved" ? "Reopen" : "Resolve"}
+                      aria-label={c.status === "resolved" ? `Reopen comment #${c.number}` : `Resolve comment #${c.number}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleResolve(c);

@@ -51,13 +51,15 @@ interface InfiniteCanvasProps {
   onMoveComment: (commentId: string, x: number, y: number) => void;
   onMoveItem: (itemId: string, x: number, y: number) => void;
   onMoveSection: (sectionId: string, x: number, y: number, dx: number, dy: number) => void;
-  onSwitchRevision: (itemId: string, revisionId: string) => void;
   onDeleteItem: (itemId: string) => void;
   onUploadRevision: (item: CanvasItem) => void;
   onDropFiles: (files: File[], worldPos: { x: number; y: number }) => void;
   onOpenLightbox: (src: string, caption: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
 }
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const MOD_KEY = IS_MAC ? "⌘" : "Ctrl";
 
 const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 6;
@@ -121,7 +123,6 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onMoveComment,
       onMoveItem,
       onMoveSection,
-      onSwitchRevision,
       onDeleteItem,
       onUploadRevision,
       onDropFiles,
@@ -446,10 +447,10 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       }
     }, [pageId, items.length, sections.length, fitInitial]);
 
-    const getCommentWorldPos = useCallback(
-      (c: CommentThread): { wx: number; wy: number } => {
-        if (c.itemId) {
-          const it = itemMap.get(c.itemId);
+    const getAnchorWorldPos = useCallback(
+      (anchor: { itemId: string | null; revisionId: string | null; x: number; y: number }, commentId?: string): { wx: number; wy: number } => {
+        if (anchor.itemId) {
+          const it = itemMap.get(anchor.itemId);
           if (it) {
             const g = displayLayout.items.get(it.id);
             const baseX = g?.x ?? it.x;
@@ -460,11 +461,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             const dy =
               (itemDrag?.id === it.id ? itemDrag.dy : 0) +
               (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
-            const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
-            const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+            const px = commentId && pinDrag?.id === commentId ? pinDrag.x : anchor.x;
+            const py = commentId && pinDrag?.id === commentId ? pinDrag.y : anchor.y;
             if (g?.isCompare) {
               const { afterRev } = resolveRevisions(it);
-              const onAfterPane = Boolean(afterRev && c.revisionId === afterRev.id);
+              const onAfterPane = Boolean(afterRev && anchor.revisionId === afterRev.id);
               const paneX = onAfterPane ? baseX + it.width + COMPARE_GAP : baseX;
               const paneH = onAfterPane ? g.afterH : g.beforeH;
               return {
@@ -479,9 +480,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             };
           }
         }
-        return { wx: c.x, wy: c.y };
+        return { wx: anchor.x, wy: anchor.y };
       },
       [itemMap, displayLayout, resolveRevisions, itemDrag, sectionDrag, pinDrag]
+    );
+
+    const getCommentWorldPos = useCallback(
+      (c: CommentThread): { wx: number; wy: number } => getAnchorWorldPos(c, c.id),
+      [getAnchorWorldPos]
     );
 
     const worldToScreen = useCallback((wx: number, wy: number, camera = camRef.current) => {
@@ -492,14 +498,21 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       };
     }, []);
 
-    // Keep popover anchor synced as user pans/zooms
+    // Keep popover anchor synced as user pans/zooms (for both posted comments and pending drafts)
     useEffect(() => {
+      if (activeDraftId) {
+        const d = draftPins.find((x) => x.id === activeDraftId);
+        if (!d) return;
+        const { wx, wy } = getAnchorWorldPos(d);
+        onAnchorChange(worldToScreen(wx, wy, cam));
+        return;
+      }
       if (!activeCommentId) return;
       const c = comments.find((x) => x.id === activeCommentId);
       if (!c) return;
       const { wx, wy } = getCommentWorldPos(c);
       onAnchorChange(worldToScreen(wx, wy, cam));
-    }, [activeCommentId, comments, cam, getCommentWorldPos, worldToScreen, onAnchorChange]);
+    }, [activeCommentId, activeDraftId, comments, draftPins, cam, getAnchorWorldPos, getCommentWorldPos, worldToScreen, onAnchorChange]);
 
     const focusComment = useCallback(
       (c: CommentThread) => {
@@ -528,20 +541,25 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         const el = stageRef.current;
         const w = el?.clientWidth || stageSize.w;
         const h = el?.clientHeight || stageSize.h;
+        const g = displayLayout.items.get(it.id);
+        const ix = g?.x ?? it.x;
+        const iy = g?.y ?? it.y;
+        const iw = g?.width ?? it.width;
+        const ih = g?.height ?? it.height;
         const pad = 100;
         const zoom = clamp(
-          Math.min((w - pad * 2) / Math.max(1, it.width), (h - pad * 2) / Math.max(1, it.height + 64), 1.4),
+          Math.min((w - pad * 2) / Math.max(1, iw), (h - pad * 2) / Math.max(1, ih + 64), 1.4),
           0.25,
           2.0
         );
         setCam({
           zoom,
-          x: (w - it.width * zoom) / 2 - it.x * zoom,
-          y: (h - (it.height + 64) * zoom) / 2 - it.y * zoom,
+          x: (w - iw * zoom) / 2 - ix * zoom,
+          y: (h - (ih + 64) * zoom) / 2 - iy * zoom,
         });
         setSelectedItemId(it.id);
       },
-      [stageSize.w, stageSize.h]
+      [stageSize.w, stageSize.h, displayLayout]
     );
 
     const zoomAroundCenter = useCallback((factor: number) => {
@@ -1073,16 +1091,17 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             const baseY = g?.y ?? item.y;
 
             if (item.kind === "note") {
+              const isDefaultYellow = !item.noteColor || item.noteColor.toUpperCase() === "#FEF9C3";
               return (
                 <div
                   key={item.id}
-                  className="note-card"
+                  className={`note-card ${isDefaultYellow ? "" : "custom-color"}`}
                   style={{
                     left: baseX + dx,
                     top: baseY + dy,
                     width: item.width,
                     minHeight: item.height,
-                    background: item.noteColor || "#FEF9C3",
+                    background: isDefaultYellow ? undefined : item.noteColor || undefined,
                   }}
                   onPointerDown={(e) => startItemDrag(e, item)}
                 >
@@ -1091,6 +1110,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     <button
                       className="mini-icon-btn"
                       title="Delete note"
+                      aria-label={`Delete note ${item.title}`}
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1262,6 +1282,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                         <button
                           className="card-action-btn"
                           title="Inspect full size"
+                          aria-label={`Inspect ${item.title} full size`}
                           onClick={() => onOpenLightbox(activeRev.assetUrl, item.title)}
                         >
                           <Maximize2 size={12} />
@@ -1270,6 +1291,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                       <button
                         className="card-action-btn"
                         title="Upload new revision (v2+)"
+                        aria-label={`Upload new revision for ${item.title}`}
                         onClick={() => onUploadRevision(item)}
                       >
                         <Upload size={12} />
@@ -1277,6 +1299,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                       <button
                         className="card-action-btn"
                         title="Delete item"
+                        aria-label={`Delete ${item.title}`}
                         onClick={() => onDeleteItem(item.id)}
                       >
                         <Trash2 size={12} />
@@ -1431,12 +1454,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
-          <button className="icon-btn" title="Zoom out (⌘-)" onClick={() => zoomAroundCenter(0.8)}>
+          <button
+            className="icon-btn"
+            title={`Zoom out (${MOD_KEY}-)`}
+            aria-label="Zoom out"
+            onClick={() => zoomAroundCenter(0.8)}
+          >
             <Minus size={14} />
           </button>
           <button
             className="zoom-label"
             title="Reset to 100% (Shift+0)"
+            aria-label="Reset zoom to 100%"
             onClick={() => {
               const cx = stageSize.w / 2;
               const cy = stageSize.h / 2;
@@ -1449,10 +1478,20 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           >
             {Math.round(cam.zoom * 100)}%
           </button>
-          <button className="icon-btn" title="Zoom in (⌘+)" onClick={() => zoomAroundCenter(1.25)}>
+          <button
+            className="icon-btn"
+            title={`Zoom in (${MOD_KEY}+)`}
+            aria-label="Zoom in"
+            onClick={() => zoomAroundCenter(1.25)}
+          >
             <Plus size={14} />
           </button>
-          <button className="icon-btn" title="Fit all to view (Shift+1)" onClick={fitAll}>
+          <button
+            className="icon-btn"
+            title="Fit all to view (Shift+1)"
+            aria-label="Fit all to view"
+            onClick={fitAll}
+          >
             <Scan size={14} />
           </button>
         </div>
@@ -1492,7 +1531,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     width={g?.width ?? it.width}
                     height={g?.height ?? it.height}
                     rx={12}
-                    fill={it.kind === "note" ? "#fde047" : "#94a3b8"}
+                    fill={it.kind === "note" ? "var(--minimap-note)" : "var(--minimap-item)"}
                     opacity={0.85}
                   />
                 );
@@ -1507,7 +1546,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                       cx={wx}
                       cy={wy}
                       r={Math.max(22, minimapData.w * 0.012)}
-                      fill="#e5482e"
+                      fill="var(--pin-open)"
                     />
                   );
                 })}
@@ -1516,8 +1555,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 y={minimapData.vpMinY}
                 width={minimapData.vpW}
                 height={minimapData.vpH}
-                fill="rgba(37, 99, 235, 0.12)"
-                stroke="#2563eb"
+                fill="var(--minimap-vp-fill)"
+                stroke="var(--minimap-vp-stroke)"
                 strokeWidth={Math.max(10, minimapData.w * 0.006)}
               />
             </svg>

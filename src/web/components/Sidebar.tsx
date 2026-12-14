@@ -55,7 +55,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             title={liveConnected ? "Live sync connected" : "Reconnecting..."}
           />
         </div>
-        <button className="icon-btn" title="New project" onClick={onCreateProject}>
+        <button className="icon-btn" title="New project" aria-label="New project" onClick={onCreateProject}>
           <FolderPlus size={16} />
         </button>
       </div>
@@ -97,6 +97,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <button
                       className="mini-icon-btn"
                       title="New page in project"
+                      aria-label={`New page in ${project.name}`}
                       onClick={() => onCreatePage(project)}
                     >
                       <Plus size={13} />
@@ -104,6 +105,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <button
                       className="mini-icon-btn"
                       title="Delete project"
+                      aria-label={`Delete project ${project.name}`}
                       onClick={() => onDeleteProject(project)}
                     >
                       <Trash2 size={12} />
@@ -143,6 +145,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               <button
                                 className="mini-icon-btn"
                                 title="Delete page"
+                                aria-label={`Delete page ${page.title}`}
                                 onClick={() => onDeletePage(page)}
                               >
                                 <Trash2 size={12} />

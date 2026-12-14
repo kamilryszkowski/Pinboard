@@ -7,10 +7,13 @@ import {
   Hand,
   MessageSquare,
   MessageSquarePlus,
+  Monitor,
+  Moon,
   MousePointer2,
   PanelLeft,
   PanelRight,
   StickyNote,
+  Sun,
   Upload,
 } from "lucide-react";
 import type {
@@ -107,12 +110,68 @@ function parseBrowserRoute(): {
   return { commentId, itemId };
 }
 
+type ThemePreference = "system" | "light" | "dark";
+
+function readStoredTheme(): ThemePreference {
+  try {
+    const raw = localStorage.getItem("pinboard.theme");
+    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+  } catch {
+    // ignore
+  }
+  return "system";
+}
+
+function getSystemTheme(): "light" | "dark" {
+  if (typeof window === "undefined" || !window.matchMedia) return "light";
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
 export const App: React.FC = () => {
   const canvasRef = useRef<InfiniteCanvasHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const revisionTargetRef = useRef<CanvasItem | null>(null);
 
+  const [themePref, setThemePref] = useState<ThemePreference>(readStoredTheme);
+  const [systemTheme, setSystemTheme] = useState<"light" | "dark">(getSystemTheme);
+  const resolvedTheme = themePref === "system" ? systemTheme : themePref;
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemTheme(e.matches ? "dark" : "light");
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const cycleTheme = useCallback(() => {
+    setThemePref((prev) => {
+      // Ergonomic cycle: first click from System immediately flips the visible theme,
+      // second click switches to the opposite explicit theme, third click returns to System.
+      let next: ThemePreference;
+      if (prev === "system") {
+        next = systemTheme === "dark" ? "light" : "dark";
+      } else if (prev === (systemTheme === "dark" ? "light" : "dark")) {
+        next = systemTheme;
+      } else {
+        next = "system";
+      }
+      try {
+        localStorage.setItem("pinboard.theme", next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [systemTheme]);
+
   const [workspace, setWorkspace] = useState<WorkspaceTree | null>(null);
+  const [initialLoaded, setInitialLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [pageDetail, setPageDetail] = useState<PageDetail | null>(null);
   const [history, setHistory] = useState<HistoryEvent[]>([]);
   const [liveConnected, setLiveConnected] = useState(false);
@@ -216,6 +275,7 @@ export const App: React.FC = () => {
     const created: DraftPin = { ...pos, id, body: "", attachments: [] };
     setDraftPins((prev) => [...prev.filter(hasDraftContent), created]);
     setActiveCommentId(null);
+    setPopoverAnchor({ x: pos.screenX, y: pos.screenY });
     setActiveDraftId(id);
   }, []);
 
@@ -226,6 +286,7 @@ export const App: React.FC = () => {
         .map((d) => (d.id === draft.id ? { ...d, screenX: anchor.x, screenY: anchor.y } : d))
     );
     setActiveCommentId(null);
+    setPopoverAnchor(anchor);
     setActiveDraftId(draft.id);
   }, []);
 
@@ -253,6 +314,7 @@ export const App: React.FC = () => {
     onConfirm: () => Promise<void> | void;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [modalBusy, setModalBusy] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
 
   // Form states
@@ -333,13 +395,15 @@ export const App: React.FC = () => {
       clearAllDrafts();
       try {
         await loadPage(page.id);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "Failed to load page");
       } finally {
         if (navSeqRef.current === navSeq) {
           setIsNavigating(false);
         }
       }
     },
-    [loadPage]
+    [loadPage, clearAllDrafts, toast]
   );
 
   // Initial & browser history (Back/Forward) route resolution
@@ -348,6 +412,7 @@ export const App: React.FC = () => {
     // Clear selectedPageIdRef immediately and disable writes until destination loads
     selectedPageIdRef.current = null;
     setIsNavigating(true);
+    setLoadError(null);
     setNoteModal(false);
     setActiveCommentId(null);
     clearAllDrafts();
@@ -409,12 +474,17 @@ export const App: React.FC = () => {
           }
         }
       }
+    } catch (err) {
+      if (navSeq === navSeqRef.current) {
+        setLoadError(err instanceof Error ? err.message : "Could not reach local Pinboard server");
+      }
     } finally {
       if (navSeq === navSeqRef.current) {
+        setInitialLoaded(true);
         setIsNavigating(false);
       }
     }
-  }, [loadWorkspace]);
+  }, [loadWorkspace, clearAllDrafts]);
 
   useEffect(() => {
     void resolveInitial();
@@ -547,16 +617,16 @@ export const App: React.FC = () => {
       } else if ((e.metaKey || e.ctrlKey) && e.key === "-") {
         e.preventDefault();
         canvasRef.current?.zoomOut();
-      } else if (e.shiftKey && e.key === "!") {
+      } else if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === "Digit1" || e.key === "!")) {
         e.preventDefault();
         canvasRef.current?.fitAll();
-      } else if (e.shiftKey && e.key === ")") {
+      } else if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === "Digit0" || e.key === ")")) {
         e.preventDefault();
         canvasRef.current?.resetZoom();
-      } else if (e.shiftKey && (e.key === "P" || e.key === "p")) {
+      } else if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === "KeyP" || e.key === "P" || e.key === "p")) {
         e.preventDefault();
         setHidePins((v) => !v);
-      } else if (e.shiftKey && (e.key === "C" || e.key === "c")) {
+      } else if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === "KeyC" || e.key === "C" || e.key === "c")) {
         if (multiRevCount > 0) {
           e.preventDefault();
           setCompareMode((v) => !v);
@@ -698,6 +768,7 @@ export const App: React.FC = () => {
           <button
             className={`icon-btn ${leftOpen ? "active" : ""}`}
             title="Toggle sidebar"
+            aria-label="Toggle sidebar"
             onClick={() => setLeftOpen((v) => !v)}
           >
             <PanelLeft size={16} />
@@ -798,6 +869,7 @@ export const App: React.FC = () => {
               <button
                 className={`icon-btn ${hidePins ? "active" : ""}`}
                 title={hidePins ? "Show pins (Shift+P)" : "Hide pins (Shift+P)"}
+                aria-label={hidePins ? "Show pins" : "Hide pins"}
                 onClick={() => setHidePins((v) => !v)}
               >
                 {hidePins ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -806,8 +878,32 @@ export const App: React.FC = () => {
           )}
 
           <button
+            className="icon-btn"
+            title={
+              themePref === "system"
+                ? `Theme: System (${resolvedTheme === "dark" ? "Dark" : "Light"}) — click to switch`
+                : `Theme: ${themePref === "dark" ? "Dark" : "Light"} — click to switch`
+            }
+            aria-label={
+              themePref === "system"
+                ? `Theme: System (${resolvedTheme})`
+                : `Theme: ${themePref}`
+            }
+            onClick={cycleTheme}
+          >
+            {themePref === "system" ? (
+              <Monitor size={15} />
+            ) : themePref === "dark" ? (
+              <Moon size={15} />
+            ) : (
+              <Sun size={15} />
+            )}
+          </button>
+
+          <button
             className={`btn ${rightOpen ? "active" : ""}`}
             title="Toggle comments & history panel"
+            aria-label="Toggle comments & history panel"
             onClick={() => setRightOpen((v) => !v)}
           >
             <MessageSquare size={13} />
@@ -965,23 +1061,30 @@ export const App: React.FC = () => {
                 }}
                 onMoveComment={async (commentId, x, y) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.updateComment(commentId, { x, y });
-                  await refreshPageIfActive(targetPageId);
+                  try {
+                    await api.updateComment(commentId, { x, y });
+                    await refreshPageIfActive(targetPageId);
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to move pin");
+                  }
                 }}
                 onMoveItem={async (itemId, x, y) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.updateItem(itemId, { x, y });
-                  await refreshPageIfActive(targetPageId);
+                  try {
+                    await api.updateItem(itemId, { x, y });
+                    await refreshPageIfActive(targetPageId);
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to move item");
+                  }
                 }}
                 onMoveSection={async (sectionId, x, y, dx, dy) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.updateSection(sectionId, { x, y, moveChildrenBy: { dx, dy } });
-                  await refreshPageIfActive(targetPageId);
-                }}
-                onSwitchRevision={async (itemId, revisionId) => {
-                  const targetPageId = pageDetail.page.id;
-                  await api.updateItem(itemId, { currentRevisionId: revisionId });
-                  await refreshPageIfActive(targetPageId);
+                  try {
+                    await api.updateSection(sectionId, { x, y, moveChildrenBy: { dx, dy } });
+                    await refreshPageIfActive(targetPageId);
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to move section");
+                  }
                 }}
                 onDeleteItem={(itemId) => {
                   const targetPageId = pageDetail.page.id;
@@ -1107,32 +1210,51 @@ export const App: React.FC = () => {
                 }}
                 onDeleteReply={async (replyId) => {
                   const targetPageId = pageDetail.page.id;
-                  await api.deleteReply(replyId);
-                  await refreshPageIfActive(targetPageId);
+                  try {
+                    await api.deleteReply(replyId);
+                    await refreshPageIfActive(targetPageId);
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to delete reply");
+                  }
                 }}
               />
             </>
           ) : (
             <div className="canvas-stage">
               <div className="canvas-empty">
-                <div className="empty-card">
-                  <h2>Welcome to Pinboard</h2>
-                  <p>
-                    Your local infinite canvas for visual reviews with Antigravity, Codex, and other
-                    local AIs. Create a project or ask your AI to upload screenshots using the{" "}
-                    <code>pinboard</code> skill.
-                  </p>
-                  <button
-                    className="btn primary"
-                    onClick={() => {
-                      setFormName("");
-                      setFormExtra("");
-                      setProjectModal(true);
-                    }}
-                  >
-                    Create first project
-                  </button>
-                </div>
+                {!initialLoaded ? (
+                  <div className="empty-card">
+                    <h2>Loading Pinboard…</h2>
+                    <p>Connecting to your local workspace.</p>
+                  </div>
+                ) : loadError ? (
+                  <div className="empty-card">
+                    <h2>Unable to connect</h2>
+                    <p>{loadError}</p>
+                    <button className="btn primary" onClick={() => void resolveInitial()}>
+                      Retry
+                    </button>
+                  </div>
+                ) : (
+                  <div className="empty-card">
+                    <h2>Welcome to Pinboard</h2>
+                    <p>
+                      Your local infinite canvas for visual reviews with Antigravity, Codex, Claude
+                      Code, and any CLI-capable agent. Create a project or let your agent upload
+                      screenshots using the <code>pinboard</code> skill.
+                    </p>
+                    <button
+                      className="btn primary"
+                      onClick={() => {
+                        setFormName("");
+                        setFormExtra("");
+                        setProjectModal(true);
+                      }}
+                    >
+                      Create first project
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1180,10 +1302,14 @@ export const App: React.FC = () => {
             onToggleResolve={async (c) => {
               const targetPageId = pageDetail.page.id;
               if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
-              await api.updateComment(c.id, {
-                status: c.status === "resolved" ? "open" : "resolved",
-              });
-              await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+              try {
+                await api.updateComment(c.id, {
+                  status: c.status === "resolved" ? "open" : "resolved",
+                });
+                await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to update comment");
+              }
             }}
             />
           </>
@@ -1192,8 +1318,38 @@ export const App: React.FC = () => {
 
       {/* Create Project Modal */}
       {projectModal && (
-        <div className="modal-backdrop" onClick={() => setProjectModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!modalBusy) setProjectModal(false);
+          }}
+        >
+          <form
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="New Project"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!formName.trim() || modalBusy) return;
+              setModalBusy(true);
+              try {
+                const { project } = await api.createProject({
+                  name: formName.trim(),
+                  repoPath: formExtra.trim() || undefined,
+                });
+                const { page } = await api.createPage(project.id, { title: "Overview" });
+                setProjectModal(false);
+                await loadWorkspace();
+                await navigateToPage(project, page);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to create project");
+              } finally {
+                setModalBusy(false);
+              }
+            }}
+          >
             <div className="modal-head">New Project</div>
             <div className="modal-body">
               <div className="field">
@@ -1215,34 +1371,56 @@ export const App: React.FC = () => {
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setProjectModal(false)}>
+              <button
+                type="button"
+                className="btn"
+                disabled={modalBusy}
+                onClick={() => setProjectModal(false)}
+              >
                 Cancel
               </button>
-              <button
-                className="btn primary"
-                disabled={!formName.trim()}
-                onClick={async () => {
-                  const { project } = await api.createProject({
-                    name: formName.trim(),
-                    repoPath: formExtra.trim() || undefined,
-                  });
-                  const { page } = await api.createPage(project.id, { title: "Overview" });
-                  setProjectModal(false);
-                  await loadWorkspace();
-                  await navigateToPage(project, page);
-                }}
-              >
+              <button type="submit" className="btn primary" disabled={modalBusy || !formName.trim()}>
                 Create Project
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
       {/* Create Page Modal */}
       {pageModal && (
-        <div className="modal-backdrop" onClick={() => setPageModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!modalBusy) setPageModal(null);
+          }}
+        >
+          <form
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`New Page in ${pageModal.project.name}`}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!formName.trim() || modalBusy) return;
+              setModalBusy(true);
+              try {
+                const { page } = await api.createPage(pageModal.project.id, {
+                  title: formName.trim(),
+                  description: formExtra.trim() || undefined,
+                });
+                const proj = pageModal.project;
+                setPageModal(null);
+                await loadWorkspace();
+                await navigateToPage(proj, page);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to create page");
+              } finally {
+                setModalBusy(false);
+              }
+            }}
+          >
             <div className="modal-head">New Page in {pageModal.project.name}</div>
             <div className="modal-body">
               <div className="field">
@@ -1264,34 +1442,56 @@ export const App: React.FC = () => {
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setPageModal(null)}>
+              <button
+                type="button"
+                className="btn"
+                disabled={modalBusy}
+                onClick={() => setPageModal(null)}
+              >
                 Cancel
               </button>
-              <button
-                className="btn primary"
-                disabled={!formName.trim()}
-                onClick={async () => {
-                  const { page } = await api.createPage(pageModal.project.id, {
-                    title: formName.trim(),
-                    description: formExtra.trim() || undefined,
-                  });
-                  const proj = pageModal.project;
-                  setPageModal(null);
-                  await loadWorkspace();
-                  await navigateToPage(proj, page);
-                }}
-              >
+              <button type="submit" className="btn primary" disabled={modalBusy || !formName.trim()}>
                 Create Page
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
       {/* Add Note Modal */}
       {noteModal && pageDetail && (
-        <div className="modal-backdrop" onClick={() => setNoteModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!modalBusy) setNoteModal(false);
+          }}
+        >
+          <form
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add Sticky Note"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const targetPageId = pageDetail.page.id;
+              if (modalBusy || isNavigating || selectedPageIdRef.current !== targetPageId) return;
+              if (!formName.trim() && !formExtra.trim()) return;
+              setModalBusy(true);
+              try {
+                await api.createNote(targetPageId, {
+                  title: formName.trim() || "Note",
+                  body: formExtra.trim(),
+                });
+                setNoteModal(false);
+                await refreshPageIfActive(targetPageId);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to add note");
+              } finally {
+                setModalBusy(false);
+              }
+            }}
+          >
             <div className="modal-head">Add Sticky Note</div>
             <div className="modal-body">
               <div className="field">
@@ -1313,27 +1513,23 @@ export const App: React.FC = () => {
               </div>
             </div>
             <div className="modal-foot">
-              <button className="btn" onClick={() => setNoteModal(false)}>
+              <button
+                type="button"
+                className="btn"
+                disabled={modalBusy}
+                onClick={() => setNoteModal(false)}
+              >
                 Cancel
               </button>
               <button
+                type="submit"
                 className="btn primary"
-                disabled={isNavigating || (!formName.trim() && !formExtra.trim())}
-                onClick={async () => {
-                  const targetPageId = pageDetail.page.id;
-                  if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
-                  await api.createNote(targetPageId, {
-                    title: formName.trim() || "Note",
-                    body: formExtra.trim(),
-                  });
-                  setNoteModal(false);
-                  await refreshPageIfActive(targetPageId);
-                }}
+                disabled={modalBusy || isNavigating || (!formName.trim() && !formExtra.trim())}
               >
                 Add Note
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

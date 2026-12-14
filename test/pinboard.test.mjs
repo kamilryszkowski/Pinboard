@@ -636,6 +636,18 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       encoding: "utf8",
     });
     assert.ok(helpOut.includes("pinboard upload"));
+
+    // `pinboard install-skills` must also work directly from the standalone ~/.pinboard/install copy!
+    const fakeHome2 = path.join(tmpDir, "fake-home-2");
+    fs.mkdirSync(path.join(fakeHome2, ".claude"), { recursive: true });
+    const skillInstallOut = execFileSync(process.execPath, [installedCli, "install-skills", "--json"], {
+      env: { ...process.env, HOME: fakeHome2 },
+      encoding: "utf8",
+    });
+    const skillInstallJson = JSON.parse(skillInstallOut);
+    assert.equal(skillInstallJson.skipped.length, 0);
+    assert.equal(skillInstallJson.linked.length, 3);
+    assert.ok(fs.existsSync(path.join(fakeHome2, ".claude", "skills", "pinboard", "SKILL.md")));
   });
 
   it("stacks independent items vertically and places grouped items side-by-side horizontally", () => {
@@ -759,6 +771,114 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       bogus,
     ]);
     assert.ok(errOut.includes("Unsupported or invalid image"));
+  });
+
+  it("enforces HTTP security headers, safe path/URI handling, finite coordinates, CLI boolean flags, and --version", async () => {
+    const baseUrl = `http://127.0.0.1:${testPort}`;
+
+    // 1. CLI --version and boolean flags placed BEFORE positional arguments must not swallow args
+    const verOut = runCli(["--version", "--json"], { json: true });
+    assert.equal(verOut.version, "0.1.0");
+    const statusBeforePositional = runCli(["--json", "status"], { json: true });
+    assert.equal(statusBeforePositional.running, true);
+
+    // Reply with --resolve BEFORE commentId must work properly!
+    const created = runCli(
+      [
+        "comments",
+        "add",
+        "--project",
+        "AcmeApp",
+        "--page",
+        "vertical-group-layout",
+        "--x",
+        "25",
+        "--y",
+        "35",
+        "--body",
+        "Boolean flag test",
+        "--json",
+      ],
+      { json: true }
+    );
+    const replied = runCli(
+      [
+        "comments",
+        "reply",
+        "--resolve",
+        created.comment.id,
+        "--body",
+        "Resolved via leading --resolve flag",
+        "--author",
+        "AI (Claude Code)",
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(replied.comment.status, "resolved");
+
+    // Deleting via CLI must attribute actor via X-Pinboard-Actor header in history
+    runCli(["comments", "delete", created.comment.id, "--author", "AI (Claude Code)", "--json"], { json: true });
+    const hist = runCli(["history", "--project", "AcmeApp", "--page", "vertical-group-layout", "--json"], { json: true });
+    const delEvt = hist.events.find((e) => e.entityId === created.comment.id && e.action === "deleted");
+    assert.ok(delEvt);
+    assert.equal(delEvt.actor, "AI (Claude Code)");
+    assert.equal(delEvt.actorType, "ai");
+
+    // 2. `pinboard page auto-layout` must fail cleanly on nonexistent page without creating it
+    const layoutErr = runCliExpectFail(["page", "auto-layout", "--project", "AcmeApp", "--page", "does-not-exist"]);
+    assert.ok(layoutErr.includes("Page not found"));
+
+    // 3. `GET /media/.` must return 404 (not crash the server with EISDIR) and server stays alive
+    const dotMedia = await fetch(`${baseUrl}/media/.`);
+    assert.equal(dotMedia.status, 404);
+    const healthAfter = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthAfter.status, 200);
+    const healthData = await healthAfter.json();
+    assert.equal(healthData.version, "0.1.0");
+
+    // 4. Malformed URL encoding returns 400 (not 500)
+    const badUri = await fetch(`${baseUrl}/api/projects/%E0%A4%A`);
+    assert.equal(badUri.status, 400);
+
+    // 5. Security headers on HTML and /media/*
+    const pageDetailRes = await fetch(`${baseUrl}/api/resolve?project=acmeapp&page=vertical-group-layout`);
+    const pageDetail = await pageDetailRes.json();
+    const firstMediaUrl = pageDetail.items[0].revisions[0].assetUrl;
+    const mediaRes = await fetch(`${baseUrl}${firstMediaUrl}`);
+    assert.equal(mediaRes.status, 200);
+    assert.equal(mediaRes.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(mediaRes.headers.get("x-content-type-options"), "nosniff");
+
+    if (fs.existsSync(path.join(repoRoot, "dist", "web", "index.html"))) {
+      const htmlRes = await fetch(`${baseUrl}/`);
+      assert.equal(htmlRes.status, 200);
+      assert.equal(htmlRes.headers.get("x-frame-options"), "SAMEORIGIN");
+      assert.ok(htmlRes.headers.get("content-security-policy")?.includes("frame-ancestors 'self'"));
+      assert.equal(htmlRes.headers.get("referrer-policy"), "no-referrer");
+    }
+
+    // 6. Non-finite coordinates return 400
+    const nanRes = await fetch(`${baseUrl}/api/pages/${pageDetail.page.id}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ x: null, y: 10, body: "Invalid coords" }),
+    });
+    assert.equal(nanRes.status, 400);
+
+    // 7. Cross-page replaceItemId is rejected with 400
+    const otherPageRes = await fetch(`${baseUrl}/api/resolve?project=acmeapp&page=pr-206-admin-panel`);
+    const otherPage = await otherPageRes.json();
+    const crossReplaceRes = await fetch(`${baseUrl}/api/pages/${otherPage.page.id}/items/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dataBase64: TINY_PNG.toString("base64"),
+        filename: "x.png",
+        replaceItemId: pageDetail.items[0].id,
+      }),
+    });
+    assert.equal(crossReplaceRes.status, 400);
   });
 
   it("stops the background server cleanly", () => {

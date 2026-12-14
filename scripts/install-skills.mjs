@@ -90,13 +90,17 @@ const legacyCliBinSource = path.resolve(repoRoot, "bin", "pinboard.mjs");
 
 let hadConflicts = false;
 
+function createSymlinkCrossPlatform(target, linkPath, isDir) {
+  fs.symlinkSync(target, linkPath, isDir && process.platform === "win32" ? "junction" : undefined);
+}
+
 /**
  * Safely links `linkPath -> target` WITHOUT overwriting or deleting any pre-existing
  * file, directory, or foreign symlink unless `--force` is explicitly provided.
  * Only adds the `pinboard` entry inside parent skill folders — never touches other skills.
  * Smoothly upgrades a symlink that previously pointed directly to this repo checkout.
  */
-function safeSymlink(target, linkPath, label, previousManagedTargets = []) {
+function safeSymlink(target, linkPath, label, previousManagedTargets = [], isDir = false) {
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
   const resolvedTarget = path.resolve(target);
   const resolvedPrevious = new Set(previousManagedTargets.map((p) => path.resolve(p)));
@@ -117,7 +121,7 @@ function safeSymlink(target, linkPath, label, previousManagedTargets = []) {
       }
       if (resolvedPrevious.has(currentLinkTarget)) {
         fs.unlinkSync(linkPath);
-        fs.symlinkSync(resolvedTarget, linkPath);
+        createSymlinkCrossPlatform(resolvedTarget, linkPath, isDir);
         console.log(`✓ Migrated ${label}: ${linkPath} -> ${resolvedTarget}`);
         return;
       }
@@ -148,7 +152,7 @@ function safeSymlink(target, linkPath, label, previousManagedTargets = []) {
     }
   }
 
-  fs.symlinkSync(resolvedTarget, linkPath);
+  createSymlinkCrossPlatform(resolvedTarget, linkPath, isDir);
   console.log(`✓ Linked ${label}: ${linkPath} -> ${resolvedTarget}`);
 }
 
@@ -163,12 +167,16 @@ if (fs.existsSync(path.join(home, ".claude"))) {
 }
 
 for (const dest of skillTargets) {
-  safeSymlink(skillSourceDir, dest, "skill", [legacySkillSourceDir]);
+  safeSymlink(skillSourceDir, dest, "skill", [legacySkillSourceDir], true);
 }
 
 // 2. Link global `pinboard` CLI binary into ~/.local/bin/pinboard (on PATH)
-const localBinLink = path.join(home, ".local", "bin", "pinboard");
-safeSymlink(cliBinSource, localBinLink, "CLI", [legacyCliBinSource]);
+const localBinDir = path.join(home, ".local", "bin");
+const localBinLink = path.join(localBinDir, "pinboard");
+safeSymlink(cliBinSource, localBinLink, "CLI", [legacyCliBinSource], false);
+
+const pathEntries = (process.env.PATH || "").split(path.delimiter).map((p) => path.resolve(p));
+const localBinOnPath = pathEntries.includes(path.resolve(localBinDir));
 
 if (hadConflicts) {
   console.warn(
@@ -179,4 +187,9 @@ if (hadConflicts) {
   console.log(
     "\nDone! Installed standalone runtime (safe to delete this clone).\nTry: pinboard status (if already running, restart with: pinboard stop && pinboard start)"
   );
+  if (!localBinOnPath && process.platform !== "win32") {
+    console.log(
+      `\nNote: ${localBinDir} is not currently in your PATH.\nAdd this to your shell profile (~/.zshrc or ~/.bashrc):\n  export PATH="$HOME/.local/bin:$PATH"`
+    );
+  }
 }

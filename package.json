@@ -28,9 +28,14 @@
   "bin": {
     "pinboard": "./bin/pinboard.mjs"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "files": [
     "bin/",
-    "dist/",
+    "dist/cli.js",
+    "dist/server.js",
+    "dist/web/",
     "skills/",
     "scripts/install-skills.mjs",
     "LICENSE",
@@ -53,17 +58,15 @@
     "node": ">=24.0.0"
   },
   "packageManager": "pnpm@12.5.1",
-  "dependencies": {
-    "lucide-react": "^0.511.0",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0"
-  },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
     "esbuild": "^0.25.4",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   }

@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
+const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+const define = {
+  __PINBOARD_VERSION__: JSON.stringify(pkg.version || "0.1.0"),
+};
 
 fs.mkdirSync(path.join(root, "dist"), { recursive: true });
 
@@ -17,6 +21,7 @@ await Promise.all([
     target: "node24",
     outfile: path.join(root, "dist/server.js"),
     external: ["node:*"],
+    define,
     sourcemap: true,
   }),
   esbuild.build({
@@ -27,6 +32,7 @@ await Promise.all([
     target: "node24",
     outfile: path.join(root, "dist/cli.js"),
     external: ["node:*"],
+    define,
     sourcemap: true,
   }),
 ]);

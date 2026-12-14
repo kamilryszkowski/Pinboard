@@ -3,6 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ActorType, CommentStatus } from "../shared/types.js";
+import { PINBOARD_VERSION } from "../shared/version.js";
 import { isLoopbackHost, type PinboardConfig } from "./config.js";
 import { computeDisplaySize, PinboardDB } from "./db.js";
 import { EventHub } from "./events.js";
@@ -67,8 +68,49 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
+}
+
+function safeDecode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new HttpError(400, "Malformed URL encoding");
+  }
+}
+
+function isWithinDir(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(candidatePath));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function streamFile(res: ServerResponse, filePath: string, headers: Record<string, string | number>): void {
+  const stream = fs.createReadStream(filePath);
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: "Failed to read file" });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+  res.writeHead(200, headers);
+  stream.pipe(res);
+}
+
+function assertFiniteOptional(value: unknown, field: string): void {
+  if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new HttpError(400, `Field "${field}" must be a finite number`);
+  }
+}
+
+function extractActorFromHeaders(req: IncomingMessage): { actor?: string; actorType?: ActorType } {
+  const rawActor = req.headers["x-pinboard-actor"];
+  const rawType = req.headers["x-pinboard-actor-type"];
+  const actor = typeof rawActor === "string" && rawActor.trim() ? rawActor.trim() : undefined;
+  const actorType = rawType === "human" || rawType === "ai" ? rawType : undefined;
+  return { actor, actorType };
 }
 
 function resolveWebDistDir(): string {
@@ -227,7 +269,15 @@ async function handleRequest(
   }
 
   const method = (req.method || "GET").toUpperCase();
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const rawReqUrl = req.url || "/";
+  // Prevent protocol-relative request URLs (e.g. //evil.example/foo) from overriding the origin in `new URL`
+  const safeReqUrl = rawReqUrl.startsWith("/") ? `/${rawReqUrl.replace(/^\/+/, "")}` : "/";
+  let url: URL;
+  try {
+    url = new URL(safeReqUrl, `http://${req.headers.host || "localhost"}`);
+  } catch {
+    throw new HttpError(400, "Malformed request URL");
+  }
   const pathname = url.pathname;
 
   // Restrict CORS strictly to localhost origins; block cross-origin browser access from external sites
@@ -253,7 +303,7 @@ async function handleRequest(
     sendJson(res, 200, {
       ok: true,
       name: "pinboard",
-      version: "0.1.0",
+      version: PINBOARD_VERSION,
       pid: process.pid,
       port: config.port,
       homeDir: config.homeDir,
@@ -329,7 +379,7 @@ async function handleRequest(
 
   const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
   if (projectMatch) {
-    const idOrSlug = decodeURIComponent(projectMatch[1]);
+    const idOrSlug = safeDecode(projectMatch[1]);
     if (method === "GET") {
       const project = db.getProject(idOrSlug);
       if (!project) throw new HttpError(404, "Project not found");
@@ -351,7 +401,8 @@ async function handleRequest(
       return;
     }
     if (method === "DELETE") {
-      const ok = db.deleteProject(idOrSlug);
+      const { actor, actorType } = extractActorFromHeaders(req);
+      const ok = db.deleteProject(idOrSlug, actor, actorType);
       if (!ok) throw new HttpError(404, "Project not found");
       events.broadcast({ type: "workspace:changed" });
       sendJson(res, 200, { ok: true });
@@ -362,7 +413,7 @@ async function handleRequest(
   // ---------- Pages under Project ----------
   const projectPagesMatch = pathname.match(/^\/api\/projects\/([^/]+)\/pages$/);
   if (projectPagesMatch) {
-    const idOrSlug = decodeURIComponent(projectPagesMatch[1]);
+    const idOrSlug = safeDecode(projectPagesMatch[1]);
     const project = db.getProject(idOrSlug);
     if (!project) throw new HttpError(404, `Project not found: ${idOrSlug}`);
 
@@ -419,7 +470,7 @@ async function handleRequest(
   // ---------- Page Detail / Update / Delete / Auto-layout ----------
   const pageMatch = pathname.match(/^\/api\/pages\/([^/]+)$/);
   if (pageMatch) {
-    const pageId = decodeURIComponent(pageMatch[1]);
+    const pageId = safeDecode(pageMatch[1]);
     if (method === "GET") {
       const detail = db.getPageDetail(pageId);
       if (!detail) throw new HttpError(404, "Page not found");
@@ -442,7 +493,8 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getPageById(pageId);
-      const ok = db.deletePage(pageId);
+      const { actor, actorType } = extractActorFromHeaders(req);
+      const ok = db.deletePage(pageId, actor, actorType);
       if (!ok) throw new HttpError(404, "Page not found");
       events.broadcast({ type: "workspace:changed", projectId: existing?.projectId });
       sendJson(res, 200, { ok: true });
@@ -452,7 +504,7 @@ async function handleRequest(
 
   const autoLayoutMatch = pathname.match(/^\/api\/pages\/([^/]+)\/auto-layout$/);
   if (autoLayoutMatch && method === "POST") {
-    const pageId = decodeURIComponent(autoLayoutMatch[1]);
+    const pageId = safeDecode(autoLayoutMatch[1]);
     const page = db.getPageById(pageId);
     if (!page) throw new HttpError(404, "Page not found");
     const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
@@ -465,7 +517,7 @@ async function handleRequest(
   // ---------- Sections ----------
   const pageSectionsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/sections$/);
   if (pageSectionsMatch) {
-    const pageId = decodeURIComponent(pageSectionsMatch[1]);
+    const pageId = safeDecode(pageSectionsMatch[1]);
     const page = db.getPageById(pageId);
     if (!page) throw new HttpError(404, "Page not found");
 
@@ -487,6 +539,10 @@ async function handleRequest(
         actorType?: ActorType;
       }>(req);
       if (!body.title) throw new HttpError(400, "Section title is required");
+      assertFiniteOptional(body.x, "x");
+      assertFiniteOptional(body.y, "y");
+      assertFiniteOptional(body.width, "width");
+      assertFiniteOptional(body.height, "height");
       const section = db.ensureSection({
         pageId,
         title: body.title,
@@ -508,7 +564,7 @@ async function handleRequest(
 
   const sectionMatch = pathname.match(/^\/api\/sections\/([^/]+)$/);
   if (sectionMatch) {
-    const sectionId = decodeURIComponent(sectionMatch[1]);
+    const sectionId = safeDecode(sectionMatch[1]);
     if (method === "PATCH") {
       const body = await readJsonBody<{
         title?: string;
@@ -522,6 +578,14 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
+      assertFiniteOptional(body.x, "x");
+      assertFiniteOptional(body.y, "y");
+      assertFiniteOptional(body.width, "width");
+      assertFiniteOptional(body.height, "height");
+      if (body.moveChildrenBy) {
+        assertFiniteOptional(body.moveChildrenBy.dx, "moveChildrenBy.dx");
+        assertFiniteOptional(body.moveChildrenBy.dy, "moveChildrenBy.dy");
+      }
       const section = db.updateSection(sectionId, body);
       if (!section) throw new HttpError(404, "Section not found");
       events.broadcast({ type: "page:changed", pageId: section.pageId });
@@ -530,7 +594,8 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getSection(sectionId);
-      const ok = db.deleteSection(sectionId);
+      const { actor, actorType } = extractActorFromHeaders(req);
+      const ok = db.deleteSection(sectionId, actor, actorType);
       if (!ok) throw new HttpError(404, "Section not found");
       events.broadcast({ type: "page:changed", pageId: existing?.pageId });
       sendJson(res, 200, { ok: true });
@@ -541,7 +606,7 @@ async function handleRequest(
   // ---------- Items: Upload image & Note ----------
   const uploadMatch = pathname.match(/^\/api\/pages\/([^/]+)\/items\/upload$/);
   if (uploadMatch && method === "POST") {
-    const pageId = decodeURIComponent(uploadMatch[1]);
+    const pageId = safeDecode(uploadMatch[1]);
     const page = db.getPageById(pageId);
     if (!page) throw new HttpError(404, "Page not found");
 
@@ -572,6 +637,17 @@ async function handleRequest(
     }>(req);
 
     if (!body.dataBase64) throw new HttpError(400, "dataBase64 is required");
+    assertFiniteOptional(body.x, "x");
+    assertFiniteOptional(body.y, "y");
+    assertFiniteOptional(body.width, "width");
+    assertFiniteOptional(body.height, "height");
+    if (body.replaceItemId) {
+      const target = db.getItem(body.replaceItemId);
+      if (!target) throw new HttpError(404, "Target item for replacement not found");
+      if (target.pageId !== pageId) {
+        throw new HttpError(400, "Target item does not belong to this page");
+      }
+    }
     const cleanedB64 = body.dataBase64.replace(/^data:[^;]+;base64,/, "");
     const buffer = Buffer.from(cleanedB64, "base64");
     if (buffer.length === 0) throw new HttpError(400, "Empty file data");
@@ -659,7 +735,7 @@ async function handleRequest(
 
   const noteMatch = pathname.match(/^\/api\/pages\/([^/]+)\/items\/note$/);
   if (noteMatch && method === "POST") {
-    const pageId = decodeURIComponent(noteMatch[1]);
+    const pageId = safeDecode(noteMatch[1]);
     const page = db.getPageById(pageId);
     if (!page) throw new HttpError(404, "Page not found");
 
@@ -679,6 +755,10 @@ async function handleRequest(
     }>(req);
 
     if (!body.title && !body.body) throw new HttpError(400, "Note title or body is required");
+    assertFiniteOptional(body.x, "x");
+    assertFiniteOptional(body.y, "y");
+    assertFiniteOptional(body.width, "width");
+    assertFiniteOptional(body.height, "height");
 
     let sectionId = body.sectionId ?? null;
     if (!sectionId && body.sectionTitle) {
@@ -727,7 +807,7 @@ async function handleRequest(
 
   const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
   if (itemMatch) {
-    const itemId = decodeURIComponent(itemMatch[1]);
+    const itemId = safeDecode(itemMatch[1]);
     if (method === "PATCH") {
       const body = await readJsonBody<{
         title?: string;
@@ -745,6 +825,10 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
+      assertFiniteOptional(body.x, "x");
+      assertFiniteOptional(body.y, "y");
+      assertFiniteOptional(body.width, "width");
+      assertFiniteOptional(body.height, "height");
       const item = db.updateItem(itemId, body);
       if (!item) throw new HttpError(404, "Item not found");
       events.broadcast({ type: "page:changed", pageId: item.pageId });
@@ -753,7 +837,8 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getItem(itemId);
-      const ok = db.deleteItem(itemId);
+      const { actor, actorType } = extractActorFromHeaders(req);
+      const ok = db.deleteItem(itemId, actor, actorType);
       if (!ok) throw new HttpError(404, "Item not found");
       events.broadcast({ type: "page:changed", pageId: existing?.pageId });
       sendJson(res, 200, { ok: true });
@@ -778,7 +863,7 @@ async function handleRequest(
 
   const pageCommentsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/comments$/);
   if (pageCommentsMatch) {
-    const pageId = decodeURIComponent(pageCommentsMatch[1]);
+    const pageId = safeDecode(pageCommentsMatch[1]);
     const page = db.getPageById(pageId);
     if (!page) throw new HttpError(404, "Page not found");
 
@@ -806,8 +891,8 @@ async function handleRequest(
       if (!trimmedBody && rawAttachments.length === 0) {
         throw new HttpError(400, "Comment body or at least one image attachment is required");
       }
-      if (typeof body.x !== "number" || typeof body.y !== "number") {
-        throw new HttpError(400, "Numeric x and y coordinates are required");
+      if (typeof body.x !== "number" || !Number.isFinite(body.x) || typeof body.y !== "number" || !Number.isFinite(body.y)) {
+        throw new HttpError(400, "Finite numeric x and y coordinates are required");
       }
 
       const savedAttachments = parseAndSaveAttachments(db, rawAttachments);
@@ -831,7 +916,7 @@ async function handleRequest(
 
   const commentMatch = pathname.match(/^\/api\/comments\/([^/]+)$/);
   if (commentMatch) {
-    const commentId = decodeURIComponent(commentMatch[1]);
+    const commentId = safeDecode(commentMatch[1]);
     if (method === "GET") {
       const comment = db.getComment(commentId);
       if (!comment) throw new HttpError(404, "Comment not found");
@@ -847,6 +932,8 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
+      assertFiniteOptional(body.x, "x");
+      assertFiniteOptional(body.y, "y");
       const comment = db.updateComment(commentId, body);
       if (!comment) throw new HttpError(404, "Comment not found");
       events.broadcast({ type: "comment:changed", pageId: comment.pageId });
@@ -855,7 +942,8 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getComment(commentId);
-      const ok = db.deleteComment(commentId);
+      const { actor, actorType } = extractActorFromHeaders(req);
+      const ok = db.deleteComment(commentId, actor, actorType);
       if (!ok) throw new HttpError(404, "Comment not found");
       events.broadcast({ type: "comment:changed", pageId: existing?.pageId });
       sendJson(res, 200, { ok: true });
@@ -865,7 +953,7 @@ async function handleRequest(
 
   const commentRepliesMatch = pathname.match(/^\/api\/comments\/([^/]+)\/replies$/);
   if (commentRepliesMatch && method === "POST") {
-    const commentId = decodeURIComponent(commentRepliesMatch[1]);
+    const commentId = safeDecode(commentRepliesMatch[1]);
     const body = await readJsonBody<{
       body?: string;
       attachments?: Array<{ dataBase64: string; filename?: string }>;
@@ -896,7 +984,7 @@ async function handleRequest(
 
   const replyMatch = pathname.match(/^\/api\/replies\/([^/]+)$/);
   if (replyMatch) {
-    const replyId = decodeURIComponent(replyMatch[1]);
+    const replyId = safeDecode(replyMatch[1]);
     if (method === "PATCH") {
       const body = await readJsonBody<{ body?: string; actor?: string; actorType?: ActorType }>(req);
       if (!body.body || !body.body.trim()) throw new HttpError(400, "Reply body is required");
@@ -911,7 +999,8 @@ async function handleRequest(
       return;
     }
     if (method === "DELETE") {
-      const comment = db.deleteReply(replyId);
+      const { actor, actorType } = extractActorFromHeaders(req);
+      const comment = db.deleteReply(replyId, actor, actorType);
       if (!comment) throw new HttpError(404, "Reply not found");
       events.broadcast({ type: "comment:changed", pageId: comment.pageId });
       sendJson(res, 200, { comment });
@@ -923,7 +1012,8 @@ async function handleRequest(
   if (method === "GET" && pathname === "/api/history") {
     const projectId = url.searchParams.get("projectId") || undefined;
     const pageId = url.searchParams.get("pageId") || undefined;
-    const limit = Number(url.searchParams.get("limit") || 100);
+    const rawLimit = Number(url.searchParams.get("limit") || 100);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
     const eventsList = db.listHistory({ projectId, pageId, limit });
     sendJson(res, 200, { events: eventsList });
     return;
@@ -931,24 +1021,31 @@ async function handleRequest(
 
   // ---------- Uploaded Media Assets ----------
   if (method === "GET" && pathname.startsWith("/media/")) {
-    const filename = path.basename(decodeURIComponent(pathname.slice("/media/".length)));
+    const rawName = safeDecode(pathname.slice("/media/".length));
+    const filename = path.basename(rawName);
+    if (!filename || filename === "." || filename === "..") {
+      throw new HttpError(404, "Asset not found");
+    }
     const filePath = path.join(config.assetsDir, filename);
-    if (!filePath.startsWith(config.assetsDir) || !fs.existsSync(filePath)) {
+    if (!isWithinDir(config.assetsDir, filePath) || !fs.existsSync(filePath)) {
+      throw new HttpError(404, "Asset not found");
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
       throw new HttpError(404, "Asset not found");
     }
     const { mimeType } = inferMimeAndExt(filename);
-    const stat = fs.statSync(filePath);
     const headers: Record<string, string | number> = {
       "Content-Type": mimeType,
       "Content-Length": stat.size,
       "Cache-Control": "public, max-age=31536000, immutable",
       "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
     };
     if (mimeType === "image/svg+xml") {
       headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     }
-    res.writeHead(200, headers);
-    fs.createReadStream(filePath).pipe(res);
+    streamFile(res, filePath, headers);
     return;
   }
 
@@ -956,23 +1053,32 @@ async function handleRequest(
   if (method === "GET" && !pathname.startsWith("/api/")) {
     const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     const candidate = path.resolve(webDistDir, relPath);
-    if (candidate.startsWith(webDistDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    if (isWithinDir(webDistDir, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
       const ext = path.extname(candidate).toLowerCase();
-      res.writeHead(200, {
+      const headers: Record<string, string | number> = {
         "Content-Type": STATIC_MIME[ext] || "application/octet-stream",
         "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
-      });
-      fs.createReadStream(candidate).pipe(res);
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (ext === ".html") {
+        headers["X-Frame-Options"] = "SAMEORIGIN";
+        headers["Content-Security-Policy"] = "frame-ancestors 'self'";
+        headers["Referrer-Policy"] = "no-referrer";
+      }
+      streamFile(res, candidate, headers);
       return;
     }
 
     const indexPath = path.join(webDistDir, "index.html");
-    if (fs.existsSync(indexPath)) {
-      res.writeHead(200, {
+    if (fs.existsSync(indexPath) && fs.statSync(indexPath).isFile()) {
+      streamFile(res, indexPath, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "SAMEORIGIN",
+        "Content-Security-Policy": "frame-ancestors 'self'",
+        "Referrer-Policy": "no-referrer",
       });
-      fs.createReadStream(indexPath).pipe(res);
       return;
     }
 

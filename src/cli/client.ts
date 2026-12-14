@@ -82,6 +82,12 @@ export async function ensureServerRunning(config = getConfig()): Promise<{
       PINBOARD_HOST: config.host,
     },
   });
+  let earlyExitCode: number | null = null;
+  let earlyExitSignal: NodeJS.Signals | null = null;
+  child.once("exit", (code, signal) => {
+    earlyExitCode = code;
+    earlyExitSignal = signal;
+  });
   child.unref();
   fs.closeSync(logFd);
 
@@ -91,6 +97,11 @@ export async function ensureServerRunning(config = getConfig()): Promise<{
     if (health) {
       assertMatchingInstance(health, config);
       return { health, started: true, url: getBaseUrl(config) };
+    }
+    if (earlyExitCode !== null || earlyExitSignal !== null) {
+      throw new Error(
+        `Pinboard server exited immediately on ${getBaseUrl(config)} (code=${earlyExitCode ?? earlyExitSignal}). Port ${config.port} may already be in use. Check logs at ${config.logFile}`
+      );
     }
     await new Promise((r) => setTimeout(r, 120));
   }
@@ -105,23 +116,23 @@ export async function stopServer(config = getConfig()): Promise<{ stopped: boole
   if (health) {
     assertMatchingInstance(health, config);
   }
-  let pid = health?.pid;
+  const pid = health?.pid;
 
-  if (!pid && fs.existsSync(config.pidFile)) {
-    try {
-      const state = JSON.parse(fs.readFileSync(config.pidFile, "utf8")) as {
-        pid?: number;
-        homeDir?: string;
-      };
-      if (!state.homeDir || path.resolve(state.homeDir) === path.resolve(config.homeDir)) {
-        pid = state.pid;
+  if (!pid) {
+    // Server is not responding on this port — clean up stale pidFile if it belongs to this homeDir
+    // without risking signaling a recycled PID belonging to an unrelated process.
+    if (fs.existsSync(config.pidFile)) {
+      try {
+        const state = JSON.parse(fs.readFileSync(config.pidFile, "utf8")) as { homeDir?: string };
+        if (!state.homeDir || path.resolve(state.homeDir) === path.resolve(config.homeDir)) {
+          fs.unlinkSync(config.pidFile);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
+    return { stopped: false };
   }
-
-  if (!pid) return { stopped: false };
 
   try {
     process.kill(pid, "SIGTERM");
@@ -151,12 +162,16 @@ export async function apiRequest<T>(
 ): Promise<T> {
   await ensureServerRunning(config);
   const url = `${getBaseUrl(config)}${endpoint}`;
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (init?.headers) {
+    Object.assign(headers, init.headers);
+  }
   const res = await fetch(url, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
+    headers,
   });
 
   const text = await res.text();

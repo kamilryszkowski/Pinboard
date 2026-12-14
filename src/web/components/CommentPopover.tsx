@@ -110,6 +110,9 @@ function extractClipboardImageFiles(e: React.ClipboardEvent): File[] {
   return files;
 }
 
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const MOD_KEY = IS_MAC ? "⌘" : "Ctrl";
+
 function formatTime(iso: string): string {
   try {
     const d = new Date(iso);
@@ -163,9 +166,11 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
 
   if (!draftPin && !activeComment) return null;
 
-  const anchor = draftPin
-    ? { x: draftPin.screenX, y: draftPin.screenY }
-    : anchorScreen || { x: window.innerWidth / 2, y: 180 };
+  const anchor = anchorScreen
+    ? anchorScreen
+    : draftPin
+      ? { x: draftPin.screenX, y: draftPin.screenY }
+      : { x: window.innerWidth / 2, y: 180 };
 
   const stageRect = document.querySelector(".canvas-stage")?.getBoundingClientRect();
   const minLeft = (stageRect ? stageRect.left : 0) + 14;
@@ -268,6 +273,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
       setBusy(true);
       try {
         await onCreateComment(draftPin, draftBody.trim(), draftPin.attachments);
+      } catch (err) {
+        onError?.(err instanceof Error ? err.message : "Failed to post comment");
       } finally {
         setBusy(false);
       }
@@ -321,6 +328,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
                 className="icon-btn danger"
                 onClick={() => onDiscardDraft(draftPin.id)}
                 title="Discard draft"
+                aria-label="Discard draft"
               >
                 <Trash2 size={14} />
               </button>
@@ -329,6 +337,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
               className="icon-btn"
               onClick={onClose}
               title={hasContent ? "Minimize pending draft" : "Close"}
+              aria-label={hasContent ? "Minimize pending draft" : "Close"}
             >
               <X size={15} />
             </button>
@@ -370,11 +379,12 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
                 type="button"
                 className="icon-btn"
                 title="Attach image (or paste / drop)"
+                aria-label="Attach image"
                 onClick={() => fileInputRef.current?.click()}
               >
                 <ImagePlus size={14} />
               </button>
-              <span>⌘ + Enter to post</span>
+              <span>{MOD_KEY} + Enter to post</span>
             </div>
             <button className="btn primary" disabled={busy || !hasContent} onClick={() => void submit()}>
               <Send size={12} /> Post
@@ -395,6 +405,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
       await onReply(activeComment.id, text.trim(), replyAttachments);
       setText("");
       setReplyAttachments([]);
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : "Failed to post reply");
     } finally {
       setBusy(false);
     }
@@ -407,6 +419,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     try {
       await onUpdateComment(activeComment.id, { body: trimmed });
       setEditing(false);
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : "Failed to update comment");
     } finally {
       setBusy(false);
     }
@@ -474,6 +488,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           <button
             className="icon-btn"
             title={activeComment.status === "resolved" ? "Reopen thread" : "Resolve thread"}
+            aria-label={activeComment.status === "resolved" ? "Reopen thread" : "Resolve thread"}
             onClick={() =>
               void onUpdateComment(activeComment.id, {
                 status: activeComment.status === "resolved" ? "open" : "resolved",
@@ -485,6 +500,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           <button
             className="icon-btn"
             title="Edit comment"
+            aria-label="Edit comment"
             onClick={() => {
               setEditText(activeComment.body);
               setEditing((v) => !v);
@@ -495,11 +511,12 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           <button
             className="icon-btn danger"
             title="Delete comment"
+            aria-label="Delete comment"
             onClick={() => void onDeleteComment(activeComment.id)}
           >
             <Trash2 size={14} />
           </button>
-          <button className="icon-btn" title="Close" onClick={onClose}>
+          <button className="icon-btn" title="Close" aria-label="Close" onClick={onClose}>
             <X size={15} />
           </button>
         </div>
@@ -549,6 +566,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
                 <button
                   className="mini-icon-btn"
                   title="Delete reply"
+                  aria-label="Delete reply"
                   onClick={() => void onDeleteReply(rep.id)}
                 >
                   <Trash2 size={11} />
@@ -594,11 +612,12 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
               type="button"
               className="icon-btn"
               title="Attach image (or paste / drop)"
+              aria-label="Attach image"
               onClick={() => fileInputRef.current?.click()}
             >
               <ImagePlus size={14} />
             </button>
-            <span>⌘ + Enter to reply</span>
+            <span>{MOD_KEY} + Enter to reply</span>
           </div>
           <button
             className="btn primary"
