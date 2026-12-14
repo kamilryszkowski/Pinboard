@@ -6,9 +6,9 @@ Reviewing an agent's UI change usually means pasting screenshots into chat and r
 
 **100% local:** all data stays in `~/.pinboard/`, the server binds strictly to `127.0.0.1`, with no cloud account, no telemetry, and no rate limits. Built for **Antigravity**, **Codex**, **Claude Code**, and any CLI-capable agent.
 
-![Pinboard live loop: coding agent uploads v1, human drops a pinned comment on the canvas, agent reads the pin coordinates via CLI, edits code, opens v2 side-by-side live over SSE, and resolves the thread](docs/images/demo.gif)
+![Pinboard live loop: coding agent uploads v1, human drops a pinned comment on the canvas, agent reads the pin coordinates, edits code, opens v2 side-by-side live over SSE, and resolves the thread](docs/images/demo.gif)
 
-*Live loop recorded on a sample mobile app (`acme-mobile`): terminal on the left, Pinboard at `localhost:4789` on the right.*
+*Live loop recorded on a sample mobile app (`acme-mobile`): AI coding agent on the left, Pinboard at `localhost:4789` on the right.*
 
 ## Quick Start
 
