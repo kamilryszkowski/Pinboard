@@ -10,7 +10,7 @@ Reviewing an agent's UI change usually means pasting screenshots into chat and r
 
 *Live loop recorded on a sample mobile app (`acme-mobile`): terminal on the left, Pinboard at `localhost:4789` on the right.*
 
-## Try It in One Prompt
+## Quick Start
 
 Paste this into your AI coding agent inside any UI project (requires Node.js `>= 24` and `pnpm`):
 
@@ -64,7 +64,7 @@ Set up Pinboard locally if `pinboard` isn't installed yet: clone https://github.
 
 ---
 
-## Quick Start
+## Manual Installation
 
 Requires **Node.js `>= 24.0.0`** (uses built-in `node:sqlite` — no native compilation) and **pnpm**. Works on macOS and Linux (Windows works via Node/npm; the global symlink helper targets POSIX `~/.local/bin`).
 
