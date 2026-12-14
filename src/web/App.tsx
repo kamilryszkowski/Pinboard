@@ -923,7 +923,7 @@ export const App: React.FC = () => {
                     ? `${compareMode ? "Hide" : "Show"} side-by-side revisions (Shift+C)`
                     : "No cards with multiple revisions yet"
                 }
-                aria-label="Toggle side-by-side revisions"
+                aria-label="Side by side"
                 disabled={isNavigating || multiRevCount === 0}
                 onClick={() => setCompareMode((v) => !v)}
               >

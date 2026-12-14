@@ -311,18 +311,13 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
         />
 
         <div className="pop-head">
-          <div style={{ minWidth: 0 }}>
+          <div className="pop-head-title">
             <div className="pop-title">
               {hasContent ? "Pending draft" : "New pin"}{" "}
               {targetItem ? `· ${targetItem.title}` : "· Canvas"}
             </div>
-            <div className="pop-coords">
-              {targetItem
-                ? `${draftPin.x.toFixed(1)}%, ${draftPin.y.toFixed(1)}%`
-                : `canvas (${Math.round(draftPin.x)}, ${Math.round(draftPin.y)})`}
-            </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
             {hasContent && (
               <button
                 className="icon-btn danger"
@@ -457,34 +452,28 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
       />
 
       <div className="pop-head">
-        <div style={{ minWidth: 0 }}>
-          <div className="pop-title">
+        <div className="pop-head-title">
+          <div className="pop-title" title={`#${activeComment.number} · ${activeComment.itemTitle || "Canvas"}`}>
             #{activeComment.number} · {activeComment.itemTitle || "Canvas"}
           </div>
-          <div className="pop-coords">
-            {(() => {
-              const targetItem = activeComment.itemId
-                ? items.find((i) => i.id === activeComment.itemId)
-                : null;
-              const rev =
-                targetItem && targetItem.revisions.length > 1
-                  ? targetItem.revisions.find((r) => r.id === activeComment.revisionId) ||
-                    targetItem.revisions[0]
-                  : null;
-              const revPrefix = rev
-                ? `${rev.id === targetItem!.revisions[targetItem!.revisions.length - 1]?.id ? `Latest (v${rev.version})` : `v${rev.version}`} · `
-                : "";
-              return activeComment.itemId
-                ? `${revPrefix}${activeComment.x}%, ${activeComment.y}%${
-                    activeComment.pixelX != null
-                      ? ` (${activeComment.pixelX}×${activeComment.pixelY}px)`
-                      : ""
-                  }`
-                : `canvas (${Math.round(activeComment.x)}, ${Math.round(activeComment.y)})`;
-            })()}
-          </div>
+          {(() => {
+            const targetItem = activeComment.itemId
+              ? items.find((i) => i.id === activeComment.itemId)
+              : null;
+            if (!targetItem || targetItem.revisions.length <= 1) return null;
+            const rev =
+              targetItem.revisions.find((r) => r.id === activeComment.revisionId) ||
+              targetItem.revisions[0];
+            if (!rev) return null;
+            const isLatest = rev.id === targetItem.revisions[targetItem.revisions.length - 1]?.id;
+            return (
+              <span className={`rev-chip ${isLatest ? "latest" : "previous"}`}>
+                v{rev.version}
+              </span>
+            );
+          })()}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
           <button
             className="icon-btn"
             title={activeComment.status === "resolved" ? "Reopen thread" : "Resolve thread"}
