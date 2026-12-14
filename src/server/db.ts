@@ -43,10 +43,14 @@ export function computeDisplaySize(naturalWidth: number, naturalHeight: number, 
 } {
   const nw = Math.max(1, naturalWidth || 800);
   const nh = Math.max(1, naturalHeight || 600);
-  const scale = Math.min(1, maxWidth / nw, maxHeight / nh);
+  let scale = Math.min(1, maxWidth / nw, maxHeight / nh);
+  // Scale tiny icons uniformly while strictly preserving natural aspect ratio
+  if (nw * scale < 180 && nh * scale < 120) {
+    scale = Math.max(scale, Math.min(180 / nw, 120 / nh));
+  }
   return {
-    width: Math.max(180, Math.round(nw * scale)),
-    height: Math.max(120, Math.round(nh * scale)),
+    width: Math.max(1, Math.round(nw * scale)),
+    height: Math.max(1, Math.round(nh * scale)),
   };
 }
 
@@ -595,6 +599,12 @@ export class PinboardDB {
   }): Page {
     const pages = this.listPages(input.projectId);
     const parentId = input.parentId ?? null;
+    if (parentId) {
+      const parent = pages.find((p) => p.id === parentId);
+      if (!parent) {
+        throw new Error(`Parent page ${parentId} does not belong to project ${input.projectId}`);
+      }
+    }
     const rawSlug = (input.slug || input.title).replace(/\//g, "-");
     const slug = slugify(rawSlug);
     const existing = pages.find((p) => (p.parentId ?? null) === parentId && p.slug === slug);
@@ -655,6 +665,26 @@ export class PinboardDB {
     const title = patch.title !== undefined ? patch.title.trim() : existing.title;
     const description = patch.description !== undefined ? patch.description : existing.description;
     const parentId = patch.parentId !== undefined ? patch.parentId : existing.parentId;
+    if (parentId !== null && parentId !== existing.parentId) {
+      if (parentId === existing.id) {
+        throw new Error("A page cannot be its own parent");
+      }
+      const projectPages = this.listPages(existing.projectId);
+      const byId = new Map(projectPages.map((p) => [p.id, p]));
+      const targetParent = byId.get(parentId);
+      if (!targetParent) {
+        throw new Error(`Parent page ${parentId} does not belong to project ${existing.projectId}`);
+      }
+      let cur: Page | undefined = targetParent;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur.id)) {
+        if (cur.id === existing.id) {
+          throw new Error("Circular page hierarchy is not allowed");
+        }
+        seen.add(cur.id);
+        cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+      }
+    }
     const ts = nowIso();
 
     this.db
@@ -995,6 +1025,12 @@ export class PinboardDB {
   }): { item: CanvasItem; revision: ItemRevision; created: boolean; deduped?: boolean } {
     const page = this.getPageById(input.pageId);
     if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    if (input.sectionId) {
+      const sec = this.getSection(input.sectionId);
+      if (!sec || sec.pageId !== input.pageId) {
+        throw new Error(`Section ${input.sectionId} does not belong to page ${input.pageId}`);
+      }
+    }
 
     const actor = input.actor || "AI";
     const actorType: ActorType = input.actorType || "ai";
@@ -1093,7 +1129,7 @@ export class PinboardDB {
         );
 
       const aspect = input.naturalHeight / Math.max(1, input.naturalWidth);
-      const newHeight = Math.max(120, Math.round(existing.width * aspect));
+      const newHeight = Math.max(1, Math.round(existing.width * aspect));
 
       this.db
         .prepare(
@@ -1230,6 +1266,12 @@ export class PinboardDB {
   }): CanvasItem {
     const page = this.getPageById(input.pageId);
     if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    if (input.sectionId) {
+      const sec = this.getSection(input.sectionId);
+      if (!sec || sec.pageId !== input.pageId) {
+        throw new Error(`Section ${input.sectionId} does not belong to page ${input.pageId}`);
+      }
+    }
 
     const ts = nowIso();
     if (input.slotKey) {
@@ -1313,13 +1355,22 @@ export class PinboardDB {
     const sourcePath = patch.sourcePath !== undefined ? patch.sourcePath : existing.sourcePath;
     const badge = patch.badge !== undefined ? patch.badge : existing.badge;
     const sectionId = patch.sectionId !== undefined ? patch.sectionId : existing.sectionId;
+    if (sectionId && sectionId !== existing.sectionId) {
+      const sec = this.getSection(sectionId);
+      if (!sec || sec.pageId !== existing.pageId) {
+        throw new Error(`Section ${sectionId} does not belong to page ${existing.pageId}`);
+      }
+    }
     const x = patch.x !== undefined ? patch.x : existing.x;
     const y = patch.y !== undefined ? patch.y : existing.y;
-    const width = patch.width !== undefined ? Math.max(120, patch.width) : existing.width;
+    const width = patch.width !== undefined ? Math.max(1, patch.width) : existing.width;
     const currentRevisionId =
       patch.currentRevisionId !== undefined ? patch.currentRevisionId : existing.currentRevisionId;
+    if (currentRevisionId && !existing.revisions.some((r) => r.id === currentRevisionId)) {
+      throw new Error(`Revision ${currentRevisionId} does not belong to item ${existing.id}`);
+    }
 
-    let height = patch.height !== undefined ? Math.max(80, patch.height) : existing.height;
+    let height = patch.height !== undefined ? Math.max(1, patch.height) : existing.height;
     // Recompute card height when switching revisions so aspect ratio stays 1:1 with the displayed revision!
     if (
       patch.height === undefined &&
@@ -1328,7 +1379,7 @@ export class PinboardDB {
     ) {
       const targetRev = existing.revisions.find((r) => r.id === patch.currentRevisionId);
       if (targetRev && targetRev.naturalWidth > 0 && targetRev.naturalHeight > 0) {
-        height = Math.max(120, Math.round(width * (targetRev.naturalHeight / targetRev.naturalWidth)));
+        height = Math.max(1, Math.round(width * (targetRev.naturalHeight / targetRev.naturalWidth)));
       }
     }
     const noteBody = patch.noteBody !== undefined ? patch.noteBody : existing.noteBody;
@@ -1638,10 +1689,19 @@ export class PinboardDB {
     let itemTitle: string | null = null;
     if (input.itemId) {
       const item = this.getItem(input.itemId);
-      if (item) {
-        itemTitle = item.title;
-        if (!revisionId) revisionId = item.currentRevisionId;
+      if (!item || item.pageId !== input.pageId) {
+        throw new Error(`Item ${input.itemId} does not belong to page ${input.pageId}`);
       }
+      itemTitle = item.title;
+      if (revisionId) {
+        if (!item.revisions.some((r) => r.id === revisionId)) {
+          throw new Error(`Revision ${revisionId} does not belong to item ${input.itemId}`);
+        }
+      } else {
+        revisionId = item.currentRevisionId;
+      }
+    } else if (revisionId) {
+      throw new Error("revisionId cannot be set without an itemId");
     }
 
     const id = makeId("cmt");

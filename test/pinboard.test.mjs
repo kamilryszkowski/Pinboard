@@ -333,18 +333,29 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     const assetBytes = Buffer.from(await assetRes.arrayBuffer());
     assert.ok(assetBytes.length > 0);
 
-    // Block cross-origin browser requests from non-localhost origins
+    // Block cross-origin browser requests from external sites AND other localhost ports
     const evilRes = await fetch(`${baseUrl}/api/workspace`, {
       headers: { Origin: "https://evil.example" },
     });
     assert.equal(evilRes.status, 403);
 
-    // Allow localhost Vite dev origin
+    const otherLocalPortRes = await fetch(`${baseUrl}/api/workspace`, {
+      headers: { Origin: "http://localhost:3000" },
+    });
+    assert.equal(otherLocalPortRes.status, 403);
+
+    const otherLocalMediaRes = await fetch(`${baseUrl}${assetUrl}`, {
+      headers: { Origin: "http://localhost:3000" },
+    });
+    assert.equal(otherLocalMediaRes.status, 403);
+
+    // Allow Pinboard's own same-port loopback origin
+    const samePortOrigin = `http://localhost:${testPort}`;
     const localRes = await fetch(`${baseUrl}/api/workspace`, {
-      headers: { Origin: "http://localhost:5179" },
+      headers: { Origin: samePortOrigin },
     });
     assert.equal(localRes.status, 200);
-    assert.equal(localRes.headers.get("access-control-allow-origin"), "http://localhost:5179");
+    assert.equal(localRes.headers.get("access-control-allow-origin"), samePortOrigin);
   });
 
   it("isolates parallel git worktrees under one canonical project and prevents cross-canvas comment leaks", () => {
@@ -866,7 +877,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     });
     assert.equal(nanRes.status, 400);
 
-    // 7. Cross-page replaceItemId is rejected with 400
+    // 7. Cross-page replaceItemId, cross-page comment itemId, cross-page sectionId, and invalid revisionId are all rejected with 400
     const otherPageRes = await fetch(`${baseUrl}/api/resolve?project=acmeapp&page=pr-206-admin-panel`);
     const otherPage = await otherPageRes.json();
     const crossReplaceRes = await fetch(`${baseUrl}/api/pages/${otherPage.page.id}/items/upload`, {
@@ -879,6 +890,109 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       }),
     });
     assert.equal(crossReplaceRes.status, 400);
+
+    const crossCommentRes = await fetch(`${baseUrl}/api/pages/${otherPage.page.id}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        itemId: pageDetail.items[0].id,
+        x: 50,
+        y: 50,
+        body: "Should never link to another page's item",
+      }),
+    });
+    assert.equal(crossCommentRes.status, 400);
+
+    const crossRevisionRes = await fetch(`${baseUrl}/api/pages/${pageDetail.page.id}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        itemId: pageDetail.items[0].id,
+        revisionId: otherPage.items[0].revisions[0].id,
+        x: 50,
+        y: 50,
+        body: "Should reject revision from another item",
+      }),
+    });
+    assert.equal(crossRevisionRes.status, 400);
+
+    const crossSectionRes = await fetch(`${baseUrl}/api/pages/${otherPage.page.id}/items/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Bad section",
+        body: "Cross-page section",
+        sectionId: pageDetail.sections[0].id,
+      }),
+    });
+    assert.equal(crossSectionRes.status, 400);
+
+    // 8. CLI targeting errors must fail loudly instead of silently posting to the wrong board
+    const badUrlErr = runCliExpectFail(["comments", "list", "--url", "not-a-valid-url"]);
+    assert.ok(badUrlErr.includes("Invalid Pinboard URL"));
+
+    const unknownPathErr = runCliExpectFail(["comments", "list", "--url", `${baseUrl}/wrong/route`]);
+    assert.ok(unknownPathErr.includes("Unrecognized Pinboard URL"));
+
+    const missingValErr = runCliExpectFail(["comments", "add", "--page", "--body", "Missing page value"]);
+    assert.ok(missingValErr.includes("requires a value"));
+
+    const conflictErr = runCliExpectFail([
+      "comments",
+      "list",
+      "--project",
+      "other-proj",
+      "--url",
+      `${baseUrl}/p/acmeapp/vertical-group-layout`,
+    ]);
+    assert.ok(conflictErr.includes("Conflicting targets"));
+
+    const missingTargetPageErr = runCliExpectFail([
+      "comments",
+      "add",
+      "--project",
+      "AcmeApp",
+      "--page",
+      "nonexistent-board-for-comment",
+      "--body",
+      "Should not create a phantom board",
+    ]);
+    assert.ok(missingTargetPageErr.includes("Page not found"));
+
+    // 9. Wide panoramic images preserve exact aspect ratio (no vertical clamping to 120px!)
+    const wideSvg = path.join(tmpDir, "wide-banner.svg");
+    fs.writeFileSync(
+      wideSvg,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="200" viewBox="0 0 2000 200"><rect width="2000" height="200" fill="#2563EB"/></svg>`
+    );
+    const wideUp = runCli(
+      ["upload", wideSvg, "--project", "AcmeApp", "--page", "vertical-group-layout", "--slot", "wide-banner", "--json"],
+      { json: true }
+    );
+    assert.equal(wideUp.items[0].width, 720);
+    assert.equal(wideUp.items[0].height, 72);
+
+    // 10. Installer must refuse to delete unrelated files inside ~/.pinboard/install without --force
+    const protectedHome = path.join(tmpDir, "protected-install-home");
+    const foreignInstallDir = path.join(protectedHome, "install");
+    fs.mkdirSync(foreignInstallDir, { recursive: true });
+    fs.writeFileSync(path.join(foreignInstallDir, "my-notes.txt"), "important unrelated user data");
+
+    let refusedOverwrite = false;
+    try {
+      execFileSync(process.execPath, [path.join(repoRoot, "scripts", "install-skills.mjs")], {
+        env: { ...process.env, HOME: protectedHome, PINBOARD_HOME: protectedHome },
+        encoding: "utf8",
+      });
+    } catch {
+      refusedOverwrite = true;
+    }
+    assert.equal(refusedOverwrite, true, "Installer must refuse to overwrite non-Pinboard files in installRoot without --force");
+    assert.equal(
+      fs.readFileSync(path.join(foreignInstallDir, "my-notes.txt"), "utf8"),
+      "important unrelated user data",
+      "Unrelated files in installRoot must remain untouched"
+    );
   });
 
   it("stops the background server cleanly", () => {

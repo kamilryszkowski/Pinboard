@@ -16,10 +16,16 @@ export default defineConfig({
       "/api": {
         target: "http://127.0.0.1:4789",
         changeOrigin: true,
+        headers: {
+          origin: "http://127.0.0.1:4789",
+        },
       },
       "/media": {
         target: "http://127.0.0.1:4789",
         changeOrigin: true,
+        headers: {
+          origin: "http://127.0.0.1:4789",
+        },
       },
     },
   },

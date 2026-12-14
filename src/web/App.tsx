@@ -77,10 +77,13 @@ function getNaturalImageSize(dataUrl: string): Promise<{ width: number; height: 
 function computeClientDisplaySize(naturalWidth: number, naturalHeight: number, maxWidth = 720, maxHeight = 680) {
   const nw = Math.max(1, naturalWidth);
   const nh = Math.max(1, naturalHeight);
-  const scale = Math.min(1, maxWidth / nw, maxHeight / nh);
+  let scale = Math.min(1, maxWidth / nw, maxHeight / nh);
+  if (nw * scale < 180 && nh * scale < 120) {
+    scale = Math.max(scale, Math.min(180 / nw, 120 / nh));
+  }
   return {
-    width: Math.max(180, Math.round(nw * scale)),
-    height: Math.max(120, Math.round(nh * scale)),
+    width: Math.max(1, Math.round(nw * scale)),
+    height: Math.max(1, Math.round(nh * scale)),
   };
 }
 
@@ -250,9 +253,17 @@ export const App: React.FC = () => {
   const showResolvedPins = commentFilter !== "open";
   const prevPageIdRef = useRef<string | null>(null);
   const prevRevisionCountsRef = useRef<Map<string, number>>(new Map());
+  const pendingFocusRef = useRef<{ commentId?: string; itemId?: string } | null>(null);
 
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
+  const handleAnchorChange = useCallback((next: { x: number; y: number } | null) => {
+    setPopoverAnchor((prev) => {
+      if (prev === next) return prev;
+      if (prev && next && prev.x === next.x && prev.y === next.y) return prev;
+      return next;
+    });
+  }, []);
   const [draftPins, setDraftPins] = useState<DraftPin[]>([]);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
@@ -381,22 +392,27 @@ export const App: React.FC = () => {
   const navigateToPage = useCallback(
     async (project: Project, page: Page, pushHistory = true) => {
       const navSeq = navSeqRef.current + 1;
+      const previousPageId = activePageIdRef.current;
       selectedPageIdRef.current = page.id;
       setIsNavigating(true);
       setNoteModal(false);
-      if (pushHistory) {
-        const nextUrl = `/p/${encodeURIComponent(project.slug)}/${page.path
-          .split("/")
-          .map(encodeURIComponent)
-          .join("/")}`;
-        window.history.pushState(null, "", nextUrl);
-      }
       setActiveCommentId(null);
       clearAllDrafts();
       try {
-        await loadPage(page.id);
+        const loaded = await loadPage(page.id);
+        if (loaded && pushHistory && navSeqRef.current === navSeq) {
+          const nextUrl = `/p/${encodeURIComponent(project.slug)}/${page.path
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}`;
+          window.history.pushState(null, "", nextUrl);
+        }
       } catch (err) {
-        toast(err instanceof Error ? err.message : "Failed to load page");
+        if (navSeqRef.current === navSeq) {
+          // Restore active selection so failed navigation never leaves URL/selection/board out of sync
+          selectedPageIdRef.current = previousPageId;
+          toast(err instanceof Error ? err.message : "Failed to load page");
+        }
       } finally {
         if (navSeqRef.current === navSeq) {
           setIsNavigating(false);
@@ -422,20 +438,36 @@ export const App: React.FC = () => {
       const ws = await loadWorkspace();
       if (navSeq !== navSeqRef.current) return;
 
+      const hasExplicitRoute = Boolean(route.projectSlug || route.pageId);
       let detail: PageDetail | null = null;
-      try {
-        if (route.projectSlug) {
+      let routeError: string | null = null;
+      if (route.projectSlug) {
+        try {
           const res = await api.resolveDeepLink(route.projectSlug, route.pagePath);
           if ("page" in res && res.page) {
             detail = res as PageDetail;
+          } else {
+            routeError = `No pages found in project "${route.projectSlug}".`;
           }
-        } else if (route.pageId) {
-          detail = await api.getPageDetail(route.pageId);
+        } catch (err) {
+          routeError = err instanceof Error ? err.message : "Board not found";
         }
-      } catch {
-        detail = null;
+      } else if (route.pageId) {
+        try {
+          detail = await api.getPageDetail(route.pageId);
+        } catch (err) {
+          routeError = err instanceof Error ? err.message : "Page not found";
+        }
       }
       if (navSeq !== navSeqRef.current) return;
+
+      if (!detail && hasExplicitRoute) {
+        // Explicit deep-link or Back/Forward route failed: clear stale board so feedback can NEVER land on the wrong board!
+        setPageDetail(null);
+        setHistory([]);
+        setLoadError(routeError || "Board not found");
+        return;
+      }
 
       if (!detail) {
         for (const proj of ws.projects) {
@@ -455,27 +487,23 @@ export const App: React.FC = () => {
       if (detail) {
         if (navSeq !== navSeqRef.current) return;
         selectedPageIdRef.current = detail.page.id;
+        pendingFocusRef.current =
+          route.commentId || route.itemId
+            ? { commentId: route.commentId, itemId: route.itemId }
+            : null;
         setPageDetail(detail);
         document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
         const hist = await api.getHistory({ pageId: detail.page.id, limit: 80 });
         if (navSeq !== navSeqRef.current || selectedPageIdRef.current !== detail.page.id) return;
         setHistory(hist.events);
-
-        // Focus specific comment or item from query string
-        if (route.commentId) {
-          const target = detail.comments.find((c) => c.id === route.commentId);
-          if (target) {
-            setTimeout(() => canvasRef.current?.focusComment(target), 80);
-          }
-        } else if (route.itemId) {
-          const target = detail.items.find((i) => i.id === route.itemId);
-          if (target) {
-            setTimeout(() => canvasRef.current?.focusItem(target), 80);
-          }
-        }
+      } else {
+        setPageDetail(null);
+        setHistory([]);
       }
     } catch (err) {
       if (navSeq === navSeqRef.current) {
+        setPageDetail(null);
+        setHistory([]);
         setLoadError(err instanceof Error ? err.message : "Could not reach local Pinboard server");
       }
     } finally {
@@ -576,7 +604,37 @@ export const App: React.FC = () => {
       prevRevisionCountsRef.current = nextCounts;
       setCompareMode(false);
       setBeforeRevisionOverrides({});
-      setViewRevisionOverrides({});
+
+      const pending = pendingFocusRef.current;
+      pendingFocusRef.current = null;
+      const nextViewOverrides: Record<string, string> = {};
+
+      if (pending?.commentId) {
+        const target = pageDetail.comments.find((c) => c.id === pending.commentId);
+        if (target) {
+          if (target.status === "resolved") {
+            setCommentFilter("all");
+          }
+          if (target.itemId) {
+            const targetItem = pageDetail.items.find((i) => i.id === target.itemId);
+            if (targetItem && targetItem.revisions.length > 1) {
+              const targetRevId = target.revisionId || targetItem.revisions[0]?.id;
+              const latestRev = targetItem.revisions[targetItem.revisions.length - 1];
+              if (targetRevId && targetRevId !== latestRev?.id) {
+                nextViewOverrides[targetItem.id] = targetRevId;
+              }
+            }
+          }
+          setTimeout(() => canvasRef.current?.focusComment(target), 60);
+        }
+      } else if (pending?.itemId) {
+        const target = pageDetail.items.find((i) => i.id === pending.itemId);
+        if (target) {
+          setTimeout(() => canvasRef.current?.focusItem(target), 60);
+        }
+      }
+
+      setViewRevisionOverrides(nextViewOverrides);
       return;
     }
 
@@ -1111,7 +1169,7 @@ export const App: React.FC = () => {
                 }}
                 onDropFiles={(files, worldPos) => void handleUploadFiles(files, { worldPos })}
                 onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
-                onAnchorChange={(a) => setPopoverAnchor(a)}
+                onAnchorChange={handleAnchorChange}
               />
 
               {pageDetail.items.length === 0 && pageDetail.sections.length === 0 && (
@@ -1283,21 +1341,24 @@ export const App: React.FC = () => {
             onFilterChange={setCommentFilter}
             onSelectComment={(c) => {
               dismissActiveDraft();
-              if (c.itemId && c.revisionId) {
+              if (c.itemId) {
                 const targetItem = pageDetail.items.find((i) => i.id === c.itemId);
                 if (targetItem && targetItem.revisions.length > 1) {
+                  const targetRevId = c.revisionId || targetItem.revisions[0]?.id;
                   const latestRev = targetItem.revisions[targetItem.revisions.length - 1];
                   const shownAfterId = viewRevisionOverrides[targetItem.id] || latestRev?.id;
-                  if (compareMode) {
-                    if (c.revisionId !== shownAfterId) {
-                      setBeforeRevisionOverrides((prev) => ({ ...prev, [targetItem.id]: c.revisionId! }));
+                  if (targetRevId) {
+                    if (compareMode) {
+                      if (targetRevId !== shownAfterId) {
+                        setBeforeRevisionOverrides((prev) => ({ ...prev, [targetItem.id]: targetRevId }));
+                      }
+                    } else if (targetRevId !== shownAfterId) {
+                      setViewRevisionOverrides((prev) => ({ ...prev, [targetItem.id]: targetRevId }));
                     }
-                  } else if (c.revisionId !== shownAfterId) {
-                    setViewRevisionOverrides((prev) => ({ ...prev, [targetItem.id]: c.revisionId! }));
                   }
                 }
               }
-              setTimeout(() => canvasRef.current?.focusComment(c), 20);
+              setTimeout(() => canvasRef.current?.focusComment(c), 40);
             }}
             onToggleResolve={async (c) => {
               const targetPageId = pageDetail.page.id;

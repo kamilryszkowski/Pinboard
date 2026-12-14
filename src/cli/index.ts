@@ -56,7 +56,7 @@ function parseArgs(argv: string[]): ParsedArgs {
             val = next;
             i++;
           } else {
-            val = true;
+            throw new Error(`Flag --${key} requires a value`);
           }
         }
       }
@@ -88,7 +88,7 @@ function parseArgs(argv: string[]): ParsedArgs {
           flags[key] = next;
           i++;
         } else {
-          flags[key] = true;
+          throw new Error(`Flag -${token[1]} (--${key}) requires a value`);
         }
       }
     } else {
@@ -289,23 +289,54 @@ function validateImageFilesUpFront(filePaths: string[]): void {
   }
 }
 
-function parsePinboardUrl(rawUrl: string): { project?: string; page?: string; commentId?: string } {
+function parsePinboardUrl(rawUrl: string): {
+  project?: string;
+  page?: string;
+  pageId?: string;
+  commentId?: string;
+} {
+  let u: URL;
   try {
-    const u = new URL(rawUrl);
-    const commentId = u.searchParams.get("comment") || undefined;
-    const pathname = u.pathname.replace(/\/+$/, "");
-    if (pathname.startsWith("/p/")) {
-      const parts = pathname.slice(3).split("/").map(decodeURIComponent).filter(Boolean);
-      return {
-        project: parts[0],
-        page: parts.slice(1).join("/") || undefined,
-        commentId,
-      };
-    }
+    u = new URL(rawUrl);
   } catch {
-    // ignore invalid URL
+    throw new Error(`Invalid Pinboard URL: "${rawUrl}"`);
   }
-  return {};
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`Invalid Pinboard URL protocol "${u.protocol}": expected http:// or https://`);
+  }
+  const commentId = u.searchParams.get("comment") || undefined;
+  const pathname = u.pathname.replace(/\/+$/, "");
+  if (pathname.startsWith("/p/")) {
+    let parts: string[];
+    try {
+      parts = pathname.slice(3).split("/").map(decodeURIComponent).filter(Boolean);
+    } catch {
+      throw new Error(`Malformed encoding in Pinboard URL: "${rawUrl}"`);
+    }
+    if (!parts[0]) {
+      throw new Error(`Pinboard URL is missing a project slug: "${rawUrl}"`);
+    }
+    return {
+      project: parts[0],
+      page: parts.slice(1).join("/") || undefined,
+      commentId,
+    };
+  }
+  if (pathname.startsWith("/pages/")) {
+    let pageId: string;
+    try {
+      pageId = decodeURIComponent(pathname.slice(7).split("/")[0] || "");
+    } catch {
+      throw new Error(`Malformed encoding in Pinboard URL: "${rawUrl}"`);
+    }
+    if (!pageId) {
+      throw new Error(`Pinboard URL is missing a page ID: "${rawUrl}"`);
+    }
+    return { pageId, commentId };
+  }
+  throw new Error(
+    `Unrecognized Pinboard URL path "${u.pathname}" (expected /p/<project>/<page> or /pages/<pageId>)`
+  );
 }
 
 function isFeatureBranch(branch: string | null): branch is string {
@@ -364,10 +395,25 @@ async function ensureProjectAndPage(
 ): Promise<{ project: Project; page?: Page }> {
   const ctx = detectRepoContext();
   const binding = readWorktreeBinding(ctx);
-  const urlParsed = getStr(flags, "url") ? parsePinboardUrl(getStr(flags, "url")!) : {};
+  const rawUrl = getStr(flags, "url");
+  const urlParsed = rawUrl ? parsePinboardUrl(rawUrl) : {};
 
-  const explicitProject = getStr(flags, "project") || urlParsed.project;
-  const projectInput = explicitProject || (!getStr(flags, "page") && binding?.project) || undefined;
+  if (urlParsed.pageId) {
+    const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    return { project: detail.project, page: detail.page };
+  }
+
+  const flagProject = getStr(flags, "project");
+  const flagPage = getStr(flags, "page");
+  if (flagProject && urlParsed.project && slugifyLocal(flagProject) !== slugifyLocal(urlParsed.project)) {
+    throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
+  }
+  if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
+    throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
+  }
+
+  const explicitProject = flagProject || urlParsed.project;
+  const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
   // IMPORTANT: When the caller passes an explicit --url or --project (without --repo-path),
   // NEVER attach the current working directory's repoPath — otherwise a same-basename local repo
   // (e.g. client-b/dashboard) would hijack writes targeting client-a/dashboard's explicit URL!
@@ -385,9 +431,12 @@ async function ensureProjectAndPage(
     }),
   });
 
-  let pageInput = getStr(flags, "page") || urlParsed.page;
+  let pageInput = flagPage || urlParsed.page;
   let pageTitleFallback: string | undefined;
   if (!pageInput && opts?.requirePage) {
+    if (rawUrl) {
+      throw new Error(`Pinboard URL "${rawUrl}" is missing a page segment (expected /p/<project>/<page>)`);
+    }
     if (binding && binding.project === project.slug) {
       pageInput = binding.page;
     } else if (isFeatureBranch(ctx.branch)) {
@@ -453,8 +502,24 @@ async function resolveExistingProjectAndPage(
 ): Promise<{ project: Project; page?: Page }> {
   const ctx = detectRepoContext();
   const binding = readWorktreeBinding(ctx);
-  const urlParsed = getStr(flags, "url") ? parsePinboardUrl(getStr(flags, "url")!) : {};
-  const explicitProject = getStr(flags, "project") || urlParsed.project;
+  const rawUrl = getStr(flags, "url");
+  const urlParsed = rawUrl ? parsePinboardUrl(rawUrl) : {};
+
+  if (urlParsed.pageId) {
+    const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    return { project: detail.project, page: detail.page };
+  }
+
+  const flagProject = getStr(flags, "project");
+  const flagPage = getStr(flags, "page");
+  if (flagProject && urlParsed.project && slugifyLocal(flagProject) !== slugifyLocal(urlParsed.project)) {
+    throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
+  }
+  if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
+    throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
+  }
+
+  const explicitProject = flagProject || urlParsed.project;
   const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
 
   const project = findMatchingProjectInTree(ws, ctx, explicitProject);
@@ -466,8 +531,11 @@ async function resolveExistingProjectAndPage(
     );
   }
 
-  let pageInput = getStr(flags, "page") || urlParsed.page;
+  let pageInput = flagPage || urlParsed.page;
   if (!pageInput && opts?.requirePage) {
+    if (rawUrl) {
+      throw new Error(`Pinboard URL "${rawUrl}" is missing a page segment (expected /p/<project>/<page>)`);
+    }
     if (binding && binding.project === project.slug) {
       pageInput = binding.page;
     } else if (isFeatureBranch(ctx.branch)) {
@@ -758,27 +826,29 @@ async function uploadSingleFile(
 }
 
 export async function main(argv: string[]): Promise<void> {
-  const { positionals, flags } = parseArgs(argv);
-  const asJson = getBool(flags, "json");
-  const config = getConfig({
-    port: getStr(flags, "port") ? Number(getStr(flags, "port")) : undefined,
-    homeDir: getStr(flags, "home"),
-  });
-
-  const cmd = positionals[0];
-  const sub = positionals[1];
-
-  if (getBool(flags, "version") || cmd === "version") {
-    output(asJson, { version: PINBOARD_VERSION }, `pinboard v${PINBOARD_VERSION}`);
-    return;
-  }
-
-  if (!cmd || cmd === "help" || getBool(flags, "help")) {
-    printHelp();
-    return;
-  }
+  const rawAsJson = argv.includes("--json") || argv.includes("-j");
+  let asJson = rawAsJson;
 
   try {
+    const { positionals, flags } = parseArgs(argv);
+    asJson = getBool(flags, "json");
+    const config = getConfig({
+      port: getStr(flags, "port") ? Number(getStr(flags, "port")) : undefined,
+      homeDir: getStr(flags, "home"),
+    });
+
+    const cmd = positionals[0];
+    const sub = positionals[1];
+
+    if (getBool(flags, "version") || cmd === "version") {
+      output(asJson, { version: PINBOARD_VERSION }, `pinboard v${PINBOARD_VERSION}`);
+      return;
+    }
+
+    if (!cmd || cmd === "help" || getBool(flags, "help")) {
+      printHelp();
+      return;
+    }
     // ---------- Server & Browser ----------
     if (cmd === "status") {
       const health = await checkHealth(config);
@@ -1292,10 +1362,14 @@ export async function main(argv: string[]): Promise<void> {
         let scopedProject: (Project & { pages: Page[] }) | null = null;
         let scopedPage: Page | null = null;
 
-        if (explicitPage) {
+        if (explicitPage || urlParsed.pageId) {
           const resolved = await resolveExistingProjectAndPage(
             config,
-            { ...flags, page: explicitPage, ...(explicitProject ? { project: explicitProject } : {}) },
+            {
+              ...flags,
+              ...(explicitPage ? { page: explicitPage } : {}),
+              ...(explicitProject ? { project: explicitProject } : {}),
+            },
             { requirePage: true }
           );
           scopedProject = ws.projects.find((p) => p.id === resolved.project.id) || {
@@ -1488,9 +1562,12 @@ export async function main(argv: string[]): Promise<void> {
             dataBase64: fs.readFileSync(abs).toString("base64"),
           };
         });
-        const { project, page } = await ensureProjectAndPage(config, flags, { requirePage: true });
+        const { project, page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
         const x = Number(getStr(flags, "x") ?? 50);
         const y = Number(getStr(flags, "y") ?? 50);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          throw new Error("Coordinates --x and --y must be finite numbers");
+        }
         const { actor, actorType } = getActor(flags);
         const res = await apiRequest<{ comment: CommentThread }>(
           config,

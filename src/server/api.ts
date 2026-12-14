@@ -232,18 +232,41 @@ export function createPinboardServer(config: PinboardConfig): PinboardServerHand
   };
 }
 
-function isLocalOrigin(origin: string): boolean {
+function isAllowedOrigin(origin: string, config: PinboardConfig): boolean {
+  let parsed: URL;
   try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    return (
-      parsed.hostname === "localhost" ||
-      parsed.hostname === "127.0.0.1" ||
-      parsed.hostname === "[::1]"
-    );
+    parsed = new URL(origin);
   } catch {
     return false;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+
+  const isLoopback =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "[::1]";
+
+  const originPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  // Same-port loopback origin (Pinboard's own served UI)
+  if (isLoopback && originPort === String(config.port)) {
+    return true;
+  }
+
+  // Optional explicit allowlist for local dev workflows (comma-separated origins)
+  const extraRaw = process.env.PINBOARD_CORS_ORIGINS || "";
+  if (extraRaw.trim()) {
+    const allowedExtras = extraRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedExtras.includes(parsed.origin)) {
+      if (isLoopback || process.env.PINBOARD_ALLOW_REMOTE === "1") {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 function isAllowedHostHeader(hostHeader: string | undefined, config: PinboardConfig): boolean {
@@ -280,16 +303,17 @@ async function handleRequest(
   }
   const pathname = url.pathname;
 
-  // Restrict CORS strictly to localhost origins; block cross-origin browser access from external sites
+  // Restrict CORS strictly to Pinboard's own loopback origin (+ optional PINBOARD_CORS_ORIGINS).
+  // Blocks both external sites and unrelated localhost web apps on other ports.
   const origin = typeof req.headers.origin === "string" ? req.headers.origin : null;
   if (origin) {
-    if (isLocalOrigin(origin)) {
+    if (isAllowedOrigin(origin, config)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Pinboard-Actor, X-Pinboard-Actor-Type");
-    } else if (pathname.startsWith("/api/") || method === "OPTIONS") {
-      throw new HttpError(403, "Cross-origin requests from non-localhost origins are forbidden");
+    } else if (pathname.startsWith("/api/") || pathname.startsWith("/media/") || method === "OPTIONS") {
+      throw new HttpError(403, "Cross-origin requests from this origin are forbidden");
     }
   }
   if (method === "OPTIONS") {
@@ -452,6 +476,13 @@ async function handleRequest(
         }
       }
 
+      if (parentId) {
+        const parentPage = db.getPageById(parentId);
+        if (!parentPage || parentPage.projectId !== project.id) {
+          throw new HttpError(400, "Parent page does not belong to this project");
+        }
+      }
+
       const page = db.ensurePage({
         projectId: project.id,
         title: body.title || body.slug!.split("/").pop()!,
@@ -485,7 +516,12 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
-      const page = db.updatePage(pageId, body);
+      let page;
+      try {
+        page = db.updatePage(pageId, body);
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : "Invalid page update");
+      }
       if (!page) throw new HttpError(404, "Page not found");
       events.broadcast({ type: "workspace:changed", projectId: page.projectId, pageId: page.id });
       sendJson(res, 200, { page });
@@ -661,6 +697,12 @@ async function handleRequest(
     const { filename: assetFilename, contentHash } = db.saveAssetFile(buffer, meta.ext);
 
     let sectionId = body.sectionId ?? null;
+    if (sectionId) {
+      const existingSec = db.getSection(sectionId);
+      if (!existingSec || existingSec.pageId !== pageId) {
+        throw new HttpError(400, "Section does not belong to this page");
+      }
+    }
     if (!sectionId && body.sectionTitle) {
       const sec = db.ensureSection({
         pageId,
@@ -761,6 +803,12 @@ async function handleRequest(
     assertFiniteOptional(body.height, "height");
 
     let sectionId = body.sectionId ?? null;
+    if (sectionId) {
+      const existingSec = db.getSection(sectionId);
+      if (!existingSec || existingSec.pageId !== pageId) {
+        throw new HttpError(400, "Section does not belong to this page");
+      }
+    }
     if (!sectionId && body.sectionTitle) {
       const sec = db.ensureSection({
         pageId,
@@ -829,7 +877,12 @@ async function handleRequest(
       assertFiniteOptional(body.y, "y");
       assertFiniteOptional(body.width, "width");
       assertFiniteOptional(body.height, "height");
-      const item = db.updateItem(itemId, body);
+      let item;
+      try {
+        item = db.updateItem(itemId, body);
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : "Invalid item update");
+      }
       if (!item) throw new HttpError(404, "Item not found");
       events.broadcast({ type: "page:changed", pageId: item.pageId });
       sendJson(res, 200, { item });
@@ -893,6 +946,18 @@ async function handleRequest(
       }
       if (typeof body.x !== "number" || !Number.isFinite(body.x) || typeof body.y !== "number" || !Number.isFinite(body.y)) {
         throw new HttpError(400, "Finite numeric x and y coordinates are required");
+      }
+
+      if (body.itemId) {
+        const targetItem = db.getItem(body.itemId);
+        if (!targetItem || targetItem.pageId !== pageId) {
+          throw new HttpError(400, "Target item does not belong to this page");
+        }
+        if (body.revisionId && !targetItem.revisions.some((r) => r.id === body.revisionId)) {
+          throw new HttpError(400, "Target revision does not belong to this item");
+        }
+      } else if (body.revisionId) {
+        throw new HttpError(400, "revisionId requires an itemId");
       }
 
       const savedAttachments = parseAndSaveAttachments(db, rawAttachments);

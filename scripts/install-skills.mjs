@@ -26,6 +26,119 @@ for (const file of requiredBuildFiles) {
   }
 }
 
+const MANAGED_TOP_ENTRIES = new Set([
+  "bin",
+  "dist",
+  "skills",
+  "package.json",
+  "LICENSE",
+  "THIRD_PARTY_NOTICES.md",
+  ".pinboard-runtime.json",
+]);
+
+function walkRelativeFiles(rootDir, relPrefix = "") {
+  const results = [];
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const full = path.join(rootDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      results.push({ rel, kind: "symlink" });
+    } else if (entry.isDirectory()) {
+      results.push(...walkRelativeFiles(full, rel));
+    } else {
+      results.push({ rel, kind: "file" });
+    }
+  }
+  return results;
+}
+
+/**
+ * Verifies an existing `installRoot` contains ONLY Pinboard-managed runtime files
+ * so we NEVER silently delete unrelated user files without `--force`.
+ */
+function inspectExistingInstallRoot(dir) {
+  let stat = null;
+  try {
+    stat = fs.lstatSync(dir);
+  } catch {
+    return { exists: false, managed: true, unexpected: [] };
+  }
+
+  if (stat.isSymbolicLink()) {
+    return { exists: true, managed: false, kind: "symlink", unexpected: [dir] };
+  }
+  if (!stat.isDirectory()) {
+    return { exists: true, managed: false, kind: "file", unexpected: [dir] };
+  }
+
+  const topEntries = fs.readdirSync(dir);
+  if (topEntries.length === 0) {
+    return { exists: true, managed: true, kind: "directory", unexpected: [] };
+  }
+
+  const unexpected = [];
+  for (const name of topEntries) {
+    if (!MANAGED_TOP_ENTRIES.has(name)) {
+      unexpected.push(name);
+    }
+  }
+
+  // Must look like a Pinboard runtime (manifest or bin/pinboard.mjs + dist/cli.js)
+  const manifestPath = path.join(dir, ".pinboard-runtime.json");
+  let manifestFiles = null;
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (parsed?.app === "pinboard" && Array.isArray(parsed.files)) {
+        manifestFiles = new Set([...parsed.files, ".pinboard-runtime.json"]);
+      }
+    } catch {
+      // corrupt manifest -> treat as unmanaged
+    }
+  }
+
+  const looksLikeLegacyPinboard =
+    fs.existsSync(path.join(dir, "bin", "pinboard.mjs")) &&
+    fs.existsSync(path.join(dir, "dist", "cli.js")) &&
+    fs.existsSync(path.join(dir, "dist", "server.js"));
+
+  if (!manifestFiles && !looksLikeLegacyPinboard) {
+    return {
+      exists: true,
+      managed: false,
+      kind: "directory",
+      unexpected: unexpected.length ? unexpected : topEntries,
+    };
+  }
+
+  const allFiles = walkRelativeFiles(dir);
+  for (const f of allFiles) {
+    if (f.kind === "symlink") {
+      unexpected.push(f.rel);
+      continue;
+    }
+    if (manifestFiles) {
+      if (!manifestFiles.has(f.rel)) unexpected.push(f.rel);
+    } else {
+      const allowedLegacy =
+        f.rel === "bin/pinboard.mjs" ||
+        f.rel === "skills/pinboard/SKILL.md" ||
+        f.rel === "package.json" ||
+        f.rel === "LICENSE" ||
+        f.rel === "THIRD_PARTY_NOTICES.md" ||
+        f.rel.startsWith("dist/");
+      if (!allowedLegacy) unexpected.push(f.rel);
+    }
+  }
+
+  return {
+    exists: true,
+    managed: unexpected.length === 0,
+    kind: "directory",
+    unexpected,
+  };
+}
+
 /**
  * Installs a self-contained runtime copy into `~/.pinboard/install` so deleting
  * the cloned repository later does not break the installed CLI or agent skills.
@@ -36,6 +149,15 @@ function installStandaloneRuntime() {
     fs.chmodSync(pinboardHome, 0o700);
   } catch {
     // ignore on platforms without POSIX chmod
+  }
+
+  const inspection = inspectExistingInstallRoot(installRoot);
+  if (inspection.exists && !inspection.managed && !force) {
+    const sample = inspection.unexpected.slice(0, 5).join(", ");
+    console.error(
+      `! Refusing to overwrite ${installRoot}: found existing non-Pinboard ${inspection.kind || "content"} (${sample}).\nExisting files were left untouched. Move/remove them manually or re-run with --force to replace.`
+    );
+    process.exit(1);
   }
 
   const stageDir = path.join(pinboardHome, `.install-stage-${process.pid}-${Date.now()}`);
@@ -56,19 +178,29 @@ function installStandaloneRuntime() {
 
     fs.chmodSync(path.join(stageDir, "bin", "pinboard.mjs"), 0o755);
 
-    const hadExisting = fs.existsSync(installRoot);
+    const stagedFiles = walkRelativeFiles(stageDir).map((f) => f.rel).sort();
+    fs.writeFileSync(
+      path.join(stageDir, ".pinboard-runtime.json"),
+      JSON.stringify({ app: "pinboard", files: stagedFiles }, null, 2)
+    );
+
+    const hadExisting = inspection.exists;
     if (hadExisting) {
-      fs.renameSync(installRoot, backupDir);
+      if (inspection.kind === "symlink") {
+        fs.unlinkSync(installRoot);
+      } else {
+        fs.renameSync(installRoot, backupDir);
+      }
     }
     try {
       fs.renameSync(stageDir, installRoot);
     } catch (err) {
-      if (hadExisting && fs.existsSync(backupDir)) {
+      if (hadExisting && inspection.kind !== "symlink" && fs.existsSync(backupDir)) {
         fs.renameSync(backupDir, installRoot);
       }
       throw err;
     }
-    if (hadExisting && fs.existsSync(backupDir)) {
+    if (hadExisting && inspection.kind !== "symlink" && fs.existsSync(backupDir)) {
       fs.rmSync(backupDir, { recursive: true, force: true });
     }
   } catch (err) {

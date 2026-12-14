@@ -83,9 +83,43 @@ function getLatestRevision(item: CanvasItem): ItemRevision | undefined {
 
 function getRevisionHeight(itemWidth: number, rev: ItemRevision | undefined, fallbackHeight: number): number {
   if (rev && rev.naturalWidth > 0 && rev.naturalHeight > 0) {
-    return Math.max(120, Math.round(itemWidth * (rev.naturalHeight / rev.naturalWidth)));
+    return Math.max(1, Math.round(itemWidth * (rev.naturalHeight / rev.naturalWidth)));
   }
   return fallbackHeight;
+}
+
+/**
+ * Returns the exact screen-space bounding box of the rendered image pixels inside an `<img>`
+ * using `object-fit: contain`, so pin percentages map 1:1 to natural image pixels even on
+ * ultra-wide banners or extreme aspect ratios.
+ */
+function getContainedImageRect(containerEl: HTMLElement): { left: number; top: number; width: number; height: number } {
+  const imgEl = containerEl.querySelector("img");
+  const rect = (imgEl || containerEl).getBoundingClientRect();
+  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight || rect.width <= 0 || rect.height <= 0) {
+    return { left: rect.left, top: rect.top, width: Math.max(1, rect.width), height: Math.max(1, rect.height) };
+  }
+  const natRatio = imgEl.naturalWidth / imgEl.naturalHeight;
+  const boxRatio = rect.width / rect.height;
+  if (Math.abs(natRatio - boxRatio) < 0.005) {
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  }
+  if (natRatio > boxRatio) {
+    const renderedH = rect.width / natRatio;
+    return {
+      left: rect.left,
+      top: rect.top + (rect.height - renderedH) / 2,
+      width: rect.width,
+      height: Math.max(1, renderedH),
+    };
+  }
+  const renderedW = rect.height * natRatio;
+  return {
+    left: rect.left + (rect.width - renderedW) / 2,
+    top: rect.top,
+    width: Math.max(1, renderedW),
+    height: rect.height,
+  };
 }
 
 function formatRevisionOption(r: ItemRevision, item: CanvasItem): string {
@@ -804,9 +838,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         onDismissDraft();
         return;
       }
-      // Measure against the rendered <img> element so pin coordinates always map 1:1 to image pixels
-      const imgEl = e.currentTarget.querySelector("img");
-      const rect = (imgEl || e.currentTarget).getBoundingClientRect();
+      // Measure against the exact rendered image content box so pin coordinates always map 1:1 to image pixels
+      const rect = getContainedImageRect(e.currentTarget);
       const x = clamp(((e.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
       const y = clamp(((e.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
       onSelectComment(null);
@@ -836,8 +869,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
         moved = true;
         if (c.itemId && frameEl) {
-          const imgEl = frameEl.querySelector("img");
-          const rect = (imgEl || frameEl).getBoundingClientRect();
+          const rect = getContainedImageRect(frameEl);
           const nx = clamp(((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
           const ny = clamp(((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
           latestPos = { x: Number(nx.toFixed(2)), y: Number(ny.toFixed(2)) };

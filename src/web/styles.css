@@ -870,8 +870,7 @@ select {
   border-radius: 10px;
   overflow: visible;
   background: var(--card-frame-bg);
-  border: 1px solid var(--card-frame-border);
-  box-shadow: var(--shadow-md);
+  box-shadow: 0 0 0 1px var(--card-frame-border), var(--shadow-md);
 }
 
 .card-image-clip {
