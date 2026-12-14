@@ -4,6 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] || "0", 10);
+if (Number.isNaN(nodeMajor) || nodeMajor < 24) {
+  console.error(
+    `Pinboard requires Node.js >= 24 (found v${process.versions.node}). Please upgrade Node.js and try again.`
+  );
+  process.exit(1);
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const home = os.homedir();

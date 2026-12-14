@@ -35,7 +35,7 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 ![Pinboard infinite canvas in light mode showing consolidated Before and Latest mobile screens side-by-side with numbered workflow callouts: 1 Agent uploads Before/After, 2 Drop pinned comments on screens, 3 AI reads pins and resolves](docs/images/hero-canvas.png)
 
-![Pinboard in dark mode showing the consolidated Before and Latest screens unobstructed on the left with resolved pin #1's thread popover beside them, displaying exact coordinates, Alex's comment, the AI's reply, and image attachment support](docs/images/comment-thread.png)
+![Pinboard in dark mode showing the consolidated Before and Latest screens unobstructed on the left with resolved pin #1's thread popover beside them, showing Alex's comment, the AI's reply, and image attachment support](docs/images/comment-thread.png)
 
 ---
 
