@@ -12,8 +12,8 @@ Paste this into your AI coding agent inside any UI project (requires Node.js `>=
 
 ```text
 Install Pinboard from https://github.com/kamilryszkowski/pinboard if it isn't
-installed yet. Then capture screenshots of the UI in this project, upload them
-to Pinboard, and open the board locally so I can pin comments.
+installed yet. Then capture screenshots of a few UI screens I recently worked
+on, upload them to Pinboard, and open the board locally so I can pin comments.
 ```
 
 ---
