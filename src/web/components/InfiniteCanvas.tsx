@@ -984,13 +984,34 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       });
     }, [items, displayLayout, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPins, comments]);
 
-    // Minimap geometry
+    // Minimap geometry (box aspect adapts to board content so tall/wide strips maximize resolution)
+    const minimapDragRef = useRef<{
+      pointerId: number;
+      rect: DOMRect;
+      vbMinX: number;
+      vbMinY: number;
+      vbW: number;
+      vbH: number;
+    } | null>(null);
+    const [minimapDragging, setMinimapDragging] = useState(false);
+
     const minimapData = useMemo(() => {
       const bounds = computeBounds();
       const vpMinX = -cam.x / cam.zoom;
       const vpMinY = -cam.y / cam.zoom;
       const vpW = stageSize.w / cam.zoom;
       const vpH = stageSize.h / cam.zoom;
+
+      // Adapt minimap container aspect ratio to the board's content bounds (not the live viewport),
+      // so the box stays rock-steady while panning & zooming.
+      const contentW = Math.max(1, bounds ? bounds.maxX - bounds.minX + 240 : 1800);
+      const contentH = Math.max(1, bounds ? bounds.maxY - bounds.minY + 240 : 1300);
+      const contentRatio = contentW / contentH;
+      const maxBoxW = Math.min(212, Math.max(96, Math.round(stageSize.w * 0.28)));
+      const maxBoxH = Math.min(216, Math.max(96, Math.round(stageSize.h * 0.34)));
+      const targetArea = 19200;
+      const boxW = clamp(Math.round(Math.sqrt(targetArea * contentRatio)), 72, maxBoxW);
+      const boxH = clamp(Math.round(Math.sqrt(targetArea / contentRatio)), 76, maxBoxH);
 
       const minX = Math.min(bounds ? bounds.minX - 200 : -400, vpMinX);
       const minY = Math.min(bounds ? bounds.minY - 200 : -300, vpMinY);
@@ -999,21 +1020,102 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const w = Math.max(1, maxX - minX);
       const h = Math.max(1, maxY - minY);
 
-      return { minX, minY, w, h, vpMinX, vpMinY, vpW, vpH };
+      const inset = 8;
+      const innerW = Math.max(1, boxW - inset * 2);
+      const innerH = Math.max(1, boxH - inset * 2);
+      const svgScale = Math.min(innerW / w, innerH / h);
+      const pxToWorld = 1 / svgScale;
+
+      // Expand viewBox to match boxW / boxH exactly so pointer coords map 1:1 with zero letterboxing drift
+      const renderW = w * svgScale;
+      const renderH = h * svgScale;
+      const offsetX = (boxW - renderW) / 2;
+      const offsetY = (boxH - renderH) / 2;
+      const vbMinX = minX - offsetX * pxToWorld;
+      const vbMinY = minY - offsetY * pxToWorld;
+      const vbW = boxW * pxToWorld;
+      const vbH = boxH * pxToWorld;
+
+      const vpPxW = vpW * svgScale;
+      const vpPxH = vpH * svgScale;
+      const isTinyVp = vpPxW < 14 || vpPxH < 14;
+      const vpCx = vpMinX + vpW / 2;
+      const vpCy = vpMinY + vpH / 2;
+
+      return {
+        boxW,
+        boxH,
+        vbMinX,
+        vbMinY,
+        vbW,
+        vbH,
+        pxToWorld,
+        vpMinX,
+        vpMinY,
+        vpW,
+        vpH,
+        vpCx,
+        vpCy,
+        isTinyVp,
+      };
     }, [computeBounds, cam, stageSize]);
 
-    const handleMinimapClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const panCameraToMinimapPoint = useCallback(
+      (
+        clientX: number,
+        clientY: number,
+        snap: { rect: DOMRect; vbMinX: number; vbMinY: number; vbW: number; vbH: number }
+      ) => {
+        const rx = clamp((clientX - snap.rect.left) / Math.max(1, snap.rect.width), 0, 1);
+        const ry = clamp((clientY - snap.rect.top) / Math.max(1, snap.rect.height), 0, 1);
+        const targetWx = snap.vbMinX + rx * snap.vbW;
+        const targetWy = snap.vbMinY + ry * snap.vbH;
+        setCam((prev) => ({
+          ...prev,
+          x: stageSize.w / 2 - targetWx * prev.zoom,
+          y: stageSize.h / 2 - targetWy * prev.zoom,
+        }));
+      },
+      [stageSize.w, stageSize.h]
+    );
+
+    const handleMinimapPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
       e.stopPropagation();
+      e.preventDefault();
       const rect = e.currentTarget.getBoundingClientRect();
-      const rx = (e.clientX - rect.left) / rect.width;
-      const ry = (e.clientY - rect.top) / rect.height;
-      const targetWx = minimapData.minX + rx * minimapData.w;
-      const targetWy = minimapData.minY + ry * minimapData.h;
-      setCam((prev) => ({
-        ...prev,
-        x: stageSize.w / 2 - targetWx * prev.zoom,
-        y: stageSize.h / 2 - targetWy * prev.zoom,
-      }));
+      const snap = {
+        pointerId: e.pointerId,
+        rect,
+        vbMinX: minimapData.vbMinX,
+        vbMinY: minimapData.vbMinY,
+        vbW: minimapData.vbW,
+        vbH: minimapData.vbH,
+      };
+      minimapDragRef.current = snap;
+      setMinimapDragging(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
+      panCameraToMinimapPoint(e.clientX, e.clientY, snap);
+    };
+
+    const handleMinimapPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      const snap = minimapDragRef.current;
+      if (!snap || snap.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      panCameraToMinimapPoint(e.clientX, e.clientY, snap);
+    };
+
+    const handleMinimapPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      const snap = minimapDragRef.current;
+      if (!snap || snap.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      minimapDragRef.current = null;
+      setMinimapDragging(false);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
     };
 
     const stageClass = [
@@ -1531,38 +1633,47 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         {/* Interactive Minimap */}
         {(items.length > 0 || sections.length > 0) && (
           <div
-            className="minimap"
-            title="Click to jump viewport"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={handleMinimapClick}
+            className={`minimap ${minimapDragging ? "dragging" : ""}`}
+            style={{ width: minimapData.boxW, height: minimapData.boxH }}
+            title="Click or drag to pan viewport"
+            onPointerDown={handleMinimapPointerDown}
+            onPointerMove={handleMinimapPointerMove}
+            onPointerUp={handleMinimapPointerUp}
+            onPointerCancel={handleMinimapPointerUp}
+            onClick={(e) => e.stopPropagation()}
           >
-            <svg viewBox={`${minimapData.minX} ${minimapData.minY} ${minimapData.w} ${minimapData.h}`}>
+            <svg viewBox={`${minimapData.vbMinX} ${minimapData.vbMinY} ${minimapData.vbW} ${minimapData.vbH}`}>
               {sections.map((s) => {
                 const sg = displayLayout.sections.get(s.id);
+                const sw = sg?.width ?? s.width;
+                const sh = sg?.height ?? s.height;
                 return (
                   <rect
                     key={s.id}
                     x={s.x}
                     y={sg?.y ?? s.y}
-                    width={sg?.width ?? s.width}
-                    height={sg?.height ?? s.height}
-                    rx={24}
+                    width={sw}
+                    height={sh}
+                    rx={Math.min(4 * minimapData.pxToWorld, sw * 0.2, sh * 0.2)}
                     fill={`${s.color}22`}
                     stroke={`${s.color}88`}
-                    strokeWidth={Math.max(8, minimapData.w * 0.004)}
+                    strokeWidth={1}
+                    vectorEffect="non-scaling-stroke"
                   />
                 );
               })}
               {items.map((it) => {
                 const g = displayLayout.items.get(it.id);
+                const iw = g?.width ?? it.width;
+                const ih = g?.height ?? it.height;
                 return (
                   <rect
                     key={it.id}
                     x={g?.x ?? it.x}
                     y={g?.y ?? it.y}
-                    width={g?.width ?? it.width}
-                    height={g?.height ?? it.height}
-                    rx={12}
+                    width={iw}
+                    height={ih}
+                    rx={Math.min(2 * minimapData.pxToWorld, iw * 0.25, ih * 0.25)}
                     fill={it.kind === "note" ? "var(--minimap-note)" : "var(--minimap-item)"}
                     opacity={0.85}
                   />
@@ -1577,11 +1688,94 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                       key={c.id}
                       cx={wx}
                       cy={wy}
-                      r={Math.max(22, minimapData.w * 0.012)}
+                      r={2.5 * minimapData.pxToWorld}
                       fill="var(--pin-open)"
                     />
                   );
                 })}
+              {/* Subtle edge-to-edge hairlines + border ticks when zoomed deep into a long workspace */}
+              {minimapData.isTinyVp && (() => {
+                const tick = 5.5 * minimapData.pxToWorld;
+                const pad = 1.5 * minimapData.pxToWorld;
+                const left = minimapData.vbMinX;
+                const right = minimapData.vbMinX + minimapData.vbW;
+                const top = minimapData.vbMinY;
+                const bottom = minimapData.vbMinY + minimapData.vbH;
+                return (
+                  <g pointerEvents="none">
+                    <line
+                      x1={left}
+                      y1={minimapData.vpCy}
+                      x2={right}
+                      y2={minimapData.vpCy}
+                      stroke="var(--minimap-guide)"
+                      strokeWidth={1}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={minimapData.vpCx}
+                      y1={top}
+                      x2={minimapData.vpCx}
+                      y2={bottom}
+                      stroke="var(--minimap-guide)"
+                      strokeWidth={1}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    {/* Edge locator ticks */}
+                    <line
+                      x1={left + pad}
+                      y1={minimapData.vpCy}
+                      x2={left + pad + tick}
+                      y2={minimapData.vpCy}
+                      stroke="var(--minimap-vp-stroke)"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={right - pad - tick}
+                      y1={minimapData.vpCy}
+                      x2={right - pad}
+                      y2={minimapData.vpCy}
+                      stroke="var(--minimap-vp-stroke)"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={minimapData.vpCx}
+                      y1={top + pad}
+                      x2={minimapData.vpCx}
+                      y2={top + pad + tick}
+                      stroke="var(--minimap-vp-stroke)"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={minimapData.vpCx}
+                      y1={bottom - pad - tick}
+                      x2={minimapData.vpCx}
+                      y2={bottom - pad}
+                      stroke="var(--minimap-vp-stroke)"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </g>
+                );
+              })()}
+              {/* True-scale viewport rectangle with high-contrast non-scaling halo + border */}
+              <rect
+                x={minimapData.vpMinX}
+                y={minimapData.vpMinY}
+                width={minimapData.vpW}
+                height={minimapData.vpH}
+                fill="none"
+                stroke="var(--minimap-vp-halo)"
+                strokeWidth={3}
+                vectorEffect="non-scaling-stroke"
+              />
               <rect
                 x={minimapData.vpMinX}
                 y={minimapData.vpMinY}
@@ -1589,7 +1783,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 height={minimapData.vpH}
                 fill="var(--minimap-vp-fill)"
                 stroke="var(--minimap-vp-stroke)"
-                strokeWidth={Math.max(10, minimapData.w * 0.006)}
+                strokeWidth={1.5}
+                vectorEffect="non-scaling-stroke"
               />
             </svg>
           </div>
