@@ -62,7 +62,7 @@ function walkRelativeEntries(rootDir, relPrefix = "") {
 }
 
 const LEGACY_DIST_FILE_RE =
-  /^dist\/(?:cli\.js(?:\.map)?|server\.js(?:\.map)?|web\/(?:index\.html|favicon\.svg|assets\/index-[A-Za-z0-9_-]+\.(?:js|css)(?:\.map)?))$/;
+  /^dist\/(?:cli\.js(?:\.map)?|server\.js(?:\.map)?|web\/(?:index\.html|favicon\.svg|apple-touch-icon\.png|assets\/index-[A-Za-z0-9_-]+\.(?:js|css)(?:\.map)?))$/;
 const LEGACY_ALLOWED_DIRS = new Set([
   "bin",
   "dist",

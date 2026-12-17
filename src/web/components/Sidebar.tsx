@@ -48,7 +48,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside className="sidebar">
       <div className="sidebar-head">
         <div className="brand">
-          <span className="brand-mark">P</span>
+          <img src="/favicon.svg" alt="" className="brand-mark" />
           <span>Pinboard</span>
           <span
             className={`live-dot ${liveConnected ? "" : "offline"}`}

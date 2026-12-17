@@ -1,4 +1,4 @@
-# Pinboard
+# <img src="docs/images/icon.svg" width="32" height="32" align="absmiddle" alt="" /> Pinboard
 
 **Your coding agent uploads UI screenshots to a local canvas. You pin comments. The agent reads the pins and fixes the code.**
 
