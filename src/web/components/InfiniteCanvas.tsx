@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
+import { ChevronDown, Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
 import type { CanvasItem, CommentThread, ItemRevision, Section } from "../../shared/types.js";
 import { MOD_KEY } from "../utils.js";
 import type { DraftPin } from "./CommentPopover.js";
@@ -1493,26 +1493,31 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     </span>
                     {!isCompare && activeRev && (
                       item.revisions.length > 1 ? (
-                        <select
-                          className={`rev-pill-select ${isShowingLatest ? "latest" : "previous"}`}
-                          value={activeRev.id}
-                          title="Switch displayed revision"
+                        <span
+                          className={`rev-select-wrap ${isShowingLatest ? "latest" : "previous"}`}
                           onPointerDown={(e) => e.stopPropagation()}
-                          onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
                         >
-                          {[...item.revisions].reverse().map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {formatRevisionOption(r, item)}
-                            </option>
-                          ))}
-                        </select>
+                          <select
+                            className="rev-pill-select"
+                            value={activeRev.id}
+                            title="Switch displayed revision"
+                            onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
+                          >
+                            {[...item.revisions].reverse().map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {formatRevisionOption(r, item)}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown size={11} className="rev-select-chevron" aria-hidden="true" />
+                        </span>
                       ) : (
                         <span className="rev-pill latest">Latest · v{activeRev.version}</span>
                       )
                     )}
                   </div>
                   <div className="card-meta" onPointerDown={(e) => e.stopPropagation()}>
-                    {!isCompare && activeRev && (
+                    {!isCompare && activeRev && item.width >= 300 && (
                       <span>
                         {activeRev.naturalWidth}×{activeRev.naturalHeight} · {formatKb(activeRev.byteSize)}
                       </span>
@@ -1551,47 +1556,65 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 {isCompare && beforeRev && afterRev ? (
                   <div className="compare-panes" style={{ gap: COMPARE_GAP }}>
                     <div className="compare-pane before" style={{ width: item.width }}>
-                      <div className="compare-pane-head" onPointerDown={(e) => e.stopPropagation()}>
+                      <div
+                        className="compare-pane-head"
+                        title={`${beforeRev.naturalWidth}×${beforeRev.naturalHeight}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
                         <span className="card-badge before">BEFORE</span>
-                        <select
-                          className="rev-pill-select previous"
-                          value={beforeRev.id}
-                          title="Select which earlier revision to compare against"
-                          onChange={(e) => onSelectBeforeRevision(item.id, e.target.value)}
-                        >
-                          {[...item.revisions].reverse().map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {formatRevisionOption(r, item)}
-                            </option>
-                          ))}
-                        </select>
-                        <span className="compare-pane-dims">
-                          {beforeRev.naturalWidth}×{beforeRev.naturalHeight}
+                        <span className="rev-select-wrap previous">
+                          <select
+                            className="rev-pill-select"
+                            value={beforeRev.id}
+                            title="Select which earlier revision to compare against"
+                            onChange={(e) => onSelectBeforeRevision(item.id, e.target.value)}
+                          >
+                            {[...item.revisions].reverse().map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {formatRevisionOption(r, item)}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown size={11} className="rev-select-chevron" aria-hidden="true" />
                         </span>
+                        {item.width >= 300 && (
+                          <span className="compare-pane-dims">
+                            {beforeRev.naturalWidth}×{beforeRev.naturalHeight}
+                          </span>
+                        )}
                       </div>
                       {renderImageFrame(beforeRev, g?.beforeH ?? item.height, true)}
                     </div>
 
                     <div className="compare-pane after" style={{ width: item.width }}>
-                      <div className="compare-pane-head" onPointerDown={(e) => e.stopPropagation()}>
+                      <div
+                        className="compare-pane-head"
+                        title={`${afterRev.naturalWidth}×${afterRev.naturalHeight}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
                         <span className="card-badge after">
                           {afterRev.id === latest?.id ? "LATEST" : "AFTER"}
                         </span>
-                        <select
-                          className={`rev-pill-select ${afterRev.id === latest?.id ? "latest" : "previous"}`}
-                          value={afterRev.id}
-                          title="Select right-side revision"
-                          onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
-                        >
-                          {[...item.revisions].reverse().map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {formatRevisionOption(r, item)}
-                            </option>
-                          ))}
-                        </select>
-                        <span className="compare-pane-dims">
-                          {afterRev.naturalWidth}×{afterRev.naturalHeight}
+                        <span className={`rev-select-wrap ${afterRev.id === latest?.id ? "latest" : "previous"}`}>
+                          <select
+                            className="rev-pill-select"
+                            value={afterRev.id}
+                            title="Select right-side revision"
+                            onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
+                          >
+                            {[...item.revisions].reverse().map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {formatRevisionOption(r, item)}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown size={11} className="rev-select-chevron" aria-hidden="true" />
                         </span>
+                        {item.width >= 300 && (
+                          <span className="compare-pane-dims">
+                            {afterRev.naturalWidth}×{afterRev.naturalHeight}
+                          </span>
+                        )}
                       </div>
                       {renderImageFrame(afterRev, g?.afterH ?? item.height, showResolvedPins)}
                     </div>
