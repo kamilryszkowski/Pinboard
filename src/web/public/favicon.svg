@@ -1,58 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
   <defs>
-    <linearGradient id="bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A2438"/>
-      <stop offset="100%" stop-color="#0B111E"/>
+    <linearGradient id="pin" x1="88" y1="36" x2="432" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9240"/>
+      <stop offset="50%" stop-color="#FF5938"/>
+      <stop offset="100%" stop-color="#E53238"/>
     </linearGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-    </linearGradient>
-    <linearGradient id="pin" x1="286" y1="68" x2="416" y2="256" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF8C3B"/>
-      <stop offset="52%" stop-color="#FF5938"/>
-      <stop offset="100%" stop-color="#EF3B39"/>
-    </linearGradient>
-    <pattern id="dots" width="32" height="32" patternUnits="userSpaceOnUse" patternTransform="translate(16 16)">
-      <circle cx="16" cy="16" r="2.3" fill="#475569" fill-opacity="0.45"/>
-    </pattern>
-    <clipPath id="tile">
-      <rect x="8" y="8" width="496" height="496" rx="112"/>
-    </clipPath>
-    <filter id="cardShadow" x="-15%" y="-15%" width="135%" height="140%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#020617" flood-opacity="0.42"/>
-    </filter>
-    <filter id="pinShadow" x="-20%" y="-20%" width="145%" height="150%">
-      <feDropShadow dx="-4" dy="12" stdDeviation="12" flood-color="#0F172A" flood-opacity="0.28"/>
-    </filter>
   </defs>
-
-  <!-- Squircle Tile -->
-  <g clip-path="url(#tile)">
-    <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#bg)"/>
-    <rect x="8" y="8" width="496" height="496" fill="url(#dots)"/>
-  </g>
-  <rect x="11" y="11" width="490" height="490" rx="109" stroke="url(#rim)" stroke-width="6"/>
-
-  <!-- Single Rounded Square UI Card -->
-  <g filter="url(#cardShadow)">
-    <rect x="68" y="162" width="282" height="282" rx="44" fill="#FFFFFF"/>
-  </g>
-  <!-- Emerald Accent Pill -->
-  <rect x="110" y="206" width="108" height="26" rx="13" fill="#10B981"/>
-
-  <!-- Pinboard Comment Pin (bottom-left tail) -->
-  <g filter="url(#pinShadow)">
-    <path
-      d="M 254 162 A 96 96 0 1 1 350 258 L 268 258 Q 254 258 254 244 Z"
-      fill="url(#pin)"
-    />
-    <path
-      d="M 257 162 A 93 93 0 1 1 350 255 L 269 255 Q 257 255 257 243 Z"
-      stroke="#FFFFFF"
-      stroke-opacity="0.22"
-      stroke-width="3"
-    />
-    <circle cx="350" cy="162" r="35" fill="#FFFFFF"/>
-  </g>
+  <path
+    d="M 32 256 A 224 224 0 1 1 256 480 L 68 480 Q 32 480 32 444 Z"
+    fill="url(#pin)"
+  />
+  <path
+    d="M 38 256 A 218 218 0 1 1 256 474 L 70 474 Q 38 474 38 442 Z"
+    stroke="#FFFFFF"
+    stroke-opacity="0.24"
+    stroke-width="6"
+  />
+  <circle cx="256" cy="256" r="82" fill="#FFFFFF"/>
 </svg>

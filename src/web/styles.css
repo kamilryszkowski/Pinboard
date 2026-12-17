@@ -457,9 +457,8 @@ select {
 }
 
 .brand-mark {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+  width: 22px;
+  height: 22px;
   display: block;
   flex-shrink: 0;
 }
