@@ -1742,7 +1742,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     <div className="card-rev-row">{renderRevControl()}</div>
                   )}
                   <div className="card-meta" onPointerDown={(e) => e.stopPropagation()}>
-                    {!isCompare && activeRev && item.width >= 300 && (
+                    {!isCompare && !isNarrowCard && activeRev && (
                       <span>
                         {activeRev.naturalWidth}×{activeRev.naturalHeight} · {formatKb(activeRev.byteSize)}
                       </span>
