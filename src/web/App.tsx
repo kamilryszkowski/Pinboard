@@ -1197,10 +1197,10 @@ export const App: React.FC = () => {
             aria-label="Toggle comments & history panel"
             onClick={() => setRightOpen((v) => !v)}
           >
-            <MessageSquare size={14} />
             <span className={`count-pill ${openCommentCount === 0 ? "zero" : ""}`}>
               {openCommentCount}
             </span>
+            <MessageSquare size={14} />
           </button>
         </div>
       </header>
