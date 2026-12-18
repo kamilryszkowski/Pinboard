@@ -1345,29 +1345,67 @@ export const App: React.FC = () => {
                 }}
                 onMoveComment={async (commentId, x, y) => {
                   const targetPageId = pageDetail.page.id;
+                  refreshSeqRef.current++;
+                  setPageDetail((prev) =>
+                    prev && prev.page.id === targetPageId
+                      ? {
+                          ...prev,
+                          comments: prev.comments.map((c) =>
+                            c.id === commentId ? { ...c, x, y } : c
+                          ),
+                        }
+                      : prev
+                  );
                   try {
                     await api.updateComment(commentId, { x, y });
-                    await refreshCommentsIfPending(targetPageId);
                   } catch (err) {
                     toast(err instanceof Error ? err.message : "Failed to move pin");
+                    await refreshCommentsIfPending(targetPageId).catch(() => {});
                   }
                 }}
                 onMoveItem={async (itemId, x, y) => {
                   const targetPageId = pageDetail.page.id;
+                  refreshSeqRef.current++;
+                  setPageDetail((prev) =>
+                    prev && prev.page.id === targetPageId
+                      ? {
+                          ...prev,
+                          items: prev.items.map((it) =>
+                            it.id === itemId ? { ...it, x, y } : it
+                          ),
+                        }
+                      : prev
+                  );
                   try {
                     await api.updateItem(itemId, { x, y });
-                    await refreshPageIfActive(targetPageId);
                   } catch (err) {
                     toast(err instanceof Error ? err.message : "Failed to move item");
+                    await refreshPageIfActive(targetPageId).catch(() => {});
                   }
                 }}
                 onMoveSection={async (sectionId, x, y, dx, dy) => {
                   const targetPageId = pageDetail.page.id;
+                  refreshSeqRef.current++;
+                  setPageDetail((prev) =>
+                    prev && prev.page.id === targetPageId
+                      ? {
+                          ...prev,
+                          sections: prev.sections.map((s) =>
+                            s.id === sectionId ? { ...s, x, y } : s
+                          ),
+                          items: prev.items.map((it) =>
+                            it.sectionId === sectionId
+                              ? { ...it, x: Math.round(it.x + dx), y: Math.round(it.y + dy) }
+                              : it
+                          ),
+                        }
+                      : prev
+                  );
                   try {
                     await api.updateSection(sectionId, { x, y, moveChildrenBy: { dx, dy } });
-                    await refreshPageIfActive(targetPageId);
                   } catch (err) {
                     toast(err instanceof Error ? err.message : "Failed to move section");
+                    await refreshPageIfActive(targetPageId).catch(() => {});
                   }
                 }}
                 onDeleteItem={(itemId) => {
