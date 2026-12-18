@@ -702,6 +702,7 @@ select {
 }
 
 .card-header {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -709,6 +710,40 @@ select {
   margin-bottom: 6px;
   padding: 2px 2px;
   cursor: grab;
+}
+
+.canvas-card.narrow-card .card-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.canvas-card.narrow-card .card-title-row {
+  width: 100%;
+}
+
+.card-rev-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.canvas-card.narrow-card .rev-select-wrap {
+  max-width: 100%;
+}
+
+.canvas-card.narrow-card .card-meta {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+}
+
+.canvas-card.narrow-card .card-actions {
+  padding-left: 6px;
+  background: linear-gradient(90deg, transparent, var(--canvas-bg) 18%);
+  border-radius: 6px;
 }
 
 .card-header:active {
@@ -786,10 +821,11 @@ select {
   display: inline-flex;
   align-items: center;
   flex: 0 1 auto;
-  min-width: 0;
+  min-width: 62px;
   max-width: 190px;
   border-radius: 999px;
   border: 1px solid transparent;
+  overflow: hidden;
 }
 
 .rev-select-wrap.previous {

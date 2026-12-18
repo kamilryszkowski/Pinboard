@@ -1672,15 +1672,42 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             };
 
             const isShowingLatest = Boolean(activeRev && latest && activeRev.id === latest.id);
+            const cardDisplayWidth = g?.width ?? item.width;
+            const isNarrowCard = !isCompare && cardDisplayWidth < 340;
+            const renderRevControl = () =>
+              !isCompare && activeRev ? (
+                item.revisions.length > 1 ? (
+                  <span
+                    className={`rev-select-wrap ${isShowingLatest ? "latest" : "previous"}`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    <select
+                      className="rev-pill-select"
+                      value={activeRev.id}
+                      title="Switch displayed revision"
+                      onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
+                    >
+                      {[...item.revisions].reverse().map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {formatRevisionOption(r, item)}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={11} className="rev-select-chevron" aria-hidden="true" />
+                  </span>
+                ) : (
+                  <span className="rev-pill latest">Latest · v{activeRev.version}</span>
+                )
+              ) : null;
 
             return (
               <div
                 key={item.id}
-                className={`canvas-card ${isCompare ? "compare-card" : ""} ${selectedItemId === item.id ? "selected" : ""}`}
+                className={`canvas-card ${isCompare ? "compare-card" : ""} ${isNarrowCard ? "narrow-card" : ""} ${selectedItemId === item.id ? "selected" : ""}`}
                 style={{
                   left: baseX + dx,
                   top: baseY + dy,
-                  width: g?.width ?? item.width,
+                  width: cardDisplayWidth,
                 }}
                 onContextMenu={(e) => {
                   if (e.shiftKey || !activeRev) return;
@@ -1709,31 +1736,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     <span className="card-title" title={item.title}>
                       {item.title}
                     </span>
-                    {!isCompare && activeRev && (
-                      item.revisions.length > 1 ? (
-                        <span
-                          className={`rev-select-wrap ${isShowingLatest ? "latest" : "previous"}`}
-                          onPointerDown={(e) => e.stopPropagation()}
-                        >
-                          <select
-                            className="rev-pill-select"
-                            value={activeRev.id}
-                            title="Switch displayed revision"
-                            onChange={(e) => onSelectViewRevision(item.id, e.target.value)}
-                          >
-                            {[...item.revisions].reverse().map((r) => (
-                              <option key={r.id} value={r.id}>
-                                {formatRevisionOption(r, item)}
-                              </option>
-                            ))}
-                          </select>
-                          <ChevronDown size={11} className="rev-select-chevron" aria-hidden="true" />
-                        </span>
-                      ) : (
-                        <span className="rev-pill latest">Latest · v{activeRev.version}</span>
-                      )
-                    )}
+                    {!isNarrowCard && renderRevControl()}
                   </div>
+                  {isNarrowCard && activeRev && (
+                    <div className="card-rev-row">{renderRevControl()}</div>
+                  )}
                   <div className="card-meta" onPointerDown={(e) => e.stopPropagation()}>
                     {!isCompare && activeRev && item.width >= 300 && (
                       <span>
