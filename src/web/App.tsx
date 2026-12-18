@@ -14,7 +14,6 @@ import {
   Moon,
   MousePointer2,
   PanelLeft,
-  PanelRight,
   Plus,
   StickyNote,
   Sun,
@@ -1048,11 +1047,10 @@ export const App: React.FC = () => {
             aria-label="Toggle comments & history panel"
             onClick={() => setRightOpen((v) => !v)}
           >
-            <MessageSquare size={13} />
+            <MessageSquare size={14} />
             <span className={`count-pill ${openCommentCount === 0 ? "zero" : ""}`}>
               {openCommentCount}
             </span>
-            <PanelRight size={14} />
           </button>
         </div>
       </header>
