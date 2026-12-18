@@ -397,7 +397,11 @@ async function handleRequest(
       actor: body.actor,
       actorType: body.actorType,
     });
-    events.broadcast({ type: "workspace:changed", projectId: project.id });
+    events.broadcast({
+      type: "workspace:changed",
+      projectId: project.id,
+      actorType: body.actorType || "human",
+    });
     sendJson(res, 200, { project });
     return;
   }
@@ -421,7 +425,11 @@ async function handleRequest(
       }>(req);
       const project = db.updateProject(idOrSlug, body);
       if (!project) throw new HttpError(404, "Project not found");
-      events.broadcast({ type: "workspace:changed", projectId: project.id });
+      events.broadcast({
+        type: "workspace:changed",
+        projectId: project.id,
+        actorType: body.actorType || "human",
+      });
       sendJson(res, 200, { project });
       return;
     }

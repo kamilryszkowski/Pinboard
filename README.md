@@ -1,10 +1,10 @@
 # <img src="docs/images/icon.svg" width="32" height="32" align="absmiddle" alt="" /> Pinboard
 
-**Your coding agent uploads UI screenshots to a local canvas. You pin comments. The agent reads the pins and fixes the code.**
+**A single-player local review canvas for UI developers working with AI coding agents.**
 
-Reviewing an agent's UI change shouldn't mean pasting screenshots into chat and describing where things look wrong. Pinboard gives you and your coding agent a shared, local infinite canvas — no account, no cloud upload, no telemetry, and no rate limits. Built for **Antigravity**, **Codex**, **Claude Code**, and any CLI-capable agent.
+Your coding agent uploads UI screenshots to a local canvas. You pin comments directly on the UI. The agent reads the exact pin coordinates and fixes the code — no account, no cloud upload, and no team/multiplayer setup. Built for **Antigravity**, **Codex**, **Claude Code**, and any CLI-capable agent.
 
-![Pinboard live loop: coding agent uploads v1, human drops two pinned comments on the canvas, agent reads the exact pin coordinates, edits code, opens v2 side-by-side live over SSE, and resolves both threads](docs/images/demo.webp)
+![Pinboard loop: coding agent uploads v1, developer drops two pinned comments on the canvas, agent reads the exact pin coordinates and edits code, non-blocking refresh banner announces v2, and Refresh opens Before/Latest side-by-side](docs/images/demo.webp)
 
 ## Quick Start
 
@@ -26,12 +26,13 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
    Your coding agent captures visuals using whatever fits your project (Playwright, an iOS/Android simulator, desktop capture, or mockups) and runs `pinboard upload` or `pinboard batch`. Pinboard auto-starts the single local server (`http://localhost:4789`), organizes screens into titled sections, and prints a direct link to the board.
 
 2. **Review visually and drop pinned comments**
-   Open the link, zoom and pan freely, toggle **Side by side** (`Shift+C`) to compare Before/After or `v1`/`v2` revisions, click anywhere on a screen to drop numbered pins (attach reference screenshots by paste, drop, or file picker), or drag and drop images straight onto the canvas.
+   Open the link, zoom and pan freely, toggle **Side by side** (`Shift+C`) to compare Before/After or `v1`/`v2` revisions, click anywhere on a screen to drop numbered pins (attach reference screenshots by paste, drop, or file picker), or right-click any asset or empty canvas spot for quick actions.
 
 3. **Tell your agent to fix based on your comments**
+   Click **Copy fix prompt** in the Comments panel (or just ask your agent):
    > *"Check my Pinboard comments and fix them."*
 
-   The agent runs `pinboard comments list --status open --json` — receiving exact `(x%, y%)` percentages, natural pixel coordinates, source file paths, and local paths to any attached reference images — edits the code, stacks `v2` onto the same card (`--slot`), replies, and resolves addressed threads. Your open browser tab updates live over SSE and opens the before/after comparison automatically.
+   The agent runs `pinboard comments list --status open --json` — receiving exact `(x%, y%)` percentages, natural pixel coordinates, source file paths, and local paths to any attached reference images — edits the code, stacks `v2` onto the same card (`--slot`), replies, and resolves addressed threads. Pinboard notifies you with a non-blocking **New revision available · Refresh** banner so ongoing comments are never disturbed; clicking **Refresh** opens and frames the Before/After comparison automatically.
 
 ![Pinboard infinite canvas in light mode showing consolidated Before and Latest mobile screens side-by-side with numbered workflow callouts: 1 Agent uploads Before/After, 2 Drop pinned comments on screens, 3 AI reads pins and resolves](docs/images/hero-canvas.png)
 
@@ -41,10 +42,10 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 ## Key Features
 
-- **Revision history & side-by-side compare:** Stack `v1` → `v2` → `v3` revisions onto the same card (`--slot`) with descriptive labels while keeping every historical version accessible. Comment pins stay anchored to the exact revision they were left on, new revisions automatically open side-by-side against the previous version over live SSE, and you can switch or compare any earlier revision against Latest (`Shift+C`).
+- **Revision history & side-by-side compare:** Stack `v1` → `v2` → `v3` revisions onto the same card (`--slot`) with descriptive labels while keeping every historical version accessible. Comment pins stay anchored to the exact revision they were left on, new AI revisions surface in a non-blocking **Refresh** banner that opens and frames Before/Latest side-by-side on click, and you can switch or compare any earlier revision against Latest (`Shift+C`).
 - **One local hub, safe across repos & git worktrees:** Every repo and review board lives at `http://localhost:4789` in a resizable 2-level sidebar (**Repo → Pages**, sorted by last updated). Git worktrees resolve to their canonical repo (`--git-common-dir`), use collision-safe branch slugs, and bind invisibly (`<git-dir>/pinboard.json`) so parallel AI threads never cross-contaminate comments.
-- **Built for visual feedback:** Exact `(x%, y%)` + pixel coordinates, pending draft pins, image attachments on comments and replies (paste, drop, picker, or CLI), vertical stacking with horizontal grouping (`--group`), and drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`).
-- **Light & dark mode:** Follows your OS color scheme by default, with a minimal theme toggle (`System` / `Light` / `Dark`) in the top bar.
+- **Built for solo UI iteration:** Exact `(x%, y%)` + pixel coordinates, one-click **Copy fix prompt** (for all open comments or an individual pin), custom canvas right-click menu, pending draft pins, image attachments on comments and replies (paste, drop, picker, or CLI), drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`), and one-click offline **HTML snapshot export** when you want to share a static copy of a board.
+- **Light & dark mode:** Follows your OS color scheme by default, with a minimal theme toggle (`System` / `Light` / `Dark`) in the sidebar header.
 - **Zero runtime dependencies:** Uses Node 24+'s built-in `node:sqlite` (WAL mode) with an append-only activity log — no native compilation or external database required.
 
 ![Pinboard in dark mode reviewing its own 2-level sidebar component in src/web/components/Sidebar.tsx](docs/images/real-board.png)
@@ -53,7 +54,7 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 - **Hosted live-page feedback tools with MCP** ([Pincushion](https://pincushion.io), [Huddlekit](https://huddlekit.com), [Layerdock](https://layerdock.io)): Great when external clients or teams need to comment directly on live/staging web URLs with DOM selectors and hosted workspaces.
 - **[Figma's MCP server](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)**: Great for cloud design systems, though it requires cloud sync and enforces plan- and seat-based tool-call limits.
-- **Pinboard**: 100% local (`127.0.0.1`, no account, no cloud upload), works on screenshots of **anything** (web apps, mobile simulators, native desktop apps, mockups, GIFs, SVGs), and preserves side-by-side Before/After and `v1`/`v2` revision history in one local canvas.
+- **Pinboard**: A single-player, 100% local tool (`127.0.0.1`, no account, no cloud upload) built specifically for UI developers iterating with coding agents — works on screenshots of **anything** (web apps, mobile simulators, native desktop apps, mockups, GIFs, SVGs) and keeps side-by-side Before/After and `v1`/`v2` revision history in one local canvas.
 
 ---
 

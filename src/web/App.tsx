@@ -722,8 +722,17 @@ export const App: React.FC = () => {
             if (data.itemTitle) base.lastItemTitle = data.itemTitle;
             if (data.pageTitle) base.pageTitle = data.pageTitle;
             if (data.projectName) base.projectName = data.projectName;
+            if (isCurrent) {
+              // Cancel any in-flight page refresh (e.g. from ensureProject/ensurePage) so new revisions don't sneak in
+              refreshSeqRef.current++;
+            }
             pendingAiUpdateRef.current = base;
             setPendingAiUpdate(base);
+            return;
+          }
+
+          // AI ensureProject / ensurePage calls only update the sidebar tree (already refreshed via loadWorkspace)
+          if (data.type === "workspace:changed" && data.actorType === "ai") {
             return;
           }
 
