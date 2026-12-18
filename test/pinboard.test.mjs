@@ -711,10 +711,10 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.ok(bySlot["home-compact"].x > bySlot["home-wide"].x + bySlot["home-wide"].width);
 
     // Ungrouped items stack vertically on their own rows (even small ones!)
-    assert.equal(bySlot["settings"].x, bySlot["home-wide"].x);
-    assert.ok(bySlot["settings"].y > bySlot["home-wide"].y + bySlot["home-wide"].height);
-    assert.equal(bySlot["profile"].x, bySlot["settings"].x);
-    assert.ok(bySlot["profile"].y > bySlot["settings"].y + bySlot["settings"].height);
+    assert.equal(bySlot.settings.x, bySlot["home-wide"].x);
+    assert.ok(bySlot.settings.y > bySlot["home-wide"].y + bySlot["home-wide"].height);
+    assert.equal(bySlot.profile.x, bySlot.settings.x);
+    assert.ok(bySlot.profile.y > bySlot.settings.y + bySlot.settings.height);
 
     // Sequential `pinboard upload --group` also places items horizontally without reflowing earlier cards
     const seq1 = runCli(
@@ -725,8 +725,8 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       ["upload", imgA, "--project", "AcmeApp", "--page", "vertical-group-layout", "--section", "Screens", "--title", "Modal B", "--group", "modal-pair", "--slot", "modal-b", "--json"],
       { json: true }
     );
-    assert.equal(seq1.items[0].x, bySlot["profile"].x);
-    assert.ok(seq1.items[0].y > bySlot["profile"].y + bySlot["profile"].height);
+    assert.equal(seq1.items[0].x, bySlot.profile.x);
+    assert.ok(seq1.items[0].y > bySlot.profile.y + bySlot.profile.height);
     assert.equal(seq2.items[0].y, seq1.items[0].y);
     assert.ok(seq2.items[0].x > seq1.items[0].x + seq1.items[0].width);
   });

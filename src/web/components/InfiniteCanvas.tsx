@@ -1,4 +1,5 @@
-import React, {
+import type React from "react";
+import {
   forwardRef,
   useCallback,
   useEffect,
@@ -7,26 +8,28 @@ import React, {
   useRef,
   useState,
 } from "react";
-import {
-  ChevronDown,
-  Download,
-  LayoutGrid,
-  Maximize2,
-  MessageSquarePlus,
-  Minus,
-  Plus,
-  Scan,
-  StickyNote,
-  Trash2,
-  Upload,
-} from "lucide-react";
+import { ChevronDown, Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
 import type { CanvasItem, CommentThread, ItemRevision, Section } from "../../shared/types.js";
+import {
+  CARD_HEADER_OFFSET,
+  COMPARE_GAP,
+  COMPARE_SUBHEADER_OFFSET,
+  clamp,
+  computeDisplayLayout,
+  formatKb,
+  formatRevisionOption,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  resolveItemRevisions,
+} from "../canvas/layout.js";
 import { MOD_KEY } from "../utils.js";
+import { CanvasContextMenu, type CanvasContextMenuState } from "./CanvasContextMenu.js";
+import { CanvasMinimap } from "./CanvasMinimap.js";
 import type { DraftPin } from "./CommentPopover.js";
 
 export type CanvasTool = "comment" | "select" | "hand";
 
-export interface Camera {
+interface Camera {
   x: number;
   y: number;
   zoom: number;
@@ -75,73 +78,6 @@ interface InfiniteCanvasProps {
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
 }
 
-type CanvasContextMenu =
-  | {
-      kind: "asset";
-      screenX: number;
-      screenY: number;
-      item: CanvasItem;
-      revision: ItemRevision;
-      pinX: number;
-      pinY: number;
-    }
-  | {
-      kind: "note";
-      screenX: number;
-      screenY: number;
-      item: CanvasItem;
-    }
-  | {
-      kind: "canvas";
-      screenX: number;
-      screenY: number;
-      worldX: number;
-      worldY: number;
-    };
-
-function triggerAssetDownload(item: CanvasItem, rev: ItemRevision) {
-  const rawExt = rev.assetUrl.split(".").pop()?.split("?")[0]?.toLowerCase() || "png";
-  const ext = /^[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : "png";
-  const baseSlug =
-    item.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "asset";
-  const a = document.createElement("a");
-  a.href = rev.assetUrl;
-  a.download = `${baseSlug}-v${rev.version}.${ext}`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}
-
-const MIN_ZOOM = 0.08;
-const MAX_ZOOM = 6;
-const CARD_HEADER_OFFSET = 32; // visual offset from card top to image frame top
-const COMPARE_GAP = 20;
-const COMPARE_SUBHEADER_OFFSET = 30;
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
-
-function formatKb(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function getLatestRevision(item: CanvasItem): ItemRevision | undefined {
-  return item.revisions[item.revisions.length - 1];
-}
-
-function getRevisionHeight(itemWidth: number, rev: ItemRevision | undefined, fallbackHeight: number): number {
-  if (rev && rev.naturalWidth > 0 && rev.naturalHeight > 0) {
-    return Math.max(1, Math.round(itemWidth * (rev.naturalHeight / rev.naturalWidth)));
-  }
-  return fallbackHeight;
-}
-
 /**
  * Returns the exact screen-space bounding box of the rendered image pixels inside an `<img>`
  * using `object-fit: contain`, so pin percentages map 1:1 to natural image pixels even on
@@ -150,7 +86,7 @@ function getRevisionHeight(itemWidth: number, rev: ItemRevision | undefined, fal
 function getContainedImageRect(containerEl: HTMLElement): { left: number; top: number; width: number; height: number } {
   const imgEl = containerEl.querySelector("img");
   const rect = (imgEl || containerEl).getBoundingClientRect();
-  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight || rect.width <= 0 || rect.height <= 0) {
+  if (!imgEl?.naturalWidth || !imgEl.naturalHeight || rect.width <= 0 || rect.height <= 0) {
     return { left: rect.left, top: rect.top, width: Math.max(1, rect.width), height: Math.max(1, rect.height) };
   }
   const natRatio = imgEl.naturalWidth / imgEl.naturalHeight;
@@ -174,16 +110,6 @@ function getContainedImageRect(containerEl: HTMLElement): { left: number; top: n
     width: Math.max(1, renderedW),
     height: rect.height,
   };
-}
-
-function formatRevisionOption(r: ItemRevision, item: CanvasItem): string {
-  const len = item.revisions.length;
-  const isLatest = r.id === item.revisions[len - 1]?.id;
-  const isPrev = len > 1 && r.id === item.revisions[len - 2]?.id;
-  const suffix = r.label ? ` · ${r.label}` : "";
-  if (isLatest) return `Latest · v${r.version}${suffix}`;
-  if (isPrev) return `Prev · v${r.version}${suffix}`;
-  return `v${r.version}${suffix}`;
 }
 
 export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasProps>(
@@ -224,7 +150,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
   ) => {
     const stageRef = useRef<HTMLDivElement | null>(null);
     const contextMenuRef = useRef<HTMLDivElement | null>(null);
-    const [contextMenu, setContextMenu] = useState<CanvasContextMenu | null>(null);
+    const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null);
     const [cam, setCam] = useState<Camera>({ x: 60, y: 60, zoom: 0.85 });
     const camRef = useRef(cam);
     camRef.current = cam;
@@ -244,257 +170,16 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
 
     const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
-    // Resolve displayed revision(s) per card:
-    // - Default view (and Right/After pane in compare mode): Latest revision unless manually overridden.
-    // - Left/Before pane in compare mode: Previous revision (v[n-1]) unless manually overridden.
     const resolveRevisions = useCallback(
-      (item: CanvasItem) => {
-        const latest = getLatestRevision(item);
-        const viewId = viewRevisionOverrides[item.id];
-        const afterRev = (viewId && item.revisions.find((r) => r.id === viewId)) || latest;
-        const afterIdx = afterRev ? item.revisions.findIndex((r) => r.id === afterRev.id) : -1;
-        const defaultBefore =
-          item.revisions.length > 1
-            ? item.revisions[afterIdx > 0 ? afterIdx - 1 : 0]
-            : undefined;
-        const beforeId = beforeRevisionOverrides[item.id];
-        const beforeRev =
-          (beforeId && item.revisions.find((r) => r.id === beforeId)) || defaultBefore;
-        const isCompare = compareMode && item.kind === "image" && item.revisions.length > 1 && !!beforeRev && !!afterRev;
-        return { latest, beforeRev, afterRev, isCompare };
-      },
+      (item: CanvasItem) =>
+        resolveItemRevisions(item, compareMode, beforeRevisionOverrides, viewRevisionOverrides),
       [compareMode, beforeRevisionOverrides, viewRevisionOverrides]
     );
 
-    // Render-time display geometry:
-    // 1. Horizontal: when side-by-side compare is ON, expanded multi-revision cards shift sibling
-    //    cards to their right on the same row and widen enclosing sections cleanly.
-    // 2. Vertical: when a card's displayed revision is shorter or taller than its initial (v1)
-    //    revision (e.g. v2 shrank a tall page, or side-by-side opened a taller v1), pull up or
-    //    push down subsequent rows and stacked sections so there are never huge dead gaps or
-    //    overlaps — all at render time with zero DB mutation.
-    const displayLayout = useMemo(() => {
-      const CARD_CHROME_H = 76;
-      const MIN_ROW_GAP = 44;
-      const MIN_COL_GAP = 36;
-      const SECTION_PAD_X = 48;
-      const SECTION_PAD_BOTTOM = 48;
-      const MIN_SECTION_GAP = 48;
-
-      const itemGeom = new Map<
-        string,
-        {
-          x: number;
-          y: number;
-          width: number;
-          height: number;
-          isCompare: boolean;
-          beforeH: number;
-          afterH: number;
-        }
-      >();
-      const sectionGeom = new Map<string, { x: number; y: number; width: number; height: number }>();
-
-      // Helper to lay out rows inside a container (a section or root canvas)
-      const layoutBucket = (bucket: CanvasItem[], containerShiftX: number, containerShiftY: number) => {
-        const sorted = [...bucket].sort((a, b) => a.y - b.y || a.x - b.x);
-        const rows: CanvasItem[][] = [];
-        for (const it of sorted) {
-          const lastRow = rows[rows.length - 1];
-          if (lastRow && Math.abs(it.y - lastRow[0].y) <= 80) {
-            lastRow.push(it);
-          } else {
-            rows.push([it]);
-          }
-        }
-
-        let rowShiftY = 0;
-        let prevRowDisplayBottom: number | null = null;
-        let maxRight = -Infinity;
-        let maxBottom = -Infinity;
-
-        for (const row of rows) {
-          row.sort((a, b) => a.x - b.x);
-
-          // Enforce non-overlap floor against the previous row's actual rendered bottom
-          if (prevRowDisplayBottom !== null) {
-            const candidateRowTop = row[0].y + containerShiftY + rowShiftY;
-            const minAllowedTop = prevRowDisplayBottom + MIN_ROW_GAP;
-            if (candidateRowTop < minAllowedTop) {
-              rowShiftY += minAllowedTop - candidateRowTop;
-            }
-          }
-
-          let shiftX = 0;
-          let prevRight: number | null = null;
-          let rowBaselineH = 0;
-          let rowDisplayedH = 0;
-          let thisRowDisplayBottom = -Infinity;
-
-          for (const it of row) {
-            const displayY = it.y + containerShiftY + rowShiftY;
-            let displayX = it.x + containerShiftX + shiftX;
-            if (prevRight !== null && displayX < prevRight + MIN_COL_GAP) {
-              const bumpX = prevRight + MIN_COL_GAP - displayX;
-              shiftX += bumpX;
-              displayX += bumpX;
-            }
-
-            if (it.kind !== "image") {
-              itemGeom.set(it.id, {
-                x: displayX,
-                y: displayY,
-                width: it.width,
-                height: it.height,
-                isCompare: false,
-                beforeH: it.height,
-                afterH: it.height,
-              });
-              rowBaselineH = Math.max(rowBaselineH, it.height);
-              rowDisplayedH = Math.max(rowDisplayedH, it.height);
-              prevRight = displayX + it.width;
-              maxRight = Math.max(maxRight, prevRight);
-              const cardBottom = displayY + it.height + 24;
-              thisRowDisplayBottom = Math.max(thisRowDisplayBottom, cardBottom);
-              maxBottom = Math.max(maxBottom, cardBottom);
-              continue;
-            }
-
-            const { beforeRev, afterRev, isCompare } = resolveRevisions(it);
-            // Baseline against the item's stored DB height (which tracks latest uploaded revision)
-            // so shorter revisions never cause negative shifts that collide with earlier cards.
-            const baselineH = it.height;
-            const beforeH = getRevisionHeight(it.width, beforeRev, it.height);
-            const afterH = getRevisionHeight(it.width, afterRev, it.height);
-            const displayW = isCompare ? it.width * 2 + COMPARE_GAP : it.width;
-            const displayH = isCompare
-              ? Math.max(beforeH, afterH) + COMPARE_SUBHEADER_OFFSET
-              : afterH;
-
-            itemGeom.set(it.id, {
-              x: displayX,
-              y: displayY,
-              width: displayW,
-              height: displayH,
-              isCompare,
-              beforeH,
-              afterH,
-            });
-
-            rowBaselineH = Math.max(rowBaselineH, baselineH);
-            rowDisplayedH = Math.max(rowDisplayedH, displayH);
-            prevRight = displayX + displayW;
-            maxRight = Math.max(maxRight, prevRight);
-            const cardBottom = displayY + displayH + CARD_CHROME_H;
-            thisRowDisplayBottom = Math.max(thisRowDisplayBottom, cardBottom);
-            maxBottom = Math.max(maxBottom, cardBottom);
-
-            if (isCompare) {
-              shiftX += it.width + COMPARE_GAP;
-            }
-          }
-
-          prevRowDisplayBottom = thisRowDisplayBottom;
-          rowShiftY += rowDisplayedH - rowBaselineH;
-        }
-
-        return { maxRight, maxBottom };
-      };
-
-      // 1. Root (unsectioned) items
-      const rootItems = items.filter((it) => !it.sectionId);
-      if (rootItems.length > 0) {
-        layoutBucket(rootItems, 0, 0);
-      }
-
-      // 2. Sections in top-to-bottom, left-to-right order — tighten each section around its displayed
-      //    items and prevent vertical or horizontal overlap across sections and root items.
-      const sortedSections = [...sections].sort((a, b) => a.y - b.y || a.x - b.x);
-      const placedSections: Array<{
-        storedX: number;
-        storedY: number;
-        storedRight: number;
-        storedBottom: number;
-        displayX: number;
-        displayY: number;
-        displayRight: number;
-        displayBottom: number;
-      }> = [];
-
-      for (const sec of sortedSections) {
-        let secDisplayX = sec.x;
-        let secDisplayY = sec.y;
-
-        // Avoid overlapping root items placed above this section
-        for (const rootIt of rootItems) {
-          const rg = itemGeom.get(rootIt.id);
-          if (!rg) continue;
-          const horizOverlap =
-            rg.x < sec.x + sec.width - 10 && rg.x + rg.width > sec.x + 10;
-          if (horizOverlap && rootIt.y < sec.y) {
-            const rootBottom = rg.y + rg.height + (rootIt.kind === "image" ? CARD_CHROME_H : 24);
-            secDisplayY = Math.max(secDisplayY, rootBottom + MIN_SECTION_GAP);
-          }
-        }
-
-        // Pull up or push down relative to earlier placed sections without ever overlapping
-        let pulledY: number | null = null;
-        let minFloorY = -Infinity;
-        for (const p of placedSections) {
-          const horizOverlap =
-            sec.x < p.storedRight - 10 && sec.x + sec.width > p.storedX + 10;
-          if (horizOverlap && sec.y >= p.storedY) {
-            const origGap = sec.y - p.storedBottom;
-            if (origGap >= -20) {
-              const candidate = p.displayBottom + Math.max(MIN_SECTION_GAP, origGap);
-              pulledY = pulledY === null ? candidate : Math.max(pulledY, candidate);
-            }
-            minFloorY = Math.max(minFloorY, p.displayBottom + MIN_SECTION_GAP);
-          }
-        }
-        if (pulledY !== null) {
-          secDisplayY = Math.max(pulledY, minFloorY);
-        } else if (minFloorY > secDisplayY) {
-          secDisplayY = minFloorY;
-        }
-
-        // Prevent horizontal overlap with earlier placed sections on the same vertical band
-        for (const p of placedSections) {
-          const vertOverlap =
-            secDisplayY < p.displayBottom - 10 && secDisplayY + sec.height > p.displayY + 10;
-          if (vertOverlap && sec.x >= p.storedRight - 20) {
-            const origGapX = Math.max(MIN_SECTION_GAP, sec.x - p.storedRight);
-            secDisplayX = Math.max(secDisplayX, p.displayRight + origGapX);
-          }
-        }
-
-        const secShiftX = secDisplayX - sec.x;
-        const secShiftY = secDisplayY - sec.y;
-        const secItems = items.filter((it) => it.sectionId === sec.id);
-
-        let displayW = sec.width;
-        let displayH = sec.height;
-        if (secItems.length > 0) {
-          const { maxRight, maxBottom } = layoutBucket(secItems, secShiftX, secShiftY);
-          displayW = Math.max(sec.width, maxRight - secDisplayX + SECTION_PAD_X);
-          displayH = Math.max(240, maxBottom - secDisplayY + SECTION_PAD_BOTTOM);
-        }
-
-        sectionGeom.set(sec.id, { x: secDisplayX, y: secDisplayY, width: displayW, height: displayH });
-        placedSections.push({
-          storedX: sec.x,
-          storedY: sec.y,
-          storedRight: sec.x + sec.width,
-          storedBottom: sec.y + sec.height,
-          displayX: secDisplayX,
-          displayY: secDisplayY,
-          displayRight: secDisplayX + displayW,
-          displayBottom: secDisplayY + displayH,
-        });
-      }
-
-      return { items: itemGeom, sections: sectionGeom };
-    }, [items, sections, resolveRevisions]);
+    const displayLayout = useMemo(
+      () => computeDisplayLayout(items, sections, resolveRevisions),
+      [items, sections, resolveRevisions]
+    );
 
     // Track stage size
     useEffect(() => {
@@ -623,8 +308,12 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     }, [pageId, items.length, sections.length, fitInitial]);
 
     // Close custom context menu when switching pages or interacting outside
+    const prevContextPageRef = useRef(pageId);
     useEffect(() => {
-      setContextMenu(null);
+      if (prevContextPageRef.current !== pageId) {
+        prevContextPageRef.current = pageId;
+        setContextMenu(null);
+      }
     }, [pageId]);
 
     useEffect(() => {
@@ -1212,92 +901,10 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       });
     }, [items, displayLayout, cam, stageSize, selectedItemId, itemDrag, sectionDrag, activeCommentId, draftPins, comments]);
 
-    // Minimap geometry (box aspect adapts to board content so tall/wide strips maximize resolution)
-    const minimapDragRef = useRef<{
-      pointerId: number;
-      rect: DOMRect;
-      vbMinX: number;
-      vbMinY: number;
-      vbW: number;
-      vbH: number;
-    } | null>(null);
-    const [minimapDragging, setMinimapDragging] = useState(false);
+    const boardBounds = useMemo(() => computeBounds(), [computeBounds]);
 
-    const minimapData = useMemo(() => {
-      const bounds = computeBounds();
-      const vpMinX = -cam.x / cam.zoom;
-      const vpMinY = -cam.y / cam.zoom;
-      const vpW = stageSize.w / cam.zoom;
-      const vpH = stageSize.h / cam.zoom;
-
-      // Adapt minimap container aspect ratio to the board's content bounds (not the live viewport),
-      // so the box stays rock-steady while panning & zooming.
-      const contentW = Math.max(1, bounds ? bounds.maxX - bounds.minX + 240 : 1800);
-      const contentH = Math.max(1, bounds ? bounds.maxY - bounds.minY + 240 : 1300);
-      const contentRatio = contentW / contentH;
-      const maxBoxW = Math.min(212, Math.max(96, Math.round(stageSize.w * 0.28)));
-      const maxBoxH = Math.min(216, Math.max(96, Math.round(stageSize.h * 0.34)));
-      const targetArea = 19200;
-      const boxW = clamp(Math.round(Math.sqrt(targetArea * contentRatio)), 72, maxBoxW);
-      const boxH = clamp(Math.round(Math.sqrt(targetArea / contentRatio)), 76, maxBoxH);
-
-      const minX = Math.min(bounds ? bounds.minX - 200 : -400, vpMinX);
-      const minY = Math.min(bounds ? bounds.minY - 200 : -300, vpMinY);
-      const maxX = Math.max(bounds ? bounds.maxX + 200 : 1400, vpMinX + vpW);
-      const maxY = Math.max(bounds ? bounds.maxY + 200 : 1000, vpMinY + vpH);
-      const w = Math.max(1, maxX - minX);
-      const h = Math.max(1, maxY - minY);
-
-      const inset = 8;
-      const innerW = Math.max(1, boxW - inset * 2);
-      const innerH = Math.max(1, boxH - inset * 2);
-      const svgScale = Math.min(innerW / w, innerH / h);
-      const pxToWorld = 1 / svgScale;
-
-      // Expand viewBox to match boxW / boxH exactly so pointer coords map 1:1 with zero letterboxing drift
-      const renderW = w * svgScale;
-      const renderH = h * svgScale;
-      const offsetX = (boxW - renderW) / 2;
-      const offsetY = (boxH - renderH) / 2;
-      const vbMinX = minX - offsetX * pxToWorld;
-      const vbMinY = minY - offsetY * pxToWorld;
-      const vbW = boxW * pxToWorld;
-      const vbH = boxH * pxToWorld;
-
-      const vpPxW = vpW * svgScale;
-      const vpPxH = vpH * svgScale;
-      const isTinyVp = vpPxW < 14 || vpPxH < 14;
-      const vpCx = vpMinX + vpW / 2;
-      const vpCy = vpMinY + vpH / 2;
-
-      return {
-        boxW,
-        boxH,
-        vbMinX,
-        vbMinY,
-        vbW,
-        vbH,
-        pxToWorld,
-        vpMinX,
-        vpMinY,
-        vpW,
-        vpH,
-        vpCx,
-        vpCy,
-        isTinyVp,
-      };
-    }, [computeBounds, cam, stageSize]);
-
-    const panCameraToMinimapPoint = useCallback(
-      (
-        clientX: number,
-        clientY: number,
-        snap: { rect: DOMRect; vbMinX: number; vbMinY: number; vbW: number; vbH: number }
-      ) => {
-        const rx = clamp((clientX - snap.rect.left) / Math.max(1, snap.rect.width), 0, 1);
-        const ry = clamp((clientY - snap.rect.top) / Math.max(1, snap.rect.height), 0, 1);
-        const targetWx = snap.vbMinX + rx * snap.vbW;
-        const targetWy = snap.vbMinY + ry * snap.vbH;
+    const panCameraToWorldPoint = useCallback(
+      (targetWx: number, targetWy: number) => {
         setCam((prev) => ({
           ...prev,
           x: stageSize.w / 2 - targetWx * prev.zoom,
@@ -1306,45 +913,6 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       },
       [stageSize.w, stageSize.h]
     );
-
-    const handleMinimapPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
-      e.stopPropagation();
-      e.preventDefault();
-      const rect = e.currentTarget.getBoundingClientRect();
-      const snap = {
-        pointerId: e.pointerId,
-        rect,
-        vbMinX: minimapData.vbMinX,
-        vbMinY: minimapData.vbMinY,
-        vbW: minimapData.vbW,
-        vbH: minimapData.vbH,
-      };
-      minimapDragRef.current = snap;
-      setMinimapDragging(true);
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {}
-      panCameraToMinimapPoint(e.clientX, e.clientY, snap);
-    };
-
-    const handleMinimapPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-      const snap = minimapDragRef.current;
-      if (!snap || snap.pointerId !== e.pointerId) return;
-      e.stopPropagation();
-      panCameraToMinimapPoint(e.clientX, e.clientY, snap);
-    };
-
-    const handleMinimapPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-      const snap = minimapDragRef.current;
-      if (!snap || snap.pointerId !== e.pointerId) return;
-      e.stopPropagation();
-      minimapDragRef.current = null;
-      setMinimapDragging(false);
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {}
-    };
 
     const stageClass = [
       "canvas-stage",
@@ -2000,335 +1568,37 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
 
         {/* Interactive Minimap */}
         {(items.length > 0 || sections.length > 0) && (
-          <div
-            className={`minimap ${minimapDragging ? "dragging" : ""}`}
-            style={{ width: minimapData.boxW, height: minimapData.boxH }}
-            title="Click or drag to pan viewport"
-            onPointerDown={handleMinimapPointerDown}
-            onPointerMove={handleMinimapPointerMove}
-            onPointerUp={handleMinimapPointerUp}
-            onPointerCancel={handleMinimapPointerUp}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <svg viewBox={`${minimapData.vbMinX} ${minimapData.vbMinY} ${minimapData.vbW} ${minimapData.vbH}`}>
-              {sections.map((s) => {
-                const sg = displayLayout.sections.get(s.id);
-                const sw = sg?.width ?? s.width;
-                const sh = sg?.height ?? s.height;
-                return (
-                  <rect
-                    key={s.id}
-                    x={sg?.x ?? s.x}
-                    y={sg?.y ?? s.y}
-                    width={sw}
-                    height={sh}
-                    rx={Math.min(4 * minimapData.pxToWorld, sw * 0.2, sh * 0.2)}
-                    fill={`${s.color}22`}
-                    stroke={`${s.color}88`}
-                    strokeWidth={1}
-                    vectorEffect="non-scaling-stroke"
-                  />
-                );
-              })}
-              {items.map((it) => {
-                const g = displayLayout.items.get(it.id);
-                const iw = g?.width ?? it.width;
-                const ih = g?.height ?? it.height;
-                return (
-                  <rect
-                    key={it.id}
-                    x={g?.x ?? it.x}
-                    y={g?.y ?? it.y}
-                    width={iw}
-                    height={ih}
-                    rx={Math.min(2 * minimapData.pxToWorld, iw * 0.25, ih * 0.25)}
-                    fill={it.kind === "note" ? "var(--minimap-note)" : "var(--minimap-item)"}
-                    opacity={0.85}
-                  />
-                );
-              })}
-              {comments
-                .filter((c) => c.status === "open")
-                .map((c) => {
-                  const { wx, wy } = getCommentWorldPos(c);
-                  return (
-                    <circle
-                      key={c.id}
-                      cx={wx}
-                      cy={wy}
-                      r={2.5 * minimapData.pxToWorld}
-                      fill="var(--pin-open)"
-                    />
-                  );
-                })}
-              {/* Subtle edge-to-edge hairlines + border ticks when zoomed deep into a long workspace */}
-              {minimapData.isTinyVp && (() => {
-                const tick = 5.5 * minimapData.pxToWorld;
-                const pad = 1.5 * minimapData.pxToWorld;
-                const left = minimapData.vbMinX;
-                const right = minimapData.vbMinX + minimapData.vbW;
-                const top = minimapData.vbMinY;
-                const bottom = minimapData.vbMinY + minimapData.vbH;
-                return (
-                  <g pointerEvents="none">
-                    <line
-                      x1={left}
-                      y1={minimapData.vpCy}
-                      x2={right}
-                      y2={minimapData.vpCy}
-                      stroke="var(--minimap-guide)"
-                      strokeWidth={1}
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <line
-                      x1={minimapData.vpCx}
-                      y1={top}
-                      x2={minimapData.vpCx}
-                      y2={bottom}
-                      stroke="var(--minimap-guide)"
-                      strokeWidth={1}
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    {/* Edge locator ticks */}
-                    <line
-                      x1={left + pad}
-                      y1={minimapData.vpCy}
-                      x2={left + pad + tick}
-                      y2={minimapData.vpCy}
-                      stroke="var(--minimap-vp-stroke)"
-                      strokeWidth={2}
-                      strokeLinecap="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <line
-                      x1={right - pad - tick}
-                      y1={minimapData.vpCy}
-                      x2={right - pad}
-                      y2={minimapData.vpCy}
-                      stroke="var(--minimap-vp-stroke)"
-                      strokeWidth={2}
-                      strokeLinecap="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <line
-                      x1={minimapData.vpCx}
-                      y1={top + pad}
-                      x2={minimapData.vpCx}
-                      y2={top + pad + tick}
-                      stroke="var(--minimap-vp-stroke)"
-                      strokeWidth={2}
-                      strokeLinecap="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <line
-                      x1={minimapData.vpCx}
-                      y1={bottom - pad - tick}
-                      x2={minimapData.vpCx}
-                      y2={bottom - pad}
-                      stroke="var(--minimap-vp-stroke)"
-                      strokeWidth={2}
-                      strokeLinecap="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  </g>
-                );
-              })()}
-              {/* True-scale viewport rectangle with high-contrast non-scaling halo + border */}
-              <rect
-                x={minimapData.vpMinX}
-                y={minimapData.vpMinY}
-                width={minimapData.vpW}
-                height={minimapData.vpH}
-                fill="none"
-                stroke="var(--minimap-vp-halo)"
-                strokeWidth={3}
-                vectorEffect="non-scaling-stroke"
-              />
-              <rect
-                x={minimapData.vpMinX}
-                y={minimapData.vpMinY}
-                width={minimapData.vpW}
-                height={minimapData.vpH}
-                fill="var(--minimap-vp-fill)"
-                stroke="var(--minimap-vp-stroke)"
-                strokeWidth={1.5}
-                vectorEffect="non-scaling-stroke"
-              />
-            </svg>
-          </div>
+          <CanvasMinimap
+            bounds={boardBounds}
+            sections={sections}
+            items={items}
+            comments={comments}
+            displayLayout={displayLayout}
+            cam={cam}
+            stageSize={stageSize}
+            getCommentWorldPos={getCommentWorldPos}
+            onPanToWorldPoint={panCameraToWorldPoint}
+          />
         )}
 
         {/* Custom Right-Click Context Menu */}
-        {contextMenu && (() => {
-          const estW = 216;
-          const estH =
-            contextMenu.kind === "asset"
-              ? 210
-              : contextMenu.kind === "canvas"
-                ? items.length > 0
-                  ? 136
-                  : 96
-                : 64;
-          const menuX = Math.max(
-            8,
-            Math.min(contextMenu.screenX, (typeof window !== "undefined" ? window.innerWidth : 1280) - estW - 8)
-          );
-          const menuY = Math.max(
-            8,
-            Math.min(contextMenu.screenY, (typeof window !== "undefined" ? window.innerHeight : 800) - estH - 8)
-          );
-
-          return (
-            <div
-              ref={contextMenuRef}
-              className="context-menu"
-              role="menu"
-              style={{ left: menuX, top: menuY }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-              onContextMenu={(e) => e.preventDefault()}
-            >
-              {contextMenu.kind === "asset" && (
-                <>
-                  <div className="context-menu-header" title={contextMenu.item.title}>
-                    <span className="context-menu-title">{contextMenu.item.title}</span>
-                    <span className="context-menu-version">v{contextMenu.revision.version}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item"
-                    onClick={() => {
-                      const target = contextMenu;
-                      setContextMenu(null);
-                      onSelectComment(null);
-                      onStartDraft({
-                        itemId: target.item.id,
-                        revisionId: target.revision.id,
-                        x: target.pinX,
-                        y: target.pinY,
-                        screenX: target.screenX,
-                        screenY: target.screenY,
-                      });
-                    }}
-                  >
-                    <MessageSquarePlus size={14} />
-                    <span>Add comment</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item"
-                    onClick={() => {
-                      const target = contextMenu;
-                      setContextMenu(null);
-                      onUploadRevision(target.item);
-                    }}
-                  >
-                    <Upload size={14} />
-                    <span>Upload revision</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item"
-                    onClick={() => {
-                      const target = contextMenu;
-                      setContextMenu(null);
-                      triggerAssetDownload(target.item, target.revision);
-                    }}
-                  >
-                    <Download size={14} />
-                    <span>Download</span>
-                  </button>
-                  <div className="context-menu-sep" role="separator" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item danger"
-                    onClick={() => {
-                      const target = contextMenu;
-                      setContextMenu(null);
-                      onDeleteItem(target.item.id);
-                    }}
-                  >
-                    <Trash2 size={14} />
-                    <span>Delete</span>
-                  </button>
-                </>
-              )}
-
-              {contextMenu.kind === "note" && (
-                <>
-                  <div className="context-menu-header" title={contextMenu.item.title}>
-                    <span className="context-menu-title">{contextMenu.item.title}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item danger"
-                    onClick={() => {
-                      const target = contextMenu;
-                      setContextMenu(null);
-                      onDeleteItem(target.item.id);
-                    }}
-                  >
-                    <Trash2 size={14} />
-                    <span>Delete note</span>
-                  </button>
-                </>
-              )}
-
-              {contextMenu.kind === "canvas" && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item"
-                    onClick={() => {
-                      const pos = { x: contextMenu.worldX, y: contextMenu.worldY };
-                      setContextMenu(null);
-                      onUploadAt(pos);
-                    }}
-                  >
-                    <Upload size={14} />
-                    <span>Upload asset</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item"
-                    onClick={() => {
-                      const pos = { x: contextMenu.worldX, y: contextMenu.worldY };
-                      setContextMenu(null);
-                      onAddNoteAt(pos);
-                    }}
-                  >
-                    <StickyNote size={14} />
-                    <span>Add sticky note</span>
-                  </button>
-                  {items.length > 0 && (
-                    <>
-                      <div className="context-menu-sep" role="separator" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="context-menu-item"
-                        onClick={() => {
-                          setContextMenu(null);
-                          onAutoLayout();
-                        }}
-                      >
-                        <LayoutGrid size={14} />
-                        <span>Tidy layout</span>
-                      </button>
-                    </>
-                  )}
-                </>
-              )}
-            </div>
-          );
-        })()}
+        {contextMenu && (
+          <CanvasContextMenu
+            menu={contextMenu}
+            menuRef={contextMenuRef}
+            hasItems={items.length > 0}
+            onClose={() => setContextMenu(null)}
+            onStartComment={(draft) => {
+              onSelectComment(null);
+              onStartDraft(draft);
+            }}
+            onUploadRevision={onUploadRevision}
+            onDeleteItem={onDeleteItem}
+            onUploadAt={onUploadAt}
+            onAddNoteAt={onAddNoteAt}
+            onAutoLayout={onAutoLayout}
+          />
+        )}
       </div>
     );
   }

@@ -1,10 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import type React from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
-  Check,
   ChevronRight,
   Columns2,
-  Copy,
   Eye,
   EyeOff,
   FileDown,
@@ -21,7 +20,6 @@ import {
 } from "lucide-react";
 import type {
   CanvasItem,
-  CommentThread,
   HistoryEvent,
   Page,
   PageDetail,
@@ -31,12 +29,19 @@ import type {
 } from "../shared/types.js";
 import { buildPagePath, computeDisplaySize } from "../shared/utils.js";
 import { api } from "./api.js";
-import { isSupportedImageFile, readFileAsDataUrl, SUPPORTED_IMAGE_ACCEPT } from "./utils.js";
+import {
+  isSupportedImageFile,
+  readFileAsDataUrl,
+  SUPPORTED_IMAGE_ACCEPT,
+  safeStorageGet,
+  safeStorageSet,
+} from "./utils.js";
 import {
   CommentPopover,
   type DraftPin,
   type PendingAttachment,
 } from "./components/CommentPopover.js";
+import { EmptyPageCard, EmptyWorkspaceCard } from "./components/EmptyCanvasState.js";
 import {
   InfiniteCanvas,
   type CanvasTool,
@@ -44,6 +49,8 @@ import {
 } from "./components/InfiniteCanvas.js";
 import { RightPanel, type CommentFilter } from "./components/RightPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
+import { type ConfirmModalState, WorkspaceModals } from "./components/WorkspaceModals.js";
+import { useTheme } from "./hooks/useTheme.js";
 
 function getNaturalImageSize(dataUrl: string): Promise<{ width: number; height: number } | null> {
   return new Promise((resolve) => {
@@ -84,23 +91,6 @@ function parseBrowserRoute(): {
     return { pageId, commentId, itemId };
   }
   return { commentId, itemId };
-}
-
-type ThemePreference = "system" | "light" | "dark";
-
-function readStoredTheme(): ThemePreference {
-  try {
-    const raw = localStorage.getItem("pinboard.theme");
-    if (raw === "light" || raw === "dark" || raw === "system") return raw;
-  } catch {
-    // ignore
-  }
-  return "system";
-}
-
-function getSystemTheme(): "light" | "dark" {
-  if (typeof window === "undefined" || !window.matchMedia) return "light";
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 interface PendingAiUpdate {
@@ -160,6 +150,10 @@ function formatPendingAiUpdate(u: PendingAiUpdate): string {
     : `${total} new updates on ${target}`;
 }
 
+function hasDraftContent(d: DraftPin): boolean {
+  return d.body.trim().length > 0 || d.attachments.length > 0;
+}
+
 export const App: React.FC = () => {
   const canvasRef = useRef<InfiniteCanvasHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -167,42 +161,7 @@ export const App: React.FC = () => {
   const uploadWorldPosRef = useRef<{ x: number; y: number } | null>(null);
   const noteWorldPosRef = useRef<{ x: number; y: number } | null>(null);
 
-  const [themePref, setThemePref] = useState<ThemePreference>(readStoredTheme);
-  const [systemTheme, setSystemTheme] = useState<"light" | "dark">(getSystemTheme);
-  const resolvedTheme = themePref === "system" ? systemTheme : themePref;
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = resolvedTheme;
-  }, [resolvedTheme]);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (e: MediaQueryListEvent) => setSystemTheme(e.matches ? "dark" : "light");
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  const cycleTheme = useCallback(() => {
-    setThemePref((prev) => {
-      // Ergonomic cycle: first click from System immediately flips the visible theme,
-      // second click switches to the opposite explicit theme, third click returns to System.
-      let next: ThemePreference;
-      if (prev === "system") {
-        next = systemTheme === "dark" ? "light" : "dark";
-      } else if (prev === (systemTheme === "dark" ? "light" : "dark")) {
-        next = systemTheme;
-      } else {
-        next = "system";
-      }
-      try {
-        localStorage.setItem("pinboard.theme", next);
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, [systemTheme]);
+  const { themePref, resolvedTheme, cycleTheme } = useTheme();
 
   const [workspace, setWorkspace] = useState<WorkspaceTree | null>(null);
   const [initialLoaded, setInitialLoaded] = useState(false);
@@ -218,18 +177,12 @@ export const App: React.FC = () => {
     typeof window !== "undefined" ? window.innerWidth >= 1100 : true
   );
   const [leftWidth, setLeftWidth] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem("pinboard.leftSidebarW"));
-      if (Number.isFinite(saved) && saved >= 200 && saved <= 420) return saved;
-    } catch {}
-    return 268;
+    const saved = Number(safeStorageGet("pinboard.leftSidebarW"));
+    return Number.isFinite(saved) && saved >= 200 && saved <= 420 ? saved : 268;
   });
   const [rightWidth, setRightWidth] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem("pinboard.rightSidebarW"));
-      if (Number.isFinite(saved) && saved >= 260 && saved <= 520) return saved;
-    } catch {}
-    return 344;
+    const saved = Number(safeStorageGet("pinboard.rightSidebarW"));
+    return Number.isFinite(saved) && saved >= 260 && saved <= 520 ? saved : 344;
   });
   const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
 
@@ -264,12 +217,10 @@ export const App: React.FC = () => {
         setResizingSide(null);
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
-        try {
-          localStorage.setItem(
-            side === "left" ? "pinboard.leftSidebarW" : "pinboard.rightSidebarW",
-            String(latest)
-          );
-        } catch {}
+        safeStorageSet(
+          side === "left" ? "pinboard.leftSidebarW" : "pinboard.rightSidebarW",
+          String(latest)
+        );
       };
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
@@ -292,7 +243,6 @@ export const App: React.FC = () => {
   const [refreshingUpdate, setRefreshingUpdate] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
-  const [copiedEmptyPrompt, setCopiedEmptyPrompt] = useState(false);
 
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -307,8 +257,6 @@ export const App: React.FC = () => {
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-
-  const hasDraftContent = (d: DraftPin) => d.body.trim().length > 0 || d.attachments.length > 0;
 
   const dismissActiveDraft = useCallback(() => {
     setDraftPins((prev) => prev.filter(hasDraftContent));
@@ -357,12 +305,7 @@ export const App: React.FC = () => {
   const [projectModal, setProjectModal] = useState(false);
   const [pageModal, setPageModal] = useState<{ project: Project } | null>(null);
   const [noteModal, setNoteModal] = useState(false);
-  const [confirmModal, setConfirmModal] = useState<{
-    title: string;
-    message: string;
-    confirmLabel?: string;
-    onConfirm: () => Promise<void> | void;
-  } | null>(null);
+  const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [modalBusy, setModalBusy] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
@@ -1291,7 +1234,7 @@ export const App: React.FC = () => {
                     );
                     const fallbackProject =
                       sameProject || ws.projects.find((p) => p.pages.length > 0);
-                    if (fallbackProject && fallbackProject.pages[0]) {
+                    if (fallbackProject?.pages[0]) {
                       await navigateToPage(fallbackProject, fallbackProject.pages[0]);
                     } else {
                       setPageDetail(null);
@@ -1311,9 +1254,7 @@ export const App: React.FC = () => {
               onPointerDown={(e) => startSidebarResize("left", e)}
               onDoubleClick={() => {
                 setLeftWidth(268);
-                try {
-                  localStorage.setItem("pinboard.leftSidebarW", "268");
-                } catch {}
+                safeStorageSet("pinboard.leftSidebarW", "268");
               }}
             />
           </>
@@ -1477,44 +1418,19 @@ export const App: React.FC = () => {
                 onAnchorChange={handleAnchorChange}
               />
 
-              {pageDetail.items.length === 0 && pageDetail.sections.length === 0 && (() => {
-                const pagePrompt = `Capture screenshots of the UI I'm working on and upload them to Pinboard (--project ${pageDetail.project.slug} --page ${pageDetail.page.path}).`;
-                return (
-                  <div className="canvas-empty">
-                    <div className="empty-card">
-                      <h2>{pageDetail.page.title}</h2>
-                      <p>
-                        Ask your coding agent to publish screenshots to this board — you review,
-                        compare, and pin comments here.
-                      </p>
-                      <div className="empty-prompt-box">{pagePrompt}</div>
-                      <div className="empty-actions">
-                        <button
-                          className="btn primary"
-                          onClick={() => {
-                            void copyToClipboard(pagePrompt, "Copied prompt for your agent");
-                            setCopiedEmptyPrompt(true);
-                            window.setTimeout(() => setCopiedEmptyPrompt(false), 1600);
-                          }}
-                        >
-                          {copiedEmptyPrompt ? <Check size={14} /> : <Copy size={14} />}
-                          {copiedEmptyPrompt ? "Copied prompt" : "Copy prompt for agent"}
-                        </button>
-                        <button
-                          className="btn"
-                          onClick={() => {
-                            revisionTargetRef.current = null;
-                            uploadWorldPosRef.current = null;
-                            fileInputRef.current?.click();
-                          }}
-                        >
-                          <Upload size={14} /> Upload manually
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
+              {pageDetail.items.length === 0 && pageDetail.sections.length === 0 && (
+                <EmptyPageCard
+                  title={pageDetail.page.title}
+                  projectSlug={pageDetail.project.slug}
+                  pagePath={pageDetail.page.path}
+                  onCopyPrompt={(prompt) => void copyToClipboard(prompt, "Copied prompt for your agent")}
+                  onManualUpload={() => {
+                    revisionTargetRef.current = null;
+                    uploadWorldPosRef.current = null;
+                    fileInputRef.current?.click();
+                  }}
+                />
+              )}
 
               <CommentPopover
                 draftPin={activeDraft}
@@ -1596,61 +1512,17 @@ export const App: React.FC = () => {
               />
             </>
           ) : (
-            <div className="canvas-stage">
-              <div className="canvas-empty">
-                {!initialLoaded ? (
-                  <div className="empty-card">
-                    <h2>Loading Pinboard…</h2>
-                    <p>Connecting to your local workspace.</p>
-                  </div>
-                ) : loadError ? (
-                  <div className="empty-card">
-                    <h2>Unable to connect</h2>
-                    <p>{loadError}</p>
-                    <button className="btn primary" onClick={() => void resolveInitial()}>
-                      Retry
-                    </button>
-                  </div>
-                ) : (() => {
-                  const welcomePrompt =
-                    "Capture screenshots of a few UI screens I recently worked on, upload them to Pinboard, and open the board locally so I can pin comments.";
-                  return (
-                    <div className="empty-card">
-                      <h2>Your coding agent runs the board</h2>
-                      <p>
-                        Paste this into Antigravity, Codex, Claude Code, or any CLI-capable agent
-                        inside your UI project — it will create the board and upload screenshots
-                        automatically.
-                      </p>
-                      <div className="empty-prompt-box">{welcomePrompt}</div>
-                      <div className="empty-actions">
-                        <button
-                          className="btn primary"
-                          onClick={() => {
-                            void copyToClipboard(welcomePrompt, "Copied prompt for your agent");
-                            setCopiedEmptyPrompt(true);
-                            window.setTimeout(() => setCopiedEmptyPrompt(false), 1600);
-                          }}
-                        >
-                          {copiedEmptyPrompt ? <Check size={14} /> : <Copy size={14} />}
-                          {copiedEmptyPrompt ? "Copied prompt" : "Copy prompt for agent"}
-                        </button>
-                        <button
-                          className="btn"
-                          onClick={() => {
-                            setFormName("");
-                            setFormExtra("");
-                            setProjectModal(true);
-                          }}
-                        >
-                          Create blank board
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-            </div>
+            <EmptyWorkspaceCard
+              initialLoaded={initialLoaded}
+              loadError={loadError}
+              onRetry={() => void resolveInitial()}
+              onCopyPrompt={(prompt) => void copyToClipboard(prompt, "Copied prompt for your agent")}
+              onCreateBlankBoard={() => {
+                setFormName("");
+                setFormExtra("");
+                setProjectModal(true);
+              }}
+            />
           )}
 
           {pendingAiUpdate && (
@@ -1695,9 +1567,7 @@ export const App: React.FC = () => {
               onPointerDown={(e) => startSidebarResize("right", e)}
               onDoubleClick={() => {
                 setRightWidth(344);
-                try {
-                  localStorage.setItem("pinboard.rightSidebarW", "344");
-                } catch {}
+                safeStorageSet("pinboard.rightSidebarW", "344");
               }}
             />
             <RightPanel
@@ -1763,290 +1633,94 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Create Project Modal */}
-      {projectModal && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!modalBusy) setProjectModal(false);
-          }}
-        >
-          <form
-            className="modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="New Project"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!formName.trim() || modalBusy) return;
-              setModalBusy(true);
-              try {
-                const { project } = await api.createProject({
-                  name: formName.trim(),
-                });
-                const { page } = await api.createPage(project.id, { title: "Overview" });
-                setProjectModal(false);
-                await loadWorkspace();
-                await navigateToPage(project, page);
-              } catch (err) {
-                toast(err instanceof Error ? err.message : "Failed to create project");
-              } finally {
-                setModalBusy(false);
-              }
-            }}
-          >
-            <div className="modal-head">New Project</div>
-            <div className="modal-body">
-              <div className="field">
-                <label htmlFor="pb-proj-name">Project Name</label>
-                <input
-                  id="pb-proj-name"
-                  autoFocus
-                  placeholder="e.g. my-web-app"
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                />
-              </div>
-              <p className="modal-hint">
-                Tip: your coding agent creates and links projects automatically via git when it runs{" "}
-                <code>pinboard upload</code>.
-              </p>
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="btn"
-                disabled={modalBusy}
-                onClick={() => setProjectModal(false)}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="btn primary" disabled={modalBusy || !formName.trim()}>
-                Create Project
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Create Page Modal */}
-      {pageModal && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!modalBusy) setPageModal(null);
-          }}
-        >
-          <form
-            className="modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`New Page in ${pageModal.project.name}`}
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!formName.trim() || modalBusy) return;
-              setModalBusy(true);
-              try {
-                const { page } = await api.createPage(pageModal.project.id, {
-                  title: formName.trim(),
-                  description: formExtra.trim() || undefined,
-                });
-                const proj = pageModal.project;
-                setPageModal(null);
-                await loadWorkspace();
-                await navigateToPage(proj, page);
-              } catch (err) {
-                toast(err instanceof Error ? err.message : "Failed to create page");
-              } finally {
-                setModalBusy(false);
-              }
-            }}
-          >
-            <div className="modal-head">New Page in {pageModal.project.name}</div>
-            <div className="modal-body">
-              <div className="field">
-                <label htmlFor="pb-page-title">Title</label>
-                <input
-                  id="pb-page-title"
-                  autoFocus
-                  placeholder="e.g. PR #206 Redesign or Admin Panel"
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pb-page-desc">Description (optional)</label>
-                <input
-                  id="pb-page-desc"
-                  placeholder="Short context for this review board"
-                  value={formExtra}
-                  onChange={(e) => setFormExtra(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="btn"
-                disabled={modalBusy}
-                onClick={() => setPageModal(null)}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="btn primary" disabled={modalBusy || !formName.trim()}>
-                Create Page
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Add Note Modal */}
-      {noteModal && pageDetail && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!modalBusy) setNoteModal(false);
-          }}
-        >
-          <form
-            className="modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Add Sticky Note"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const targetPageId = pageDetail.page.id;
-              if (modalBusy || isNavigating || selectedPageIdRef.current !== targetPageId) return;
-              if (!formName.trim() && !formExtra.trim()) return;
-              setModalBusy(true);
-              try {
-                const pos = noteWorldPosRef.current;
-                noteWorldPosRef.current = null;
-                await api.createNote(targetPageId, {
-                  title: formName.trim() || "Note",
-                  body: formExtra.trim(),
-                  x: pos ? Math.round(pos.x - 190) : undefined,
-                  y: pos ? Math.round(pos.y - 110) : undefined,
-                });
-                setNoteModal(false);
-                await refreshPageIfActive(targetPageId);
-              } catch (err) {
-                toast(err instanceof Error ? err.message : "Failed to add note");
-              } finally {
-                setModalBusy(false);
-              }
-            }}
-          >
-            <div className="modal-head">Add Sticky Note</div>
-            <div className="modal-body">
-              <div className="field">
-                <label htmlFor="pb-note-title">Title</label>
-                <input
-                  id="pb-note-title"
-                  autoFocus
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pb-note-body">Content</label>
-                <textarea
-                  id="pb-note-body"
-                  rows={5}
-                  placeholder="Context, questions, or review instructions..."
-                  value={formExtra}
-                  onChange={(e) => setFormExtra(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="btn"
-                disabled={modalBusy}
-                onClick={() => setNoteModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn primary"
-                disabled={modalBusy || isNavigating || (!formName.trim() && !formExtra.trim())}
-              >
-                Add Note
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Confirm Modal */}
-      {confirmModal && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!confirmBusy) setConfirmModal(null);
-          }}
-        >
-          <div
-            className="modal-card confirm-modal"
-            role="alertdialog"
-            aria-modal="true"
-            aria-label={confirmModal.title}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-head">{confirmModal.title}</div>
-            <div className="modal-body">
-              <p className="confirm-message">{confirmModal.message}</p>
-            </div>
-            <div className="modal-foot">
-              <button
-                className="btn"
-                autoFocus
-                disabled={confirmBusy}
-                onClick={() => setConfirmModal(null)}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn danger"
-                disabled={confirmBusy}
-                onClick={async () => {
-                  setConfirmBusy(true);
-                  try {
-                    await confirmModal.onConfirm();
-                    setConfirmModal(null);
-                  } catch (err) {
-                    toast(err instanceof Error ? err.message : "Action failed");
-                  } finally {
-                    setConfirmBusy(false);
-                  }
-                }}
-              >
-                {confirmModal.confirmLabel || "Delete"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Lightbox */}
-      {lightbox && (
-        <div
-          className="lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightbox.caption || "Image preview"}
-          onClick={() => setLightbox(null)}
-        >
-          <img src={lightbox.src} alt={lightbox.caption} />
-          <div className="lightbox-caption">{lightbox.caption} (click anywhere or press Esc to close)</div>
-        </div>
-      )}
+      <WorkspaceModals
+        projectModal={projectModal}
+        pageModal={pageModal}
+        noteModal={noteModal}
+        hasActivePage={Boolean(pageDetail)}
+        confirmModal={confirmModal}
+        lightbox={lightbox}
+        formName={formName}
+        formExtra={formExtra}
+        modalBusy={modalBusy}
+        confirmBusy={confirmBusy}
+        isNavigating={isNavigating}
+        onFormNameChange={setFormName}
+        onFormExtraChange={setFormExtra}
+        onCloseProjectModal={() => setProjectModal(false)}
+        onClosePageModal={() => setPageModal(null)}
+        onCloseNoteModal={() => setNoteModal(false)}
+        onCloseConfirmModal={() => setConfirmModal(null)}
+        onCloseLightbox={() => setLightbox(null)}
+        onSubmitProject={async () => {
+          if (!formName.trim() || modalBusy) return;
+          setModalBusy(true);
+          try {
+            const { project } = await api.createProject({ name: formName.trim() });
+            const { page } = await api.createPage(project.id, { title: "Overview" });
+            setProjectModal(false);
+            await loadWorkspace();
+            await navigateToPage(project, page);
+          } catch (err) {
+            toast(err instanceof Error ? err.message : "Failed to create project");
+          } finally {
+            setModalBusy(false);
+          }
+        }}
+        onSubmitPage={async () => {
+          if (!pageModal || !formName.trim() || modalBusy) return;
+          setModalBusy(true);
+          try {
+            const { page } = await api.createPage(pageModal.project.id, {
+              title: formName.trim(),
+              description: formExtra.trim() || undefined,
+            });
+            const proj = pageModal.project;
+            setPageModal(null);
+            await loadWorkspace();
+            await navigateToPage(proj, page);
+          } catch (err) {
+            toast(err instanceof Error ? err.message : "Failed to create page");
+          } finally {
+            setModalBusy(false);
+          }
+        }}
+        onSubmitNote={async () => {
+          if (!pageDetail) return;
+          const targetPageId = pageDetail.page.id;
+          if (modalBusy || isNavigating || selectedPageIdRef.current !== targetPageId) return;
+          if (!formName.trim() && !formExtra.trim()) return;
+          setModalBusy(true);
+          try {
+            const pos = noteWorldPosRef.current;
+            noteWorldPosRef.current = null;
+            await api.createNote(targetPageId, {
+              title: formName.trim() || "Note",
+              body: formExtra.trim(),
+              x: pos ? Math.round(pos.x - 190) : undefined,
+              y: pos ? Math.round(pos.y - 110) : undefined,
+            });
+            setNoteModal(false);
+            await refreshPageIfActive(targetPageId);
+          } catch (err) {
+            toast(err instanceof Error ? err.message : "Failed to add note");
+          } finally {
+            setModalBusy(false);
+          }
+        }}
+        onConfirmAction={async () => {
+          if (!confirmModal) return;
+          setConfirmBusy(true);
+          try {
+            await confirmModal.onConfirm();
+            setConfirmModal(null);
+          } catch (err) {
+            toast(err instanceof Error ? err.message : "Action failed");
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+      />
 
       {/* Toast */}
       {toastMsg && <div className="toast">{toastMsg}</div>}

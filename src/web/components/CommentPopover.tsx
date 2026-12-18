@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import type React from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ImagePlus, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
 import type { CanvasItem, CommentAttachment, CommentThread } from "../../shared/types.js";
 import { isSupportedImageFile, MOD_KEY, readFileAsDataUrl, SUPPORTED_IMAGE_ACCEPT } from "../utils.js";
@@ -62,7 +63,7 @@ async function filesToPendingAttachments(
     try {
       const dataUrl = await readFileAsDataUrl(file);
       const ext = file.type === "image/jpeg" ? ".jpg" : file.type === "image/webp" ? ".webp" : file.type === "image/gif" ? ".gif" : ".png";
-      const filename = file.name && file.name.trim() ? file.name : `pasted-image-${Date.now()}${ext}`;
+      const filename = file.name?.trim() ? file.name : `pasted-image-${Date.now()}${ext}`;
       results.push({
         id: `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
         filename,
@@ -128,11 +129,14 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const popoverKey = draftPin?.id ?? activeComment?.id ?? null;
+
   useEffect(() => {
+    if (!popoverKey) return;
     setText("");
     setReplyAttachments([]);
     setEditing(false);
-    setEditText(activeComment?.body || "");
+    setEditText("");
     setDropActive(false);
     const t = setTimeout(() => {
       const el = inputRef.current;
@@ -142,7 +146,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
       el.setSelectionRange(len, len);
     }, 20);
     return () => clearTimeout(t);
-  }, [draftPin?.id, activeComment?.id]);
+  }, [popoverKey]);
 
   if (!draftPin && !activeComment) return null;
 

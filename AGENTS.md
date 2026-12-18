@@ -19,16 +19,18 @@ When a user asks you to install and use Pinboard from this repository:
 ## Repo Layout
 
 - `src/shared/` — Shared TypeScript types (`types.ts`), pure utilities (`utils.ts`: `slugify`, `computeDisplaySize`, `buildPagePath`), and build-injected version (`version.ts`).
-- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`) backed by built-in `node:sqlite` (`~/.pinboard/pinboard.db` + `~/.pinboard/assets/`).
-- `src/cli/` — `pinboard` CLI (`index.ts`), background daemon lifecycle (`client.ts`), git worktree isolation (worktree binding only updates after commands succeed), atomic `batch` validation, revision stacking, and comment CRUD.
-- `src/web/` — React + TypeScript + Vite infinite canvas UI (`App.tsx`, `InfiniteCanvas.tsx`, `CommentPopover.tsx`, `Sidebar.tsx`, `RightPanel.tsx`, `utils.ts`, `styles.css`) with dark/light/system theming, responsive topbar, aspect-adaptive minimap, keyboard accessibility, and live SSE sync.
+- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`, `http.ts`), offline HTML snapshot export (`snapshot.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`) backed by built-in `node:sqlite` (`~/.pinboard/pinboard.db` + `~/.pinboard/assets/`).
+- `src/cli/` — `pinboard` CLI (`index.ts`), arg parser (`args.ts`), git worktree isolation (`git-context.ts`: binding only updates after commands succeed), and background daemon lifecycle (`client.ts`).
+- `src/web/` — React + TypeScript + Vite infinite canvas UI (`App.tsx`, `canvas/layout.ts`, `hooks/useTheme.ts`, `components/`, `utils.ts`, `styles.css`) with dark/light/system theming, custom right-click context menu, non-blocking AI update banner, aspect-adaptive minimap, and live SSE sync.
 - `bin/pinboard.mjs` — CLI entrypoint with a Node `>= 24` runtime guard.
 - `skills/pinboard/SKILL.md` — Agent skill linked into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if present).
-- `test/pinboard.test.mjs` — End-to-end integration tests (`pnpm test`) running in isolated temp directories.
+- `test/` — Fast unit tests (`unit.test.mjs`) and isolated API/SSE/CLI integration tests (`api-crud-sse.test.mjs`, `pinboard.test.mjs`).
 
 ## Development Commands
 
+- `pnpm verify` — Run full verification (`typecheck`, `lint`, `build`, `test`).
 - `pnpm build` — Build both frontend (`dist/web/`) and Node bundles (`dist/server.js`, `dist/cli.js`).
-- `pnpm typecheck` — TypeScript check across server, CLI, and frontend.
-- `pnpm test` — Run all SQLite, API, and CLI end-to-end tests in isolated temp directories.
+- `pnpm typecheck` — Strict TypeScript check (`noUnusedLocals` + `noUnusedParameters`) across server, CLI, and frontend.
+- `pnpm lint` — Run Biome linter across source, scripts, and tests.
+- `pnpm test` — Run all unit, API/SSE, SQLite, and CLI end-to-end tests in isolated temp directories.
 - `pnpm install:global` — Install a standalone runtime copy into `~/.pinboard/install/`, link `~/.local/bin/pinboard`, and link `SKILL.md` into Antigravity, Codex, and Claude Code skill folders.

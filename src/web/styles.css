@@ -1748,18 +1748,6 @@ select {
   border-color: var(--accent);
 }
 
-.empty-cmd {
-  text-align: left;
-  background: var(--code-bg);
-  color: var(--code-fg);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  overflow-x: auto;
-  margin-bottom: 14px;
-}
-
 /* Modals & Lightbox */
 .modal-backdrop {
   position: fixed;
@@ -2120,14 +2108,6 @@ select {
 @media (max-width: 1120px) {
   .topbar-center .kbd {
     display: none;
-  }
-
-  .topbar-action-btn .btn-label {
-    display: none;
-  }
-
-  .topbar-action-btn {
-    padding: 6px 8px;
   }
 }
 

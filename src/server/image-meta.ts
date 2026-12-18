@@ -1,6 +1,6 @@
 import path from "node:path";
 
-export interface ImageDimensions {
+interface ImageDimensions {
   width: number;
   height: number;
   mimeType: string;

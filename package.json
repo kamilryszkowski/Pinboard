@@ -50,7 +50,9 @@
     "build": "pnpm run build:web && pnpm run build:node",
     "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint",
     "test": "pnpm run build:node && node --test test/*.test.mjs",
+    "verify": "pnpm run typecheck && pnpm run lint && pnpm run build && pnpm run test",
     "start": "node dist/server.js",
     "install:global": "node scripts/install-skills.mjs"
   },
@@ -59,6 +61,7 @@
   },
   "packageManager": "pnpm@12.5.1",
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",

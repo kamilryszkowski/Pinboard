@@ -6,7 +6,7 @@ import { ensureDataDirs, getBaseUrl, getConfig, type PinboardConfig } from "../s
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export interface HealthResponse {
+interface HealthResponse {
   ok: boolean;
   name: string;
   version: string;

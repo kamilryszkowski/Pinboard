@@ -29,21 +29,21 @@ pnpm dev:web
 ## Project Layout
 
 - `src/shared/` — Shared TypeScript types (`types.ts`), pure utilities (`utils.ts`), and build-injected version (`version.ts`)
-- `src/server/` — Zero-dependency Node HTTP + SSE server, SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`)
-- `src/cli/` — `pinboard` CLI, background daemon lifecycle (`client.ts`), git worktree isolation, and skill installer
-- `src/web/` — React + TypeScript infinite canvas UI (`App.tsx`, `InfiniteCanvas.tsx`, `CommentPopover.tsx`, `Sidebar.tsx`, `RightPanel.tsx`, `utils.ts`, `styles.css`)
+- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`, `http.ts`), offline HTML snapshot export (`snapshot.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`)
+- `src/cli/` — `pinboard` CLI (`index.ts`), arg parser (`args.ts`), git worktree/URL targeting (`git-context.ts`), and daemon lifecycle (`client.ts`)
+- `src/web/` — React + TypeScript infinite canvas UI (`App.tsx`, `canvas/layout.ts`, `hooks/useTheme.ts`, `components/`, `utils.ts`, `styles.css`)
 - `skills/pinboard/SKILL.md` — Agent skill instructions for Antigravity, Codex, and Claude Code
-- `test/pinboard.test.mjs` — End-to-end integration tests running in isolated temp directories
+- `test/` — Fast unit tests (`unit.test.mjs`) plus isolated end-to-end API/SSE/CLI suites (`api-crud-sse.test.mjs`, `pinboard.test.mjs`)
 
 ## Verification Checklist
 
 Before opening a pull request, make sure all checks pass:
 
 ```bash
-pnpm typecheck
-pnpm build
-pnpm test
+pnpm verify
 ```
+
+(`pnpm verify` runs `pnpm typecheck`, `pnpm lint`, `pnpm build`, and `pnpm test`.)
 
 ## Pull Request Guidelines
 

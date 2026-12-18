@@ -9,17 +9,17 @@
       content="Local infinite canvas for visual reviews and pinned comments with local AI coding agents."
     />
     <script>
-      (function () {
+      (() => {
         try {
-          var pref = localStorage.getItem("pinboard.theme");
-          var resolved =
+          const pref = localStorage.getItem("pinboard.theme");
+          const resolved =
             pref === "dark" || pref === "light"
               ? pref
-              : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+              : window.matchMedia?.("(prefers-color-scheme: dark)").matches
                 ? "dark"
                 : "light";
           document.documentElement.dataset.theme = resolved;
-        } catch (e) {}
+        } catch {}
       })();
     </script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />

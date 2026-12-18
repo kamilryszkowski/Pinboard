@@ -1,0 +1,306 @@
+import type { CanvasItem, ItemRevision, Section } from "../../shared/types.js";
+
+export const MIN_ZOOM = 0.08;
+export const MAX_ZOOM = 6;
+export const CARD_HEADER_OFFSET = 32;
+export const COMPARE_GAP = 20;
+export const COMPARE_SUBHEADER_OFFSET = 30;
+
+export interface ItemDisplayGeom {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isCompare: boolean;
+  beforeH: number;
+  afterH: number;
+}
+
+export interface SectionDisplayGeom {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DisplayLayout {
+  items: Map<string, ItemDisplayGeom>;
+  sections: Map<string, SectionDisplayGeom>;
+}
+
+export interface ResolvedRevisions {
+  latest: ItemRevision | undefined;
+  beforeRev: ItemRevision | undefined;
+  afterRev: ItemRevision | undefined;
+  isCompare: boolean;
+}
+
+export function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function formatKb(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function getLatestRevision(item: CanvasItem): ItemRevision | undefined {
+  return item.revisions[item.revisions.length - 1];
+}
+
+export function getRevisionHeight(
+  itemWidth: number,
+  rev: ItemRevision | undefined,
+  fallbackHeight: number
+): number {
+  if (rev && rev.naturalWidth > 0 && rev.naturalHeight > 0) {
+    return Math.max(1, Math.round(itemWidth * (rev.naturalHeight / rev.naturalWidth)));
+  }
+  return fallbackHeight;
+}
+
+export function formatRevisionOption(r: ItemRevision, item: CanvasItem): string {
+  const len = item.revisions.length;
+  const isLatest = r.id === item.revisions[len - 1]?.id;
+  const isPrev = len > 1 && r.id === item.revisions[len - 2]?.id;
+  const suffix = r.label ? ` · ${r.label}` : "";
+  if (isLatest) return `Latest · v${r.version}${suffix}`;
+  if (isPrev) return `Prev · v${r.version}${suffix}`;
+  return `v${r.version}${suffix}`;
+}
+
+export function resolveItemRevisions(
+  item: CanvasItem,
+  compareMode: boolean,
+  beforeRevisionOverrides: Record<string, string>,
+  viewRevisionOverrides: Record<string, string>
+): ResolvedRevisions {
+  const latest = getLatestRevision(item);
+  const viewId = viewRevisionOverrides[item.id];
+  const afterRev = (viewId && item.revisions.find((r) => r.id === viewId)) || latest;
+  const afterIdx = afterRev ? item.revisions.findIndex((r) => r.id === afterRev.id) : -1;
+  const defaultBefore =
+    item.revisions.length > 1 ? item.revisions[afterIdx > 0 ? afterIdx - 1 : 0] : undefined;
+  const beforeId = beforeRevisionOverrides[item.id];
+  const beforeRev = (beforeId && item.revisions.find((r) => r.id === beforeId)) || defaultBefore;
+  const isCompare =
+    compareMode && item.kind === "image" && item.revisions.length > 1 && !!beforeRev && !!afterRev;
+  return { latest, beforeRev, afterRev, isCompare };
+}
+
+/**
+ * Pure render-time display geometry:
+ * 1. Horizontal: when side-by-side compare is ON, expanded multi-revision cards shift sibling
+ *    cards to their right on the same row and widen enclosing sections cleanly.
+ * 2. Vertical: when a card's displayed revision is shorter or taller than its stored height,
+ *    pull up or push down subsequent rows and stacked sections without overlaps or DB mutation.
+ */
+export function computeDisplayLayout(
+  items: CanvasItem[],
+  sections: Section[],
+  resolveRevisions: (item: CanvasItem) => ResolvedRevisions
+): DisplayLayout {
+  const CARD_CHROME_H = 76;
+  const MIN_ROW_GAP = 44;
+  const MIN_COL_GAP = 36;
+  const SECTION_PAD_X = 48;
+  const SECTION_PAD_BOTTOM = 48;
+  const MIN_SECTION_GAP = 48;
+
+  const itemGeom = new Map<string, ItemDisplayGeom>();
+  const sectionGeom = new Map<string, SectionDisplayGeom>();
+
+  const layoutBucket = (bucket: CanvasItem[], containerShiftX: number, containerShiftY: number) => {
+    const sorted = [...bucket].sort((a, b) => a.y - b.y || a.x - b.x);
+    const rows: CanvasItem[][] = [];
+    for (const it of sorted) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow && Math.abs(it.y - lastRow[0].y) <= 80) {
+        lastRow.push(it);
+      } else {
+        rows.push([it]);
+      }
+    }
+
+    let rowShiftY = 0;
+    let prevRowDisplayBottom: number | null = null;
+    let maxRight = -Infinity;
+    let maxBottom = -Infinity;
+
+    for (const row of rows) {
+      row.sort((a, b) => a.x - b.x);
+      let shiftX = 0;
+      let prevRight: number | null = null;
+      let rowBaselineH = 0;
+      let rowDisplayedH = 0;
+      let thisRowDisplayBottom = -Infinity;
+
+      let rowMinY = Infinity;
+      for (const it of row) rowMinY = Math.min(rowMinY, it.y);
+      let effectiveRowShiftY = rowShiftY;
+      if (prevRowDisplayBottom !== null) {
+        const minTop = prevRowDisplayBottom + MIN_ROW_GAP;
+        const projectedTop = rowMinY + containerShiftY + effectiveRowShiftY;
+        if (projectedTop < minTop) {
+          effectiveRowShiftY += minTop - projectedTop;
+        }
+      }
+
+      for (const it of row) {
+        let displayX = it.x + containerShiftX + shiftX;
+        const displayY = it.y + containerShiftY + effectiveRowShiftY;
+
+        if (prevRight !== null && displayX < prevRight + MIN_COL_GAP) {
+          const bumpX = prevRight + MIN_COL_GAP - displayX;
+          shiftX += bumpX;
+          displayX += bumpX;
+        }
+
+        if (it.kind !== "image") {
+          itemGeom.set(it.id, {
+            x: displayX,
+            y: displayY,
+            width: it.width,
+            height: it.height,
+            isCompare: false,
+            beforeH: it.height,
+            afterH: it.height,
+          });
+          rowBaselineH = Math.max(rowBaselineH, it.height);
+          rowDisplayedH = Math.max(rowDisplayedH, it.height);
+          prevRight = displayX + it.width;
+          maxRight = Math.max(maxRight, prevRight);
+          const cardBottom = displayY + it.height + 24;
+          thisRowDisplayBottom = Math.max(thisRowDisplayBottom, cardBottom);
+          maxBottom = Math.max(maxBottom, cardBottom);
+          continue;
+        }
+
+        const { beforeRev, afterRev, isCompare } = resolveRevisions(it);
+        const baselineH = it.height;
+        const beforeH = getRevisionHeight(it.width, beforeRev, it.height);
+        const afterH = getRevisionHeight(it.width, afterRev, it.height);
+        const displayW = isCompare ? it.width * 2 + COMPARE_GAP : it.width;
+        const displayH = isCompare
+          ? Math.max(beforeH, afterH) + COMPARE_SUBHEADER_OFFSET
+          : afterH;
+
+        itemGeom.set(it.id, {
+          x: displayX,
+          y: displayY,
+          width: displayW,
+          height: displayH,
+          isCompare,
+          beforeH,
+          afterH,
+        });
+
+        rowBaselineH = Math.max(rowBaselineH, baselineH);
+        rowDisplayedH = Math.max(rowDisplayedH, displayH);
+        prevRight = displayX + displayW;
+        maxRight = Math.max(maxRight, prevRight);
+        const cardBottom = displayY + displayH + CARD_CHROME_H;
+        thisRowDisplayBottom = Math.max(thisRowDisplayBottom, cardBottom);
+        maxBottom = Math.max(maxBottom, cardBottom);
+
+        if (isCompare) {
+          shiftX += it.width + COMPARE_GAP;
+        }
+      }
+
+      prevRowDisplayBottom = thisRowDisplayBottom;
+      rowShiftY += rowDisplayedH - rowBaselineH;
+    }
+
+    return { maxRight, maxBottom };
+  };
+
+  // 1. Root (unsectioned) items
+  const rootItems = items.filter((it) => !it.sectionId);
+  if (rootItems.length > 0) {
+    layoutBucket(rootItems, 0, 0);
+  }
+
+  // 2. Sections in top-to-bottom, left-to-right order
+  const sortedSections = [...sections].sort((a, b) => a.y - b.y || a.x - b.x);
+  const placedSections: Array<{
+    storedX: number;
+    storedY: number;
+    storedRight: number;
+    storedBottom: number;
+    displayX: number;
+    displayY: number;
+    displayRight: number;
+    displayBottom: number;
+  }> = [];
+
+  for (const sec of sortedSections) {
+    let secDisplayX = sec.x;
+    let secDisplayY = sec.y;
+
+    for (const rootIt of rootItems) {
+      const rg = itemGeom.get(rootIt.id);
+      if (!rg) continue;
+      const horizOverlap = rg.x < sec.x + sec.width - 10 && rg.x + rg.width > sec.x + 10;
+      if (horizOverlap && rootIt.y < sec.y) {
+        const rootBottom = rg.y + rg.height + (rootIt.kind === "image" ? CARD_CHROME_H : 24);
+        secDisplayY = Math.max(secDisplayY, rootBottom + MIN_SECTION_GAP);
+      }
+    }
+
+    let pulledY: number | null = null;
+    let minFloorY = -Infinity;
+    for (const p of placedSections) {
+      const horizOverlap = sec.x < p.storedRight - 10 && sec.x + sec.width > p.storedX + 10;
+      if (horizOverlap && sec.y >= p.storedY) {
+        const origGap = sec.y - p.storedBottom;
+        if (origGap >= -20) {
+          const candidate = p.displayBottom + Math.max(MIN_SECTION_GAP, origGap);
+          pulledY = pulledY === null ? candidate : Math.max(pulledY, candidate);
+        }
+        minFloorY = Math.max(minFloorY, p.displayBottom + MIN_SECTION_GAP);
+      }
+    }
+    if (pulledY !== null) {
+      secDisplayY = Math.max(pulledY, minFloorY);
+    } else if (minFloorY > secDisplayY) {
+      secDisplayY = minFloorY;
+    }
+
+    for (const p of placedSections) {
+      const vertOverlap =
+        secDisplayY < p.displayBottom - 10 && secDisplayY + sec.height > p.displayY + 10;
+      if (vertOverlap && sec.x >= p.storedRight - 20) {
+        const origGapX = Math.max(MIN_SECTION_GAP, sec.x - p.storedRight);
+        secDisplayX = Math.max(secDisplayX, p.displayRight + origGapX);
+      }
+    }
+
+    const secShiftX = secDisplayX - sec.x;
+    const secShiftY = secDisplayY - sec.y;
+    const secItems = items.filter((it) => it.sectionId === sec.id);
+
+    let displayW = sec.width;
+    let displayH = sec.height;
+    if (secItems.length > 0) {
+      const { maxRight, maxBottom } = layoutBucket(secItems, secShiftX, secShiftY);
+      displayW = Math.max(sec.width, maxRight - secDisplayX + SECTION_PAD_X);
+      displayH = Math.max(240, maxBottom - secDisplayY + SECTION_PAD_BOTTOM);
+    }
+
+    sectionGeom.set(sec.id, { x: secDisplayX, y: secDisplayY, width: displayW, height: displayH });
+    placedSections.push({
+      storedX: sec.x,
+      storedY: sec.y,
+      storedRight: sec.x + sec.width,
+      storedBottom: sec.y + sec.height,
+      displayX: secDisplayX,
+      displayY: secDisplayY,
+      displayRight: secDisplayX + displayW,
+      displayBottom: secDisplayY + displayH,
+    });
+  }
+
+  return { items: itemGeom, sections: sectionGeom };
+}

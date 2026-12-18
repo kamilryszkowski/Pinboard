@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import type React from "react";
+import { useState } from "react";
 import { Check, Copy, History, MessageSquare, RotateCcw } from "lucide-react";
 import type { CanvasItem, CommentThread, HistoryEvent } from "../../shared/types.js";
 

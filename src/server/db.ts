@@ -1046,7 +1046,7 @@ export class PinboardDB {
           .get(existing.currentRevisionId) as { content_hash?: string | null; asset_filename?: string } | undefined;
         const matchesHash =
           (curRevRow?.content_hash && curRevRow.content_hash === input.contentHash) ||
-          (curRevRow?.asset_filename && curRevRow.asset_filename.startsWith(`${input.contentHash.slice(0, 12)}-`));
+          (curRevRow?.asset_filename?.startsWith(`${input.contentHash.slice(0, 12)}-`));
         if (matchesHash) {
           // Remove redundant newly-written duplicate asset file on disk
           if (curRevRow?.asset_filename && curRevRow.asset_filename !== input.assetFilename) {
