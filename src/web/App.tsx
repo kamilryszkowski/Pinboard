@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowRight,
   Check,
   ChevronRight,
   Columns2,
@@ -15,9 +16,11 @@ import {
   MousePointer2,
   PanelLeft,
   Plus,
+  RefreshCw,
   StickyNote,
   Sun,
   Upload,
+  X,
 } from "lucide-react";
 import type {
   CanvasItem,
@@ -101,6 +104,63 @@ function readStoredTheme(): ThemePreference {
 function getSystemTheme(): "light" | "dark" {
   if (typeof window === "undefined" || !window.matchMedia) return "light";
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+interface PendingAiUpdate {
+  pageId: string;
+  projectId?: string;
+  pageTitle?: string;
+  projectName?: string;
+  revisions: number;
+  items: number;
+  notes: number;
+  lastItemTitle?: string;
+  isCurrentPage: boolean;
+}
+
+function formatPendingAiUpdate(u: PendingAiUpdate): string {
+  const total = u.revisions + u.items + u.notes;
+  const target = u.pageTitle ? `"${u.pageTitle}"` : "another page";
+  if (u.revisions > 0 && u.items === 0 && u.notes === 0) {
+    if (u.revisions === 1) {
+      if (u.isCurrentPage) {
+        return u.lastItemTitle
+          ? `New revision for "${u.lastItemTitle}"`
+          : "New revision available";
+      }
+      return `New revision on ${target}`;
+    }
+    return u.isCurrentPage
+      ? `${u.revisions} new revisions available`
+      : `${u.revisions} new revisions on ${target}`;
+  }
+  if (u.items > 0 && u.revisions === 0 && u.notes === 0) {
+    if (u.items === 1) {
+      if (u.isCurrentPage) {
+        return u.lastItemTitle
+          ? `New visual "${u.lastItemTitle}" uploaded`
+          : "New visual uploaded";
+      }
+      return `New visual on ${target}`;
+    }
+    return u.isCurrentPage
+      ? `${u.items} new visuals uploaded`
+      : `${u.items} new visuals on ${target}`;
+  }
+  if (u.notes > 0 && u.items === 0 && u.revisions === 0) {
+    if (u.notes === 1) {
+      return u.isCurrentPage ? "New note added" : `New note on ${target}`;
+    }
+    return u.isCurrentPage ? `${u.notes} new notes added` : `${u.notes} new notes on ${target}`;
+  }
+  if (u.isCurrentPage && u.revisions > 0 && u.items > 0) {
+    const revLabel = `${u.revisions} ${u.revisions === 1 ? "revision" : "revisions"}`;
+    const visLabel = `${u.items} ${u.items === 1 ? "visual" : "visuals"}`;
+    return `New updates: ${revLabel}, ${visLabel}`;
+  }
+  return u.isCurrentPage
+    ? `${total} new updates available`
+    : `${total} new updates on ${target}`;
 }
 
 export const App: React.FC = () => {
@@ -228,6 +288,9 @@ export const App: React.FC = () => {
   const prevRevisionCountsRef = useRef<Map<string, number>>(new Map());
   const pendingFocusRef = useRef<{ commentId?: string; itemId?: string } | null>(null);
   const [pendingLiveFocusIds, setPendingLiveFocusIds] = useState<string[] | null>(null);
+  const [pendingAiUpdate, setPendingAiUpdate] = useState<PendingAiUpdate | null>(null);
+  const pendingAiUpdateRef = useRef<PendingAiUpdate | null>(null);
+  const [refreshingUpdate, setRefreshingUpdate] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const [copiedEmptyPrompt, setCopiedEmptyPrompt] = useState(false);
@@ -371,40 +434,66 @@ export const App: React.FC = () => {
     return ws;
   }, []);
 
-  const loadPage = useCallback(async (pageId: string, opts?: { refreshOnly?: boolean }) => {
-    if (opts?.refreshOnly) {
-      if (navigatingRef.current || selectedPageIdRef.current !== pageId) {
-        if (navigatingRef.current) pendingSseRefreshRef.current = true;
+  const loadPage = useCallback(
+    async (pageId: string, opts?: { refreshOnly?: boolean; commentsOnly?: boolean }) => {
+      if (opts?.refreshOnly) {
+        if (navigatingRef.current || selectedPageIdRef.current !== pageId) {
+          if (navigatingRef.current) pendingSseRefreshRef.current = true;
+          return null;
+        }
+      }
+      const navSeq = opts?.refreshOnly ? navSeqRef.current : ++navSeqRef.current;
+      const refreshSeq = ++refreshSeqRef.current;
+      if (!opts?.refreshOnly) {
+        selectedPageIdRef.current = pageId;
+      }
+      const [detail, hist] = await Promise.all([
+        api.getPageDetail(pageId),
+        api.getHistory({ pageId, limit: 80 }),
+      ]);
+      // Ignore stale responses if a newer navigation or newer refresh has superseded this request
+      if (
+        navSeq !== navSeqRef.current ||
+        refreshSeq !== refreshSeqRef.current ||
+        selectedPageIdRef.current !== pageId
+      ) {
         return null;
       }
-    }
-    const navSeq = opts?.refreshOnly ? navSeqRef.current : ++navSeqRef.current;
-    const refreshSeq = ++refreshSeqRef.current;
-    if (!opts?.refreshOnly) {
-      selectedPageIdRef.current = pageId;
-    }
-    const [detail, hist] = await Promise.all([
-      api.getPageDetail(pageId),
-      api.getHistory({ pageId, limit: 80 }),
-    ]);
-    // Ignore stale responses if a newer navigation or newer refresh has superseded this request
-    if (
-      navSeq !== navSeqRef.current ||
-      refreshSeq !== refreshSeqRef.current ||
-      selectedPageIdRef.current !== pageId
-    ) {
-      return null;
-    }
-    setPageDetail(detail);
-    setHistory(hist.events);
-    document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
-    return detail;
-  }, []);
+      if (opts?.commentsOnly) {
+        setPageDetail((prev) =>
+          prev && prev.page.id === detail.page.id ? { ...prev, comments: detail.comments } : detail
+        );
+      } else {
+        setPageDetail(detail);
+      }
+      setHistory(hist.events);
+      document.title = `${detail.page.title} · ${detail.project.name} — Pinboard`;
+      return detail;
+    },
+    []
+  );
 
   const refreshPageIfActive = useCallback(
-    (pageId: string) => loadPage(pageId, { refreshOnly: true }),
+    (pageId: string, opts?: { commentsOnly?: boolean }) =>
+      loadPage(pageId, { refreshOnly: true, commentsOnly: opts?.commentsOnly }),
     [loadPage]
   );
+
+  const refreshCommentsIfPending = useCallback(
+    (pageId: string) =>
+      refreshPageIfActive(pageId, {
+        commentsOnly: Boolean(
+          pendingAiUpdateRef.current?.isCurrentPage &&
+            pendingAiUpdateRef.current.pageId === pageId
+        ),
+      }),
+    [refreshPageIfActive]
+  );
+
+  const clearPendingAiUpdate = useCallback(() => {
+    pendingAiUpdateRef.current = null;
+    setPendingAiUpdate(null);
+  }, []);
 
   const navigateToPage = useCallback(
     async (project: Project, page: Page, pushHistory = true) => {
@@ -413,6 +502,7 @@ export const App: React.FC = () => {
       selectedPageIdRef.current = page.id;
       navigatingRef.current = true;
       pendingSseRefreshRef.current = false;
+      clearPendingAiUpdate();
       setIsNavigating(true);
       setNoteModal(false);
       setActiveCommentId(null);
@@ -439,8 +529,34 @@ export const App: React.FC = () => {
         }
       }
     },
-    [loadPage, refreshPageIfActive, clearAllDrafts, toast]
+    [loadPage, refreshPageIfActive, clearPendingAiUpdate, clearAllDrafts, toast]
   );
+
+  const handleApplyPendingAiUpdate = useCallback(async () => {
+    const pending = pendingAiUpdateRef.current;
+    if (!pending || refreshingUpdate) return;
+    setRefreshingUpdate(true);
+    clearPendingAiUpdate();
+    try {
+      if (pending.isCurrentPage && selectedPageIdRef.current === pending.pageId) {
+        await Promise.all([refreshPageIfActive(pending.pageId), loadWorkspace()]);
+        return;
+      }
+      const ws = await loadWorkspace();
+      for (const proj of ws.projects) {
+        const targetPage = proj.pages.find((p) => p.id === pending.pageId);
+        if (targetPage) {
+          await navigateToPage(proj, targetPage);
+          return;
+        }
+      }
+      toast("That page is no longer available");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Failed to refresh board");
+    } finally {
+      setRefreshingUpdate(false);
+    }
+  }, [clearPendingAiUpdate, loadWorkspace, navigateToPage, refreshPageIfActive, refreshingUpdate, toast]);
 
   // Initial & browser history (Back/Forward) route resolution
   const resolveInitial = useCallback(async () => {
@@ -562,7 +678,7 @@ export const App: React.FC = () => {
         const curPage = selectedPageIdRef.current;
         if (navigatingRef.current) {
           pendingSseRefreshRef.current = true;
-        } else if (curPage) {
+        } else if (curPage && !pendingAiUpdateRef.current?.isCurrentPage) {
           void refreshPageIfActive(curPage).catch(() => {
             // page may have been deleted while offline
           });
@@ -575,6 +691,57 @@ export const App: React.FC = () => {
             // ignore transient network errors
           });
           const curPage = selectedPageIdRef.current;
+          const isAiBoardUpload =
+            data.actorType === "ai" &&
+            data.type === "page:changed" &&
+            Boolean(data.pageId) &&
+            (data.reason === "revision" || data.reason === "item" || data.reason === "note");
+
+          if (isAiBoardUpload && data.pageId) {
+            const isCurrent = Boolean(curPage && data.pageId === curPage);
+            const prev = pendingAiUpdateRef.current;
+            // Don't let background-page uploads overwrite a pending notice for the active page
+            if (prev?.isCurrentPage && !isCurrent) {
+              return;
+            }
+            const base: PendingAiUpdate =
+              prev && prev.pageId === data.pageId
+                ? { ...prev, isCurrentPage: isCurrent }
+                : {
+                    pageId: data.pageId,
+                    projectId: data.projectId,
+                    pageTitle: data.pageTitle,
+                    projectName: data.projectName,
+                    revisions: 0,
+                    items: 0,
+                    notes: 0,
+                    isCurrentPage: isCurrent,
+                  };
+            if (data.reason === "revision") base.revisions += 1;
+            else if (data.reason === "item") base.items += 1;
+            else if (data.reason === "note") base.notes += 1;
+            if (data.itemTitle) base.lastItemTitle = data.itemTitle;
+            if (data.pageTitle) base.pageTitle = data.pageTitle;
+            if (data.projectName) base.projectName = data.projectName;
+            pendingAiUpdateRef.current = base;
+            setPendingAiUpdate(base);
+            return;
+          }
+
+          // While an AI board update is waiting for manual refresh on this page,
+          // don't auto-reload the page items/revisions out from under the user.
+          if (
+            curPage &&
+            pendingAiUpdateRef.current?.isCurrentPage &&
+            pendingAiUpdateRef.current.pageId === curPage &&
+            (!data.pageId || data.pageId === curPage)
+          ) {
+            if (data.type === "comment:changed" && data.actorType !== "ai") {
+              void refreshPageIfActive(curPage, { commentsOnly: true }).catch(() => {});
+            }
+            return;
+          }
+
           if (navigatingRef.current) {
             if (!curPage || !data.pageId || data.pageId === curPage) {
               pendingSseRefreshRef.current = true;
@@ -1203,7 +1370,7 @@ export const App: React.FC = () => {
                   const targetPageId = pageDetail.page.id;
                   try {
                     await api.updateComment(commentId, { x, y });
-                    await refreshPageIfActive(targetPageId);
+                    await refreshCommentsIfPending(targetPageId);
                   } catch (err) {
                     toast(err instanceof Error ? err.message : "Failed to move pin");
                   }
@@ -1322,7 +1489,7 @@ export const App: React.FC = () => {
                     setActiveDraftId((cur) => (cur === draft.id ? null : cur));
                     setActiveCommentId(comment.id);
                   }
-                  await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+                  await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
                 }}
                 onReply={async (commentId, body, attachments) => {
                   const targetPageId = pageDetail.page.id;
@@ -1334,7 +1501,7 @@ export const App: React.FC = () => {
                       dataBase64: a.dataUrl,
                     }))
                   );
-                  await refreshPageIfActive(targetPageId);
+                  await refreshCommentsIfPending(targetPageId);
                 }}
                 onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
                 onError={(msg) => toast(msg)}
@@ -1344,7 +1511,7 @@ export const App: React.FC = () => {
                   if (patch.status === "resolved" && selectedPageIdRef.current === targetPageId) {
                     setActiveCommentId(null);
                   }
-                  await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+                  await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
                 }}
                 onDeleteComment={async (commentId) => {
                   const targetPageId = pageDetail.page.id;
@@ -1356,7 +1523,7 @@ export const App: React.FC = () => {
                     onConfirm: async () => {
                       await api.deleteComment(commentId);
                       if (selectedPageIdRef.current === targetPageId) setActiveCommentId(null);
-                      await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+                      await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
                     },
                   });
                 }}
@@ -1364,7 +1531,7 @@ export const App: React.FC = () => {
                   const targetPageId = pageDetail.page.id;
                   try {
                     await api.deleteReply(replyId);
-                    await refreshPageIfActive(targetPageId);
+                    await refreshCommentsIfPending(targetPageId);
                   } catch (err) {
                     toast(err instanceof Error ? err.message : "Failed to delete reply");
                   }
@@ -1428,6 +1595,38 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
+
+          {pendingAiUpdate && (
+            <div className="ai-update-banner" role="status" aria-live="polite">
+              <span className="ai-update-dot" aria-hidden="true" />
+              <span className="ai-update-text">{formatPendingAiUpdate(pendingAiUpdate)}</span>
+              <button
+                type="button"
+                className="btn primary ai-update-action"
+                disabled={refreshingUpdate}
+                onClick={() => void handleApplyPendingAiUpdate()}
+              >
+                {pendingAiUpdate.isCurrentPage ? (
+                  <>
+                    <RefreshCw size={13} /> Refresh
+                  </>
+                ) : (
+                  <>
+                    Open <ArrowRight size={13} />
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                className="ai-update-dismiss"
+                title="Dismiss"
+                aria-label="Dismiss update notification"
+                onClick={clearPendingAiUpdate}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
         </main>
 
         {/* Right Comments & History Panel */}
@@ -1479,7 +1678,7 @@ export const App: React.FC = () => {
                 await api.updateComment(c.id, {
                   status: c.status === "resolved" ? "open" : "resolved",
                 });
-                await Promise.all([refreshPageIfActive(targetPageId), loadWorkspace()]);
+                await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
               } catch (err) {
                 toast(err instanceof Error ? err.message : "Failed to update comment");
               }

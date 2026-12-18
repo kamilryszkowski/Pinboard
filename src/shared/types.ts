@@ -165,5 +165,12 @@ export interface ServerEvent {
   type: "workspace:changed" | "page:changed" | "comment:changed" | "history:added";
   projectId?: string;
   pageId?: string;
+  actorType?: ActorType;
+  reason?: "item" | "revision" | "note" | "section" | "page" | "comment" | "reply";
+  itemId?: string;
+  itemTitle?: string;
+  pageTitle?: string;
+  projectName?: string;
+  version?: number;
   timestamp: string;
 }

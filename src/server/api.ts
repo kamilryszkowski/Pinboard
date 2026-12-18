@@ -493,7 +493,15 @@ async function handleRequest(
         actor: body.actor,
         actorType: body.actorType,
       });
-      events.broadcast({ type: "workspace:changed", projectId: project.id, pageId: page.id });
+      events.broadcast({
+        type: "workspace:changed",
+        projectId: project.id,
+        pageId: page.id,
+        actorType: body.actorType || "human",
+        reason: "page",
+        pageTitle: page.title,
+        projectName: project.name,
+      });
       sendJson(res, 200, { page, project });
       return;
     }
@@ -564,7 +572,12 @@ async function handleRequest(
     if (!page) throw new HttpError(404, "Page not found");
     const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
     autoLayoutPage(db, pageId, body.actor || "You", body.actorType || "human");
-    events.broadcast({ type: "page:changed", projectId: page.projectId, pageId: page.id });
+    events.broadcast({
+      type: "page:changed",
+      projectId: page.projectId,
+      pageId: page.id,
+      actorType: body.actorType || "human",
+    });
     sendJson(res, 200, db.getPageDetail(pageId));
     return;
   }
@@ -611,7 +624,16 @@ async function handleRequest(
         actor: body.actor,
         actorType: body.actorType,
       });
-      events.broadcast({ type: "page:changed", projectId: page.projectId, pageId });
+      const proj = db.getProject(page.projectId);
+      events.broadcast({
+        type: "page:changed",
+        projectId: page.projectId,
+        pageId,
+        actorType: body.actorType || "ai",
+        reason: "section",
+        pageTitle: page.title,
+        projectName: proj?.name,
+      });
       sendJson(res, 200, { section });
       return;
     }
@@ -789,7 +811,21 @@ async function handleRequest(
       fitSectionBounds(db, sectionId);
     }
 
-    events.broadcast({ type: "page:changed", projectId: page.projectId, pageId });
+    if (!result.deduped) {
+      const proj = db.getProject(page.projectId);
+      events.broadcast({
+        type: "page:changed",
+        projectId: page.projectId,
+        pageId,
+        actorType: body.actorType || "ai",
+        reason: result.revision.version > 1 ? "revision" : "item",
+        itemId: result.item.id,
+        itemTitle: result.item.title,
+        pageTitle: page.title,
+        projectName: proj?.name,
+        version: result.revision.version,
+      });
+    }
     sendJson(res, result.created ? 201 : 200, result);
     return;
   }
@@ -867,7 +903,18 @@ async function handleRequest(
       fitSectionBounds(db, sectionId);
     }
 
-    events.broadcast({ type: "page:changed", projectId: page.projectId, pageId });
+    const proj = db.getProject(page.projectId);
+    events.broadcast({
+      type: "page:changed",
+      projectId: page.projectId,
+      pageId,
+      actorType: body.actorType || "ai",
+      reason: "note",
+      itemId: item.id,
+      itemTitle: item.title,
+      pageTitle: page.title,
+      projectName: proj?.name,
+    });
     sendJson(res, 201, { item });
     return;
   }
@@ -992,7 +1039,13 @@ async function handleRequest(
         author: body.author,
         authorType: body.authorType,
       });
-      events.broadcast({ type: "comment:changed", projectId: page.projectId, pageId });
+      events.broadcast({
+        type: "comment:changed",
+        projectId: page.projectId,
+        pageId,
+        actorType: body.authorType || "human",
+        reason: "comment",
+      });
       sendJson(res, 201, { comment });
       return;
     }
@@ -1020,7 +1073,12 @@ async function handleRequest(
       assertFiniteOptional(body.y, "y");
       const comment = db.updateComment(commentId, body);
       if (!comment) throw new HttpError(404, "Comment not found");
-      events.broadcast({ type: "comment:changed", pageId: comment.pageId });
+      events.broadcast({
+        type: "comment:changed",
+        pageId: comment.pageId,
+        actorType: body.actorType || "human",
+        reason: "comment",
+      });
       sendJson(res, 200, { comment });
       return;
     }
@@ -1061,7 +1119,12 @@ async function handleRequest(
       authorType: body.authorType,
     });
     if (!result) throw new HttpError(404, "Comment not found");
-    events.broadcast({ type: "comment:changed", pageId: result.comment.pageId });
+    events.broadcast({
+      type: "comment:changed",
+      pageId: result.comment.pageId,
+      actorType: body.authorType || "human",
+      reason: "reply",
+    });
     sendJson(res, 201, result);
     return;
   }
@@ -1078,7 +1141,12 @@ async function handleRequest(
         actorType: body.actorType,
       });
       if (!comment) throw new HttpError(404, "Reply not found");
-      events.broadcast({ type: "comment:changed", pageId: comment.pageId });
+      events.broadcast({
+        type: "comment:changed",
+        pageId: comment.pageId,
+        actorType: body.actorType || "human",
+        reason: "reply",
+      });
       sendJson(res, 200, { comment });
       return;
     }
@@ -1086,7 +1154,12 @@ async function handleRequest(
       const { actor, actorType } = extractActorFromHeaders(req);
       const comment = db.deleteReply(replyId, actor, actorType);
       if (!comment) throw new HttpError(404, "Reply not found");
-      events.broadcast({ type: "comment:changed", pageId: comment.pageId });
+      events.broadcast({
+        type: "comment:changed",
+        pageId: comment.pageId,
+        actorType: actorType || "human",
+        reason: "reply",
+      });
       sendJson(res, 200, { comment });
       return;
     }
