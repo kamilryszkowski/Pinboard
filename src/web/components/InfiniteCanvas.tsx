@@ -24,6 +24,7 @@ export interface InfiniteCanvasHandle {
   fitAll: () => void;
   focusComment: (comment: CommentThread) => void;
   focusItem: (item: CanvasItem) => void;
+  focusItems: (itemIds: string[]) => void;
   zoomIn: () => void;
   zoomOut: () => void;
   resetZoom: () => void;
@@ -676,6 +677,60 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       [stageSize.w, stageSize.h, displayLayout]
     );
 
+    const focusItems = useCallback(
+      (itemIds: string[]) => {
+        if (itemIds.length === 0) return;
+        const el = stageRef.current;
+        const w = el?.clientWidth || stageSize.w;
+        const h = el?.clientHeight || stageSize.h;
+        const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+        for (const id of itemIds) {
+          const it = itemMap.get(id);
+          if (!it) continue;
+          const g = displayLayout.items.get(id);
+          boxes.push({
+            x: g?.x ?? it.x,
+            y: g?.y ?? it.y,
+            w: g?.width ?? it.width,
+            h: (g?.height ?? it.height) + 64,
+          });
+        }
+        if (boxes.length === 0) return;
+        const minX = Math.min(...boxes.map((b) => b.x));
+        const minY = Math.min(...boxes.map((b) => b.y));
+        const maxX = Math.max(...boxes.map((b) => b.x + b.w));
+        const maxY = Math.max(...boxes.map((b) => b.y + b.h));
+        const bw = Math.max(1, maxX - minX);
+        const bh = Math.max(1, maxY - minY);
+        const pad = 72;
+        const fullZoom = clamp(
+          Math.min((w - pad * 2) / bw, (h - pad * 2) / bh, 1.15),
+          MIN_ZOOM,
+          MAX_ZOOM
+        );
+        const widthZoom = clamp(Math.min((w - pad * 2) / bw, 0.95), MIN_ZOOM, 1.15);
+        // For very tall cards/stacks, fit the full Before + After width and frame from the top
+        if (bh * widthZoom > h - pad * 2 && fullZoom < 0.45) {
+          setCam({
+            zoom: widthZoom,
+            x: (w - bw * widthZoom) / 2 - minX * widthZoom,
+            y: 48 - minY * widthZoom,
+          });
+        } else {
+          const fitsHeight = bh * fullZoom <= h - pad * 2;
+          setCam({
+            zoom: fullZoom,
+            x: (w - bw * fullZoom) / 2 - minX * fullZoom,
+            y: fitsHeight ? (h - bh * fullZoom) / 2 - minY * fullZoom : 48 - minY * fullZoom,
+          });
+        }
+        if (itemIds.length === 1) {
+          setSelectedItemId(itemIds[0]);
+        }
+      },
+      [itemMap, displayLayout, stageSize.w, stageSize.h]
+    );
+
     const zoomAroundCenter = useCallback((factor: number) => {
       const el = stageRef.current;
       const cx = (el?.clientWidth || 1000) / 2;
@@ -698,6 +753,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         fitAll,
         focusComment,
         focusItem,
+        focusItems,
         zoomIn: () => zoomAroundCenter(1.25),
         zoomOut: () => zoomAroundCenter(0.8),
         resetZoom: () => {
@@ -711,7 +767,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           });
         },
       }),
-      [fitAll, focusComment, focusItem, zoomAroundCenter]
+      [fitAll, focusComment, focusItem, focusItems, zoomAroundCenter]
     );
 
     // Non-passive wheel handler for smooth Figma trackpad pan + pinch zoom

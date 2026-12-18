@@ -9,6 +9,7 @@ import { computeDisplaySize, PinboardDB } from "./db.js";
 import { EventHub } from "./events.js";
 import { inferMimeAndExt, parseImageMetadata } from "./image-meta.js";
 import { autoLayoutPage, computeNextPlacement, fitSectionBounds, type LayoutMode } from "./layout.js";
+import { buildPageSnapshotHtml } from "./snapshot.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -536,6 +537,24 @@ async function handleRequest(
       sendJson(res, 200, { ok: true });
       return;
     }
+  }
+
+  const snapshotMatch = pathname.match(/^\/api\/pages\/([^/]+)\/snapshot$/);
+  if (snapshotMatch && method === "GET") {
+    const pageId = safeDecode(snapshotMatch[1]);
+    const detail = db.getPageDetail(pageId);
+    if (!detail) throw new HttpError(404, "Page not found");
+    const html = buildPageSnapshotHtml(detail, config.assetsDir);
+    const safeName = `${detail.project.slug}-${detail.page.slug}-snapshot.html`.replace(/[^a-zA-Z0-9._-]+/g, "-");
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${safeName}"`,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline';",
+    });
+    res.end(html);
+    return;
   }
 
   const autoLayoutMatch = pathname.match(/^\/api\/pages\/([^/]+)\/auto-layout$/);

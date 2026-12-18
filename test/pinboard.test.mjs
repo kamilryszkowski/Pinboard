@@ -1020,7 +1020,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     );
   });
 
-  it("prevents failed CLI operations from rebinding worktrees and rejects invalid/empty batches atomically", () => {
+  it("prevents failed CLI operations from rebinding worktrees and rejects invalid/empty batches atomically", async () => {
     const repoDir = path.join(tmpDir, "binding-safety-repo");
     fs.mkdirSync(repoDir, { recursive: true });
     execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
@@ -1085,6 +1085,16 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       pagesRes.pages.map((p) => p.slug),
       ["board-a"]
     );
+
+    // Self-contained HTML snapshot export embeds assets as data URIs and escapes HTML cleanly
+    const snapRes = await fetch(`http://127.0.0.1:${testPort}/api/pages/${encodeURIComponent(upA.page.id)}/snapshot`);
+    assert.equal(snapRes.status, 200);
+    assert.ok((snapRes.headers.get("content-type") || "").includes("text/html"));
+    assert.ok((snapRes.headers.get("content-disposition") || "").includes("snapshot.html"));
+    assert.ok((snapRes.headers.get("content-security-policy") || "").includes("default-src 'none'"));
+    const snapHtml = await snapRes.text();
+    assert.ok(snapHtml.includes("data:image/png;base64,"), "Snapshot must embed visual assets inline as base64");
+    assert.ok(snapHtml.includes("Exported from Pinboard"));
   });
 
   it("stops the background server cleanly", () => {

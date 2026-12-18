@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, History, MessageSquare, RotateCcw } from "lucide-react";
+import { Check, Copy, History, MessageSquare, RotateCcw } from "lucide-react";
 import type { CanvasItem, CommentThread, HistoryEvent } from "../../shared/types.js";
 
 export type CommentFilter = "open" | "resolved" | "all";
@@ -13,6 +13,7 @@ interface RightPanelProps {
   onFilterChange: (filter: CommentFilter) => void;
   onSelectComment: (comment: CommentThread) => void;
   onToggleResolve: (comment: CommentThread) => void;
+  onCopyFixPrompt: (comment?: CommentThread) => void;
 }
 
 function relativeTime(iso: string): string {
@@ -32,9 +33,17 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onFilterChange,
   onSelectComment,
   onToggleResolve,
+  onCopyFixPrompt,
 }) => {
   const [tab, setTab] = useState<"comments" | "history">("comments");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const itemById = new Map(items.map((it) => [it.id, it]));
+
+  const triggerCopy = (key: string, comment?: CommentThread) => {
+    onCopyFixPrompt(comment);
+    setCopiedId(key);
+    window.setTimeout(() => setCopiedId((cur) => (cur === key ? null : cur)), 1600);
+  };
 
   const openCount = comments.filter((c) => c.status === "open").length;
   const resolvedCount = comments.filter((c) => c.status === "resolved").length;
@@ -89,6 +98,24 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               All ({comments.length})
             </button>
           </div>
+
+          {openCount > 0 && (
+            <div className="panel-agent-bar">
+              <button
+                type="button"
+                className="btn agent-prompt-btn"
+                title="Copy a ready-to-paste prompt for your coding agent"
+                onClick={() => triggerCopy("all")}
+              >
+                {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
+                <span>
+                  {copiedId === "all"
+                    ? "Copied fix prompt"
+                    : `Copy fix prompt (${openCount} open)`}
+                </span>
+              </button>
+            </div>
+          )}
 
           <div className="panel-scroll">
             {filtered.length === 0 ? (
@@ -147,6 +174,17 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         {c.itemBadge}
                       </span>
                     )}
+                    <button
+                      className="mini-icon-btn"
+                      title={`Copy prompt for comment #${c.number}`}
+                      aria-label={`Copy prompt for comment #${c.number}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerCopy(c.id, c);
+                      }}
+                    >
+                      {copiedId === c.id ? <Check size={12} /> : <Copy size={12} />}
+                    </button>
                     <button
                       className="mini-icon-btn"
                       title={c.status === "resolved" ? "Reopen" : "Resolve"}

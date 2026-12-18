@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Check,
   ChevronRight,
   Columns2,
+  Copy,
   Eye,
   EyeOff,
+  FileDown,
   Hand,
   MessageSquare,
   MessageSquarePlus,
@@ -12,6 +15,7 @@ import {
   MousePointer2,
   PanelLeft,
   PanelRight,
+  Plus,
   StickyNote,
   Sun,
   Upload,
@@ -224,6 +228,10 @@ export const App: React.FC = () => {
   const prevPageIdRef = useRef<string | null>(null);
   const prevRevisionCountsRef = useRef<Map<string, number>>(new Map());
   const pendingFocusRef = useRef<{ commentId?: string; itemId?: string } | null>(null);
+  const [pendingLiveFocusIds, setPendingLiveFocusIds] = useState<string[] | null>(null);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const addMenuRef = useRef<HTMLDivElement | null>(null);
+  const [copiedEmptyPrompt, setCopiedEmptyPrompt] = useState(false);
 
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
   const [popoverAnchor, setPopoverAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -305,6 +313,39 @@ export const App: React.FC = () => {
   const toast = useCallback((msg: string) => {
     setToastMsg(msg);
   }, []);
+
+  const copyToClipboard = useCallback(
+    async (text: string, successToast: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast(successToast);
+      } catch {
+        // Fallback for restricted clipboard contexts
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        toast(successToast);
+      }
+    },
+    [toast]
+  );
+
+  // Close the topbar "+" menu on outside click
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) {
+        setAddMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [addMenuOpen]);
 
   useEffect(() => {
     if (!toastMsg) return;
@@ -649,14 +690,23 @@ export const App: React.FC = () => {
         for (const id of updatedItemIds) delete next[id];
         return next;
       });
+      setPendingLiveFocusIds(updatedItemIds);
     }
   }, [pageDetail]);
+
+  // After live SSE revision updates turn compareMode ON, zoom/frame both Before & After cleanly
+  useEffect(() => {
+    if (!pendingLiveFocusIds || pendingLiveFocusIds.length === 0 || !compareMode) return;
+    canvasRef.current?.focusItems(pendingLiveFocusIds);
+    setPendingLiveFocusIds(null);
+  }, [pendingLiveFocusIds, compareMode]);
 
   // Keyboard shortcuts
   const anyModalOpen = Boolean(projectModal || pageModal || noteModal || confirmModal || lightbox);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        setAddMenuOpen(false);
         if (!confirmBusy) setConfirmModal(null);
         setLightbox(null);
         setActiveCommentId(null);
@@ -885,33 +935,6 @@ export const App: React.FC = () => {
           {pageDetail && (
             <>
               <button
-                className="btn topbar-action-btn"
-                title="Upload screenshots"
-                aria-label="Upload screenshots"
-                disabled={isNavigating}
-                onClick={() => {
-                  revisionTargetRef.current = null;
-                  fileInputRef.current?.click();
-                }}
-              >
-                <Upload size={14} />
-                <span className="btn-label">Upload</span>
-              </button>
-              <button
-                className="btn topbar-action-btn"
-                title="Add sticky note"
-                aria-label="Add sticky note"
-                disabled={isNavigating}
-                onClick={() => {
-                  setFormName("Review Notes");
-                  setFormExtra("");
-                  setNoteModal(true);
-                }}
-              >
-                <StickyNote size={14} />
-                <span className="btn-label">Note</span>
-              </button>
-              <button
                 className={`btn topbar-compare-btn ${compareMode ? "active" : ""}`}
                 title={
                   multiRevCount > 0
@@ -925,6 +948,66 @@ export const App: React.FC = () => {
                 <Columns2 size={14} />
                 <span className="btn-label">Side by side</span>
               </button>
+              <div className="topbar-menu-wrap" ref={addMenuRef}>
+                <button
+                  className={`icon-btn ${addMenuOpen ? "active" : ""}`}
+                  title="Add image or sticky note"
+                  aria-label="Add image or sticky note"
+                  aria-expanded={addMenuOpen}
+                  aria-haspopup="menu"
+                  disabled={isNavigating}
+                  onClick={() => setAddMenuOpen((v) => !v)}
+                >
+                  <Plus size={15} />
+                </button>
+                {addMenuOpen && (
+                  <div className="topbar-dropdown" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="topbar-dropdown-item"
+                      onClick={() => {
+                        setAddMenuOpen(false);
+                        revisionTargetRef.current = null;
+                        fileInputRef.current?.click();
+                      }}
+                    >
+                      <Upload size={14} />
+                      <span>Upload screenshots</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="topbar-dropdown-item"
+                      onClick={() => {
+                        setAddMenuOpen(false);
+                        setFormName("Review Notes");
+                        setFormExtra("");
+                        setNoteModal(true);
+                      }}
+                    >
+                      <StickyNote size={14} />
+                      <span>Add sticky note</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+              <a
+                className={`icon-btn ${isNavigating || (pageDetail.items.length === 0 && pageDetail.comments.length === 0) ? "disabled-link" : ""}`}
+                href={`/api/pages/${encodeURIComponent(pageDetail.page.id)}/snapshot`}
+                download
+                title="Export self-contained HTML snapshot"
+                aria-label="Export snapshot"
+                onClick={(e) => {
+                  if (isNavigating || (pageDetail.items.length === 0 && pageDetail.comments.length === 0)) {
+                    e.preventDefault();
+                    return;
+                  }
+                  toast("Exporting HTML snapshot…");
+                }}
+              >
+                <FileDown size={15} />
+              </a>
               <button
                 className={`icon-btn ${hidePins ? "active" : ""}`}
                 title={hidePins ? "Show pins (Shift+P)" : "Hide pins (Shift+P)"}
@@ -1173,31 +1256,43 @@ export const App: React.FC = () => {
                 onAnchorChange={handleAnchorChange}
               />
 
-              {pageDetail.items.length === 0 && pageDetail.sections.length === 0 && (
-                <div className="canvas-empty">
-                  <div className="empty-card">
-                    <h2>{pageDetail.page.title}</h2>
-                    <p>
-                      Drag &amp; drop screenshots onto this canvas, click <strong>Upload</strong>, or
-                      let an AI agent push visuals directly from the terminal:
-                    </p>
-                    <pre className="empty-cmd">
-                      {`pinboard upload ./shot.png \\
-  --project ${pageDetail.project.slug} \\
-  --page ${pageDetail.page.path}`}
-                    </pre>
-                    <button
-                      className="btn primary"
-                      onClick={() => {
-                        revisionTargetRef.current = null;
-                        fileInputRef.current?.click();
-                      }}
-                    >
-                      <Upload size={14} /> Upload images
-                    </button>
+              {pageDetail.items.length === 0 && pageDetail.sections.length === 0 && (() => {
+                const pagePrompt = `Capture screenshots of the UI I'm working on and upload them to Pinboard (--project ${pageDetail.project.slug} --page ${pageDetail.page.path}).`;
+                return (
+                  <div className="canvas-empty">
+                    <div className="empty-card">
+                      <h2>{pageDetail.page.title}</h2>
+                      <p>
+                        Ask your coding agent to publish screenshots to this board — you review,
+                        compare, and pin comments here.
+                      </p>
+                      <div className="empty-prompt-box">{pagePrompt}</div>
+                      <div className="empty-actions">
+                        <button
+                          className="btn primary"
+                          onClick={() => {
+                            void copyToClipboard(pagePrompt, "Copied prompt for your agent");
+                            setCopiedEmptyPrompt(true);
+                            window.setTimeout(() => setCopiedEmptyPrompt(false), 1600);
+                          }}
+                        >
+                          {copiedEmptyPrompt ? <Check size={14} /> : <Copy size={14} />}
+                          {copiedEmptyPrompt ? "Copied prompt" : "Copy prompt for agent"}
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => {
+                            revisionTargetRef.current = null;
+                            fileInputRef.current?.click();
+                          }}
+                        >
+                          <Upload size={14} /> Upload manually
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               <CommentPopover
                 draftPin={activeDraft}
@@ -1294,26 +1389,44 @@ export const App: React.FC = () => {
                       Retry
                     </button>
                   </div>
-                ) : (
-                  <div className="empty-card">
-                    <h2>Welcome to Pinboard</h2>
-                    <p>
-                      Your local infinite canvas for visual reviews with Antigravity, Codex, Claude
-                      Code, and any CLI-capable agent. Create a project or let your agent upload
-                      screenshots using the <code>pinboard</code> skill.
-                    </p>
-                    <button
-                      className="btn primary"
-                      onClick={() => {
-                        setFormName("");
-                        setFormExtra("");
-                        setProjectModal(true);
-                      }}
-                    >
-                      Create first project
-                    </button>
-                  </div>
-                )}
+                ) : (() => {
+                  const welcomePrompt =
+                    "Capture screenshots of a few UI screens I recently worked on, upload them to Pinboard, and open the board locally so I can pin comments.";
+                  return (
+                    <div className="empty-card">
+                      <h2>Your coding agent runs the board</h2>
+                      <p>
+                        Paste this into Antigravity, Codex, Claude Code, or any CLI-capable agent
+                        inside your UI project — it will create the board and upload screenshots
+                        automatically.
+                      </p>
+                      <div className="empty-prompt-box">{welcomePrompt}</div>
+                      <div className="empty-actions">
+                        <button
+                          className="btn primary"
+                          onClick={() => {
+                            void copyToClipboard(welcomePrompt, "Copied prompt for your agent");
+                            setCopiedEmptyPrompt(true);
+                            window.setTimeout(() => setCopiedEmptyPrompt(false), 1600);
+                          }}
+                        >
+                          {copiedEmptyPrompt ? <Check size={14} /> : <Copy size={14} />}
+                          {copiedEmptyPrompt ? "Copied prompt" : "Copy prompt for agent"}
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => {
+                            setFormName("");
+                            setFormExtra("");
+                            setProjectModal(true);
+                          }}
+                        >
+                          Create blank board
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -1373,6 +1486,24 @@ export const App: React.FC = () => {
                 toast(err instanceof Error ? err.message : "Failed to update comment");
               }
             }}
+            onCopyFixPrompt={(singleComment) => {
+              const pageUrl = `${window.location.origin}${buildPagePath(
+                pageDetail.project.slug,
+                pageDetail.page.path
+              )}`;
+              if (singleComment) {
+                const commentUrl = `${pageUrl}?comment=${encodeURIComponent(singleComment.id)}`;
+                const prompt = `Check Pinboard comment #${singleComment.number} on ${commentUrl}, fix it, and upload the updated screenshot as a new revision (using the same --slot) when ready.`;
+                void copyToClipboard(prompt, `Copied fix prompt for #${singleComment.number}`);
+              } else {
+                const count = pageDetail.comments.filter((c) => c.status === "open").length;
+                const plural = count === 1 ? "comment" : "comments";
+                const pronoun = count === 1 ? "it" : "them";
+                const shotPlural = count === 1 ? "screenshot" : "screenshots";
+                const prompt = `Check my ${count} open Pinboard ${plural} on ${pageUrl}, fix ${pronoun}, and upload the updated ${shotPlural} as a new revision (using the same --slot) when ready.`;
+                void copyToClipboard(prompt, "Copied fix prompt for your agent");
+              }
+            }}
             />
           </>
         )}
@@ -1399,7 +1530,6 @@ export const App: React.FC = () => {
               try {
                 const { project } = await api.createProject({
                   name: formName.trim(),
-                  repoPath: formExtra.trim() || undefined,
                 });
                 const { page } = await api.createPage(project.id, { title: "Overview" });
                 setProjectModal(false);
@@ -1415,7 +1545,7 @@ export const App: React.FC = () => {
             <div className="modal-head">New Project</div>
             <div className="modal-body">
               <div className="field">
-                <label htmlFor="pb-proj-name">Project / Repo Name</label>
+                <label htmlFor="pb-proj-name">Project Name</label>
                 <input
                   id="pb-proj-name"
                   autoFocus
@@ -1424,15 +1554,10 @@ export const App: React.FC = () => {
                   onChange={(e) => setFormName(e.target.value)}
                 />
               </div>
-              <div className="field">
-                <label htmlFor="pb-proj-path">Local Repo Path (optional)</label>
-                <input
-                  id="pb-proj-path"
-                  placeholder="/path/to/my-web-app"
-                  value={formExtra}
-                  onChange={(e) => setFormExtra(e.target.value)}
-                />
-              </div>
+              <p className="modal-hint">
+                Tip: your coding agent creates and links projects automatically via git when it runs{" "}
+                <code>pinboard upload</code>.
+              </p>
             </div>
             <div className="modal-foot">
               <button
