@@ -11,14 +11,11 @@ import {
   Hand,
   MessageSquare,
   MessageSquarePlus,
-  Monitor,
-  Moon,
   MousePointer2,
   PanelLeft,
   Plus,
   RefreshCw,
   StickyNote,
-  Sun,
   Upload,
   X,
 } from "lucide-react";
@@ -1186,29 +1183,6 @@ export const App: React.FC = () => {
           )}
 
           <button
-            className="icon-btn"
-            title={
-              themePref === "system"
-                ? `Theme: System (${resolvedTheme === "dark" ? "Dark" : "Light"}) — click to switch`
-                : `Theme: ${themePref === "dark" ? "Dark" : "Light"} — click to switch`
-            }
-            aria-label={
-              themePref === "system"
-                ? `Theme: System (${resolvedTheme})`
-                : `Theme: ${themePref}`
-            }
-            onClick={cycleTheme}
-          >
-            {themePref === "system" ? (
-              <Monitor size={15} />
-            ) : themePref === "dark" ? (
-              <Moon size={15} />
-            ) : (
-              <Sun size={15} />
-            )}
-          </button>
-
-          <button
             className={`btn ${rightOpen ? "active" : ""}`}
             title="Toggle comments & history panel"
             aria-label="Toggle comments & history panel"
@@ -1236,9 +1210,12 @@ export const App: React.FC = () => {
           <>
             <Sidebar
               workspace={workspace}
-            activePageId={activePageId}
-            liveConnected={liveConnected}
-            onSelectPage={(proj, pg) => void navigateToPage(proj, pg)}
+              activePageId={activePageId}
+              liveConnected={liveConnected}
+              themePref={themePref}
+              resolvedTheme={resolvedTheme}
+              onCycleTheme={cycleTheme}
+              onSelectPage={(proj, pg) => void navigateToPage(proj, pg)}
             onCreateProject={() => {
               setFormName("");
               setFormExtra("");

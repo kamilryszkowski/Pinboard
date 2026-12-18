@@ -5,15 +5,23 @@ import {
   FileImage,
   FolderGit2,
   FolderPlus,
+  Monitor,
+  Moon,
   Plus,
+  Sun,
   Trash2,
 } from "lucide-react";
 import type { Page, Project, WorkspaceTree } from "../../shared/types.js";
+
+export type ThemePreference = "system" | "light" | "dark";
 
 interface SidebarProps {
   workspace: WorkspaceTree | null;
   activePageId: string | null;
   liveConnected: boolean;
+  themePref: ThemePreference;
+  resolvedTheme: "light" | "dark";
+  onCycleTheme: () => void;
   onSelectPage: (project: Project, page: Page) => void;
   onCreateProject: () => void;
   onCreatePage: (project: Project) => void;
@@ -25,6 +33,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   workspace,
   activePageId,
   liveConnected,
+  themePref,
+  resolvedTheme,
+  onCycleTheme,
   onSelectPage,
   onCreateProject,
   onCreatePage,
@@ -55,9 +66,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
             title={liveConnected ? "Live sync connected" : "Reconnecting..."}
           />
         </div>
-        <button className="icon-btn" title="New project" aria-label="New project" onClick={onCreateProject}>
-          <FolderPlus size={16} />
-        </button>
+        <div className="sidebar-head-actions">
+          <button
+            className="icon-btn"
+            title={
+              themePref === "system"
+                ? `Theme: System (${resolvedTheme === "dark" ? "Dark" : "Light"}) — click to switch`
+                : `Theme: ${themePref === "dark" ? "Dark" : "Light"} — click to switch`
+            }
+            aria-label={
+              themePref === "system"
+                ? `Theme: System (${resolvedTheme})`
+                : `Theme: ${themePref}`
+            }
+            onClick={onCycleTheme}
+          >
+            {themePref === "system" ? (
+              <Monitor size={15} />
+            ) : themePref === "dark" ? (
+              <Moon size={15} />
+            ) : (
+              <Sun size={15} />
+            )}
+          </button>
+          <button className="icon-btn" title="New project" aria-label="New project" onClick={onCreateProject}>
+            <FolderPlus size={16} />
+          </button>
+        </div>
       </div>
 
       <div className="sidebar-scroll">
