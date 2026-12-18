@@ -87,6 +87,12 @@ export const api = {
       headers: humanActorHeaders(),
     }),
 
+  autoLayoutPage: (pageId: string) =>
+    req<PageDetail>(`/api/pages/${encodeURIComponent(pageId)}/auto-layout`, {
+      method: "POST",
+      body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
+    }),
+
   updateSection: (
     sectionId: string,
     patch: {

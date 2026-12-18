@@ -1461,6 +1461,17 @@ export const App: React.FC = () => {
                   setFormExtra("");
                   setNoteModal(true);
                 }}
+                onAutoLayout={async () => {
+                  const targetPageId = pageDetail.page.id;
+                  if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
+                  try {
+                    await api.autoLayoutPage(targetPageId);
+                    await refreshPageIfActive(targetPageId);
+                    window.requestAnimationFrame(() => canvasRef.current?.fitAll());
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to tidy layout");
+                  }
+                }}
                 onDropFiles={(files, worldPos) => void handleUploadFiles(files, { worldPos })}
                 onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
                 onAnchorChange={handleAnchorChange}

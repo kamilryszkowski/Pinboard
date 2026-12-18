@@ -10,6 +10,7 @@ import React, {
 import {
   ChevronDown,
   Download,
+  LayoutGrid,
   Maximize2,
   MessageSquarePlus,
   Minus,
@@ -68,6 +69,7 @@ interface InfiniteCanvasProps {
   onUploadRevision: (item: CanvasItem) => void;
   onUploadAt: (worldPos: { x: number; y: number }) => void;
   onAddNoteAt: (worldPos: { x: number; y: number }) => void;
+  onAutoLayout: () => void;
   onDropFiles: (files: File[], worldPos: { x: number; y: number }) => void;
   onOpenLightbox: (src: string, caption: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
@@ -213,6 +215,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onUploadRevision,
       onUploadAt,
       onAddNoteAt,
+      onAutoLayout,
       onDropFiles,
       onOpenLightbox,
       onAnchorChange,
@@ -2158,7 +2161,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         {/* Custom Right-Click Context Menu */}
         {contextMenu && (() => {
           const estW = 216;
-          const estH = contextMenu.kind === "asset" ? 210 : contextMenu.kind === "canvas" ? 96 : 64;
+          const estH =
+            contextMenu.kind === "asset"
+              ? 210
+              : contextMenu.kind === "canvas"
+                ? items.length > 0
+                  ? 136
+                  : 96
+                : 64;
           const menuX = Math.max(
             8,
             Math.min(contextMenu.screenX, (typeof window !== "undefined" ? window.innerWidth : 1280) - estW - 8)
@@ -2297,6 +2307,23 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     <StickyNote size={14} />
                     <span>Add sticky note</span>
                   </button>
+                  {items.length > 0 && (
+                    <>
+                      <div className="context-menu-sep" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="context-menu-item"
+                        onClick={() => {
+                          setContextMenu(null);
+                          onAutoLayout();
+                        }}
+                      >
+                        <LayoutGrid size={14} />
+                        <span>Tidy layout</span>
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </div>

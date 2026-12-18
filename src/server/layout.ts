@@ -1,4 +1,5 @@
 import type { CanvasItem, Section } from "../shared/types.js";
+import { computeDisplaySize } from "../shared/utils.js";
 import type { PinboardDB } from "./db.js";
 
 const SECTION_PAD_X = 48;
@@ -209,9 +210,21 @@ function layoutItemGroup(
     let x = originX;
     let rowH = 0;
     for (const item of row) {
-      db.updateItem(item.id, { x, y, actor, actorType, silentHistory: true });
-      x += item.width + GAP_X;
-      rowH = Math.max(rowH, item.height + CARD_CHROME_HEIGHT);
+      let width = item.width;
+      let height = item.height;
+      if (item.kind === "image" && item.revisions.length > 0) {
+        const curRev =
+          item.revisions.find((r) => r.id === item.currentRevisionId) ||
+          item.revisions[item.revisions.length - 1];
+        if (curRev && curRev.naturalWidth > 0 && curRev.naturalHeight > 0) {
+          const next = computeDisplaySize(curRev.naturalWidth, curRev.naturalHeight);
+          width = next.width;
+          height = next.height;
+        }
+      }
+      db.updateItem(item.id, { x, y, width, height, actor, actorType, silentHistory: true });
+      x += width + GAP_X;
+      rowH = Math.max(rowH, height + CARD_CHROME_HEIGHT);
     }
     y += rowH + GAP_Y;
   }

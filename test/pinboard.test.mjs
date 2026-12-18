@@ -580,15 +580,24 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.notEqual(patched.item.height, heightV2);
     assert.equal(patched.item.height, Math.round(patched.item.width * (250 / 400)));
 
-    // Tall full-page desktop screenshots scale by width (720px), not crushed by a short height cap
-    const tallSvg = path.join(tmpDir, "tall-desktop.svg");
-    fs.writeFileSync(tallSvg, `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="4335" viewBox="0 0 1280 4335"><rect width="1280" height="4335" fill="#fff"/></svg>`);
+    // Tall full-page desktop & mobile screenshots keep readable widths across resolutions
+    const tallDesktopSvg = path.join(tmpDir, "tall-desktop.svg");
+    fs.writeFileSync(tallDesktopSvg, `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="4335" viewBox="0 0 1280 4335"><rect width="1280" height="4335" fill="#fff"/></svg>`);
     const tallUp = runCli(
-      ["upload", tallSvg, "--project", "AcmeApp", "--page", "idempotent-check", "--slot", "tall-desktop", "--json"],
+      ["upload", tallDesktopSvg, "--project", "AcmeApp", "--page", "idempotent-check", "--slot", "tall-desktop", "--json"],
       { json: true }
     );
     assert.equal(tallUp.items[0].width, 720);
     assert.equal(tallUp.items[0].height, Math.round(4335 * (720 / 1280)));
+
+    const tallMobileSvg = path.join(tmpDir, "tall-mobile.svg");
+    fs.writeFileSync(tallMobileSvg, `<svg xmlns="http://www.w3.org/2000/svg" width="390" height="6500" viewBox="0 0 390 6500"><rect width="390" height="6500" fill="#fff"/></svg>`);
+    const mobileUp = runCli(
+      ["upload", tallMobileSvg, "--project", "AcmeApp", "--page", "idempotent-check", "--slot", "tall-mobile", "--json"],
+      { json: true }
+    );
+    assert.equal(mobileUp.items[0].width, 320);
+    assert.equal(mobileUp.items[0].height, Math.round(6500 * (320 / 390)));
   });
 
   it("blocks different PINBOARD_HOME on same port, validates private file perms, and preserves existing skills on install", () => {

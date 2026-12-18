@@ -1105,15 +1105,19 @@ export class PinboardDB {
           ts
         );
 
+      const display = computeDisplaySize(input.naturalWidth, input.naturalHeight);
+      const newWidth = input.width ?? display.width;
       const aspect = input.naturalHeight / Math.max(1, input.naturalWidth);
-      const newHeight = Math.max(1, Math.round(existing.width * aspect));
+      const newHeight = input.width
+        ? Math.max(1, Math.round(newWidth * aspect))
+        : display.height;
 
       this.db
         .prepare(
           `UPDATE items
            SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
                badge = COALESCE(?, badge), section_id = COALESCE(?, section_id),
-               height = ?, current_revision_id = ?, updated_at = ?
+               width = ?, height = ?, current_revision_id = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(
@@ -1122,6 +1126,7 @@ export class PinboardDB {
           input.sourcePath ?? null,
           input.badge ?? null,
           input.sectionId ?? null,
+          newWidth,
           newHeight,
           revId,
           ts,
