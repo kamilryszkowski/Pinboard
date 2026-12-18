@@ -164,6 +164,8 @@ export const App: React.FC = () => {
   const canvasRef = useRef<InfiniteCanvasHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const revisionTargetRef = useRef<CanvasItem | null>(null);
+  const uploadWorldPosRef = useRef<{ x: number; y: number } | null>(null);
+  const noteWorldPosRef = useRef<{ x: number; y: number } | null>(null);
 
   const [themePref, setThemePref] = useState<ThemePreference>(readStoredTheme);
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">(getSystemTheme);
@@ -1020,10 +1022,15 @@ export const App: React.FC = () => {
         onChange={(e) => {
           const files = Array.from(e.target.files || []);
           const target = revisionTargetRef.current;
+          const worldPos = uploadWorldPosRef.current;
           revisionTargetRef.current = null;
+          uploadWorldPosRef.current = null;
           e.target.value = "";
           if (files.length > 0) {
-            void handleUploadFiles(target ? [files[0]] : files, { replaceItem: target });
+            void handleUploadFiles(target ? [files[0]] : files, {
+              replaceItem: target,
+              worldPos: target ? undefined : worldPos || undefined,
+            });
           }
         }}
       />
@@ -1132,6 +1139,7 @@ export const App: React.FC = () => {
                       onClick={() => {
                         setAddMenuOpen(false);
                         revisionTargetRef.current = null;
+                        uploadWorldPosRef.current = null;
                         fileInputRef.current?.click();
                       }}
                     >
@@ -1144,6 +1152,7 @@ export const App: React.FC = () => {
                       className="topbar-dropdown-item"
                       onClick={() => {
                         setAddMenuOpen(false);
+                        noteWorldPosRef.current = null;
                         setFormName("Review Notes");
                         setFormExtra("");
                         setNoteModal(true);
@@ -1429,7 +1438,19 @@ export const App: React.FC = () => {
                 }}
                 onUploadRevision={(item) => {
                   revisionTargetRef.current = item;
+                  uploadWorldPosRef.current = null;
                   fileInputRef.current?.click();
+                }}
+                onUploadAt={(worldPos) => {
+                  revisionTargetRef.current = null;
+                  uploadWorldPosRef.current = worldPos;
+                  fileInputRef.current?.click();
+                }}
+                onAddNoteAt={(worldPos) => {
+                  noteWorldPosRef.current = worldPos;
+                  setFormName("Review Notes");
+                  setFormExtra("");
+                  setNoteModal(true);
                 }}
                 onDropFiles={(files, worldPos) => void handleUploadFiles(files, { worldPos })}
                 onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
@@ -1463,6 +1484,7 @@ export const App: React.FC = () => {
                           className="btn"
                           onClick={() => {
                             revisionTargetRef.current = null;
+                            uploadWorldPosRef.current = null;
                             fileInputRef.current?.click();
                           }}
                         >
@@ -1882,9 +1904,13 @@ export const App: React.FC = () => {
               if (!formName.trim() && !formExtra.trim()) return;
               setModalBusy(true);
               try {
+                const pos = noteWorldPosRef.current;
+                noteWorldPosRef.current = null;
                 await api.createNote(targetPageId, {
                   title: formName.trim() || "Note",
                   body: formExtra.trim(),
+                  x: pos ? Math.round(pos.x - 190) : undefined,
+                  y: pos ? Math.round(pos.y - 110) : undefined,
                 });
                 setNoteModal(false);
                 await refreshPageIfActive(targetPageId);

@@ -7,7 +7,18 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { ChevronDown, Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
+import {
+  ChevronDown,
+  Download,
+  Maximize2,
+  MessageSquarePlus,
+  Minus,
+  Plus,
+  Scan,
+  StickyNote,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import type { CanvasItem, CommentThread, ItemRevision, Section } from "../../shared/types.js";
 import { MOD_KEY } from "../utils.js";
 import type { DraftPin } from "./CommentPopover.js";
@@ -55,9 +66,51 @@ interface InfiniteCanvasProps {
   onMoveSection: (sectionId: string, x: number, y: number, dx: number, dy: number) => void;
   onDeleteItem: (itemId: string) => void;
   onUploadRevision: (item: CanvasItem) => void;
+  onUploadAt: (worldPos: { x: number; y: number }) => void;
+  onAddNoteAt: (worldPos: { x: number; y: number }) => void;
   onDropFiles: (files: File[], worldPos: { x: number; y: number }) => void;
   onOpenLightbox: (src: string, caption: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
+}
+
+type CanvasContextMenu =
+  | {
+      kind: "asset";
+      screenX: number;
+      screenY: number;
+      item: CanvasItem;
+      revision: ItemRevision;
+      pinX: number;
+      pinY: number;
+    }
+  | {
+      kind: "note";
+      screenX: number;
+      screenY: number;
+      item: CanvasItem;
+    }
+  | {
+      kind: "canvas";
+      screenX: number;
+      screenY: number;
+      worldX: number;
+      worldY: number;
+    };
+
+function triggerAssetDownload(item: CanvasItem, rev: ItemRevision) {
+  const rawExt = rev.assetUrl.split(".").pop()?.split("?")[0]?.toLowerCase() || "png";
+  const ext = /^[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : "png";
+  const baseSlug =
+    item.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "asset";
+  const a = document.createElement("a");
+  a.href = rev.assetUrl;
+  a.download = `${baseSlug}-v${rev.version}.${ext}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 const MIN_ZOOM = 0.08;
@@ -158,6 +211,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onMoveSection,
       onDeleteItem,
       onUploadRevision,
+      onUploadAt,
+      onAddNoteAt,
       onDropFiles,
       onOpenLightbox,
       onAnchorChange,
@@ -165,6 +220,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     ref
   ) => {
     const stageRef = useRef<HTMLDivElement | null>(null);
+    const contextMenuRef = useRef<HTMLDivElement | null>(null);
+    const [contextMenu, setContextMenu] = useState<CanvasContextMenu | null>(null);
     const [cam, setCam] = useState<Camera>({ x: 60, y: 60, zoom: 0.85 });
     const camRef = useRef(cam);
     camRef.current = cam;
@@ -561,6 +618,38 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         fitInitial();
       }
     }, [pageId, items.length, sections.length, fitInitial]);
+
+    // Close custom context menu when switching pages or interacting outside
+    useEffect(() => {
+      setContextMenu(null);
+    }, [pageId]);
+
+    useEffect(() => {
+      if (!contextMenu) return;
+      const close = () => setContextMenu(null);
+      const onPointerDown = (e: PointerEvent) => {
+        if (contextMenuRef.current?.contains(e.target as Node)) return;
+        setContextMenu(null);
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          setContextMenu(null);
+        }
+      };
+      window.addEventListener("pointerdown", onPointerDown, true);
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("wheel", close, { passive: true });
+      window.addEventListener("resize", close);
+      window.addEventListener("blur", close);
+      return () => {
+        window.removeEventListener("pointerdown", onPointerDown, true);
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("wheel", close);
+        window.removeEventListener("resize", close);
+        window.removeEventListener("blur", close);
+      };
+    }, [contextMenu]);
 
     const getAnchorWorldPos = useCallback(
       (anchor: { itemId: string | null; revisionId: string | null; x: number; y: number }, commentId?: string): { wx: number; wy: number } => {
@@ -1273,6 +1362,29 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           backgroundPosition: `${cam.x % gridStep}px ${cam.y % gridStep}px`,
         }}
         onPointerDown={handleStagePointerDown}
+        onContextMenu={(e) => {
+          if (e.shiftKey) return;
+          const target = e.target as HTMLElement | null;
+          if (
+            target?.closest(
+              ".context-menu, .zoom-pill, .minimap, .canvas-empty, .comment-popover, input, textarea, select, [contenteditable='true']"
+            )
+          ) {
+            return;
+          }
+          e.preventDefault();
+          const rect = stageRef.current?.getBoundingClientRect();
+          if (!rect) return;
+          const worldX = Math.round((e.clientX - rect.left - camRef.current.x) / camRef.current.zoom);
+          const worldY = Math.round((e.clientY - rect.top - camRef.current.y) / camRef.current.zoom);
+          setContextMenu({
+            kind: "canvas",
+            screenX: e.clientX,
+            screenY: e.clientY,
+            worldX,
+            worldY,
+          });
+        }}
         onDragEnter={(e) => {
           if (e.dataTransfer.types.includes("Files")) {
             e.preventDefault();
@@ -1374,6 +1486,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     background: isDefaultYellow ? undefined : item.noteColor || undefined,
                   }}
                   onPointerDown={(e) => startItemDrag(e, item)}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelectedItemId(item.id);
+                    setContextMenu({
+                      kind: "note",
+                      screenX: e.clientX,
+                      screenY: e.clientY,
+                      item,
+                    });
+                  }}
                 >
                   <div className="note-header">
                     <span className="note-title">{item.title}</span>
@@ -1425,6 +1549,28 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     if (tool === "select") startItemDrag(e, item);
                   }}
                   onClick={(e) => handleImageClick(e, item, rev.id)}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = getContainedImageRect(e.currentTarget);
+                    const pinX = Number(
+                      clamp(((e.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5).toFixed(2)
+                    );
+                    const pinY = Number(
+                      clamp(((e.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5).toFixed(2)
+                    );
+                    setSelectedItemId(item.id);
+                    setContextMenu({
+                      kind: "asset",
+                      screenX: e.clientX,
+                      screenY: e.clientY,
+                      item,
+                      revision: rev,
+                      pinX,
+                      pinY,
+                    });
+                  }}
                 >
                   <div className="card-image-clip">
                     <img src={rev.assetUrl} alt={item.title} draggable={false} decoding="async" />
@@ -1535,6 +1681,22 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   left: baseX + dx,
                   top: baseY + dy,
                   width: g?.width ?? item.width,
+                }}
+                onContextMenu={(e) => {
+                  if (e.shiftKey || !activeRev) return;
+                  if ((e.target as HTMLElement | null)?.closest("select, input, textarea")) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedItemId(item.id);
+                  setContextMenu({
+                    kind: "asset",
+                    screenX: e.clientX,
+                    screenY: e.clientY,
+                    item,
+                    revision: activeRev,
+                    pinX: 50,
+                    pinY: 18,
+                  });
                 }}
               >
                 <div
@@ -1985,6 +2147,154 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             </svg>
           </div>
         )}
+
+        {/* Custom Right-Click Context Menu */}
+        {contextMenu && (() => {
+          const estW = 216;
+          const estH = contextMenu.kind === "asset" ? 210 : contextMenu.kind === "canvas" ? 96 : 64;
+          const menuX = Math.max(
+            8,
+            Math.min(contextMenu.screenX, (typeof window !== "undefined" ? window.innerWidth : 1280) - estW - 8)
+          );
+          const menuY = Math.max(
+            8,
+            Math.min(contextMenu.screenY, (typeof window !== "undefined" ? window.innerHeight : 800) - estH - 8)
+          );
+
+          return (
+            <div
+              ref={contextMenuRef}
+              className="context-menu"
+              role="menu"
+              style={{ left: menuX, top: menuY }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              {contextMenu.kind === "asset" && (
+                <>
+                  <div className="context-menu-header" title={contextMenu.item.title}>
+                    <span className="context-menu-title">{contextMenu.item.title}</span>
+                    <span className="context-menu-version">v{contextMenu.revision.version}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const target = contextMenu;
+                      setContextMenu(null);
+                      onSelectComment(null);
+                      onStartDraft({
+                        itemId: target.item.id,
+                        revisionId: target.revision.id,
+                        x: target.pinX,
+                        y: target.pinY,
+                        screenX: target.screenX,
+                        screenY: target.screenY,
+                      });
+                    }}
+                  >
+                    <MessageSquarePlus size={14} />
+                    <span>Add comment</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const target = contextMenu;
+                      setContextMenu(null);
+                      onUploadRevision(target.item);
+                    }}
+                  >
+                    <Upload size={14} />
+                    <span>Upload revision</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const target = contextMenu;
+                      setContextMenu(null);
+                      triggerAssetDownload(target.item, target.revision);
+                    }}
+                  >
+                    <Download size={14} />
+                    <span>Download</span>
+                  </button>
+                  <div className="context-menu-sep" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item danger"
+                    onClick={() => {
+                      const target = contextMenu;
+                      setContextMenu(null);
+                      onDeleteItem(target.item.id);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    <span>Delete</span>
+                  </button>
+                </>
+              )}
+
+              {contextMenu.kind === "note" && (
+                <>
+                  <div className="context-menu-header" title={contextMenu.item.title}>
+                    <span className="context-menu-title">{contextMenu.item.title}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item danger"
+                    onClick={() => {
+                      const target = contextMenu;
+                      setContextMenu(null);
+                      onDeleteItem(target.item.id);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    <span>Delete note</span>
+                  </button>
+                </>
+              )}
+
+              {contextMenu.kind === "canvas" && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const pos = { x: contextMenu.worldX, y: contextMenu.worldY };
+                      setContextMenu(null);
+                      onUploadAt(pos);
+                    }}
+                  >
+                    <Upload size={14} />
+                    <span>Upload asset</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const pos = { x: contextMenu.worldX, y: contextMenu.worldY };
+                      setContextMenu(null);
+                      onAddNoteAt(pos);
+                    }}
+                  >
+                    <StickyNote size={14} />
+                    <span>Add sticky note</span>
+                  </button>
+                </>
+              )}
+            </div>
+          );
+        })()}
       </div>
     );
   }
