@@ -2,11 +2,9 @@
 
 **A single-player local review canvas for UI developers working with AI coding agents.**
 
-Your coding agent uploads UI screenshots to a local infinite canvas. You compare multiple screens, viewports, and design directions side-by-side — click to drop pins or drag to highlight regions directly on the UI. The agent reads the exact pin/box coordinates plus an auto-cropped close-up of each pin, edits the code, and pushes the next revision while preserving full Before/After history.
-
-100% local, zero script tags, no account, and no cloud upload. Works on **anything you can screenshot** (web apps, mobile simulators, native desktop apps, emails, mockups, GIFs) with **Antigravity**, **Codex**, **Claude Code**, or any CLI-capable agent.
-
 ![Pinboard loop: coding agent uploads v1, developer drops two pinned comments on the canvas, agent reads the exact pin coordinates and edits code, non-blocking refresh banner announces v2, and Refresh opens Before/Latest side-by-side](docs/images/demo.webp)
+
+Compare multiple screens, viewports, and design directions on one local canvas — click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local, zero script tags, no account, and works on **anything you can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, GIFs).
 
 ## Quick Start
 
@@ -22,47 +20,51 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 ## How It Works
 
-1. **Ask your agent to capture and upload screenshots**
+1. **Ask your agent to upload screenshots**
 
    > *"Start the app, take mobile screenshots of the before and after billing screen with Playwright, and upload them to Pinboard."*
 
-   Your coding agent captures visuals using whatever fits your project (Playwright, an iOS/Android simulator, desktop capture, or mockups) and runs `pinboard upload` or `pinboard batch`. Pinboard auto-starts the single local server (`http://localhost:4789`), organizes screens into titled sections, and prints a direct link to the board.
+   Your agent captures visuals with whatever fits your stack (Playwright, iOS/Android simulator, desktop capture, or mockups) and runs `pinboard upload` or `pinboard batch`. Pinboard auto-starts at `http://localhost:4789` and returns a direct link to the board.
 
 2. **Review visually and drop pins or highlight boxes**
 
-   Open the link, zoom and pan freely across all screens and viewports, toggle **Side by side** (`Shift+C`) to compare Before/After or `v1`/`v2` revisions, click anywhere on a screen to drop a numbered pin — or **click and drag** to highlight an exact region (attach reference screenshots by paste, drop, or file picker). Right-click any asset or empty canvas spot for quick actions.
+   Zoom and pan across screens and viewports, click to drop a numbered pin — or **click and drag** to highlight a region — and attach reference screenshots via paste, drop, or file picker.
 
-3. **Tell your agent to fix based on your comments**
+3. **Let your agent fix and push the next revision**
 
    Click **Copy fix prompt** in the Comments panel (or just ask your agent):
 
    > *"Check my Pinboard comments and fix them."*
 
-   The agent runs `pinboard comments list --status open --json` — receiving exact `(x%, y%)` coordinates, area bounding boxes, natural pixel positions, an **auto-cropped local PNG** focused around each pin/box (so it never squints at a 4000px full-page capture), source file paths, and attached reference images. It edits the code, stacks `v2` onto the same card (`--slot`) with the git commit SHA auto-recorded, replies, and resolves addressed threads. Pinboard notifies you with a non-blocking **New revision available · Refresh** banner so ongoing comments are never disturbed; clicking **Refresh** opens and frames the Before/After comparison automatically.
+   The agent reads exact pin/box coordinates plus an **auto-cropped close-up PNG** of each pin, edits the code, stacks `v2` onto the same card (`--slot`) with the git commit SHA recorded, and resolves the threads. A non-blocking **Refresh** banner notifies you when `v2` is ready and opens Before/Latest side-by-side on click.
 
 ![Pinboard infinite canvas in light mode showing consolidated Before and Latest mobile screens side-by-side with numbered workflow callouts: 1 Agent uploads Before/After, 2 Drop pinned comments on screens, 3 AI reads pins and resolves](docs/images/hero-canvas.png)
-
-![Pinboard in dark mode showing the consolidated Before and Latest screens unobstructed on the left with resolved pin #1's thread popover beside them, showing Alex's comment, the AI's reply, and image attachment support](docs/images/comment-thread.png)
 
 ---
 
 ## Key Features
 
-- **Multi-screen review canvas & persistent revision history:** Compare multiple directions, desktop + mobile viewports, and light/dark states in one zoomable canvas. Stack `v1` → `v2` → `v3` revisions onto the same card (`--slot`) with descriptive labels and **auto-recorded git commit SHAs** while keeping every historical version accessible. Comment pins stay anchored to the exact revision they were left on, and new AI revisions surface in a non-blocking **Refresh** banner that opens and frames Before/Latest side-by-side (`Shift+C`).
-- **Precision pins, highlight boxes & auto-cropped regions:** Click to drop a point pin or drag to draw a highlight rectangle around any UI block. Every comment automatically generates a local cropped close-up PNG (`cropFilePath`) alongside exact `(x%, y%)` + pixel bounds, giving vision-capable agents high-resolution context even on tall scrolling screenshots.
-- **One local hub, safe across repos & git worktrees:** Every repo and review board lives at `http://localhost:4789` in a resizable 2-level sidebar (**Repo → Pages**, sorted by last updated). Git worktrees resolve to their canonical repo (`--git-common-dir`), use collision-safe branch slugs, and bind invisibly (`<git-dir>/pinboard.json`) so parallel AI threads never cross-contaminate comments.
-- **Built for solo UI developers:** One-click **Copy fix prompt** (for all open comments or an individual pin), custom canvas right-click menu, pending draft pins, image attachments on comments and replies (paste, drop, picker, or CLI), drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`), and one-click offline **HTML snapshot export** when you want to share a static copy of a board.
-- **Light & dark mode:** Follows your OS color scheme by default, with a minimal theme toggle (`System` / `Light` / `Dark`) in the sidebar header.
-- **Zero runtime dependencies:** Uses Node 24+'s built-in `node:sqlite` (WAL mode) and pure-JS PNG cropping with an append-only activity log — no native compilation or external database required.
+- **Multi-screen canvas & revision history:** Compare multiple directions, desktop + mobile viewports, and light/dark states together. Stack `v1 → v2 → v3` onto the same card (`--slot`) with auto-recorded git commit SHAs, anchored pins per revision, and side-by-side compare (`Shift+C`).
+- **Pins, highlight boxes & auto-cropped close-ups:** Click to drop a pin or drag to draw a highlight rectangle. Every comment generates a local cropped PNG (`cropFilePath`) alongside exact `(x%, y%)` and pixel bounds so agents see fine detail even on tall full-page screenshots.
+- **Multi-repo & git worktree safe:** One local hub (`http://localhost:4789`) organized by **Repo → Pages**. Git worktrees group under their canonical repo (`--git-common-dir`) and bind invisibly to their own page so parallel agent threads never mix comments.
+- **Built for solo UI developers:** One-click **Copy fix prompt**, custom canvas right-click menu (**Tidy layout**, download, upload revision), pending draft pins, image attachments, drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`), and offline **HTML snapshot export**.
+- **Light & dark mode:** Follows your OS color scheme by default, with a `System` / `Light` / `Dark` toggle in the sidebar header.
+- **Zero runtime dependencies:** Uses Node 24+'s built-in `node:sqlite` (WAL mode) and pure-JS PNG cropping — no native compilation or external database required.
+
+![Pinboard in dark mode showing the consolidated Before and Latest screens unobstructed on the left with resolved pin #1's thread popover beside them, showing Alex's comment, the AI's reply, and image attachment support](docs/images/comment-thread.png)
 
 ![Pinboard in dark mode reviewing its own 2-level sidebar component in src/web/components/Sidebar.tsx](docs/images/real-board.png)
 
-### How Pinboard Compares
+---
 
-- **In-browser live-DOM overlays** ([Agentation](https://github.com/benjitaylor/agentation), [Redline](https://redlinejs.com), Cursor Design Mode): Great when you want to click a single live web element and send its CSS selector / component path straight to an agent, though they inspect one live page at a time and lose the "Before" visual as soon as hot-reload runs.
-- **Hosted client feedback tools with MCP** ([Pinthread](https://pinthread.dev), [Layerdock](https://layerdock.io), [Pincushion](https://pincushion.io), [Pastel](https://usepastel.com), [Huddlekit](https://huddlekit.com)): Great when external clients or teams need to comment on live/staging URLs in a hosted workspace.
-- **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)**: Full cloud vector design system and team multiplayer, though heavier than a lightweight review board and subject to cloud accounts, seat pricing, and MCP rate limits.
-- **Pinboard**: A single-player, 100% local **multi-screen review canvas** (`127.0.0.1`, no account, no script tags, no cloud upload) built for UI developers iterating with coding agents — compare multiple screens, viewports, and design directions together, keep persistent `v1`/`v2`/`v3` Before/After history with commit SHAs, and review **anything you can screenshot** (web, iOS/Android simulators, native desktop apps, emails, mockups, GIFs).
+## How Pinboard Compares
+
+| Tool | Best for | Tradeoff vs. Pinboard |
+|---|---|---|
+| **Live-DOM overlays** ([Agentation](https://github.com/benjitaylor/agentation), [Redline](https://redlinejs.com), Cursor Design Mode) | Clicking a single live web element with CSS selectors / component paths | One live page at a time; "Before" vanishes on hot-reload; web-only |
+| **Hosted client tools + MCP** ([Pinthread](https://pinthread.dev), [Layerdock](https://layerdock.io), [Pincushion](https://pincushion.io), [Pastel](https://usepastel.com), [Huddlekit](https://huddlekit.com)) | External clients or teams commenting on staging URLs | Cloud-hosted accounts/workspaces; built around live-site links |
+| **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)** | Cloud vector design systems and team multiplayer | Heavyweight; requires cloud accounts, paid seats, and MCP rate limits |
+| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & screenshot-based (no live DOM selectors or cloud multiplayer); works on **anything you can screenshot** with persistent Before/After history |
 
 ---
 
@@ -131,11 +133,11 @@ Every command auto-starts the single local server and supports `--json`. See [sk
 
 ## Storage, Security & Development
 
-- **Storage (`~/.pinboard/`, override via `PINBOARD_HOME`):** SQLite database (`pinboard.db`), immutable media (`assets/`), cached pin close-up crops (`crops/`), and standalone runtime (`install/`), created with user-private permissions (`0700` dirs / `0600` files on POSIX).
-- **Security boundary:** Pinboard is an unauthenticated local tool bound strictly to loopback (`127.0.0.1` by default; `PINBOARD_ALLOW_REMOTE=1` required otherwise) with loopback `Host` validation, same-port CORS isolation (blocking external sites and unrelated `localhost` apps on other ports; opt-in via `PINBOARD_CORS_ORIGINS`), clickjacking headers (`X-Frame-Options: SAMEORIGIN`, `frame-ancestors 'self'`), `Cross-Origin-Resource-Policy: same-origin` on media, and sandboxed SVG CSP headers. See [SECURITY.md](SECURITY.md) for details.
-- **Known limitations:** Single-user local tool (no auth or multi-user sync); deleting items, pages, or comments removes them from active boards while keeping media files in `assets/` / `crops/` and audit text in `history_events` (run `pinboard stop && rm -rf ~/.pinboard` to wipe all local data); CI runs on macOS and Linux (Windows and Firefox are best-effort).
-- **Configuration env vars:** `PINBOARD_HOME` (default `~/.pinboard`), `PINBOARD_PORT` (default `4789`), `PINBOARD_HOST` (default `127.0.0.1`), `PINBOARD_ACTOR` (default `AI`), `PINBOARD_CORS_ORIGINS` (optional comma-separated allowlist).
-- **Development & tests:** `pnpm verify` (`typecheck`, `lint`, `build`, `test`), or `pnpm start` + `pnpm dev:web` for hot reload. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+- **Storage (`~/.pinboard/`, override via `PINBOARD_HOME`):** SQLite DB (`pinboard.db`), immutable media (`assets/`), cached pin close-ups (`crops/`), and standalone runtime (`install/`), with user-private POSIX permissions (`0700`/`0600`).
+- **Security:** Unauthenticated loopback-only server (`127.0.0.1` by default; `PINBOARD_ALLOW_REMOTE=1` required otherwise) with `Host` validation, same-port CORS isolation, and sandboxed SVG/snapshot CSP headers. See [SECURITY.md](SECURITY.md).
+- **Known limitations:** Single-user local tool; deleting items/pages/comments removes them from active boards while retaining files in `assets/` / `crops/` and audit logs in `history_events` (`pinboard stop && rm -rf ~/.pinboard` wipes all local data); CI covers macOS and Linux (Windows and Firefox are best-effort).
+- **Env vars:** `PINBOARD_HOME`, `PINBOARD_PORT` (`4789`), `PINBOARD_HOST` (`127.0.0.1`), `PINBOARD_ACTOR` (`AI`), `PINBOARD_CORS_ORIGINS`.
+- **Development:** `pnpm verify` (`typecheck`, `lint`, `build`, `test`), or `pnpm start` + `pnpm dev:web` for hot reload. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
