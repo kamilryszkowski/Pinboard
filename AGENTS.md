@@ -1,6 +1,6 @@
 # Pinboard Agent Guide
 
-Pinboard is a single-player local review canvas for UI developers working with AI coding agents.
+Pinboard is a local review canvas for UI developers working with AI coding agents.
 
 ## Installing Pinboard (For AI Agents)
 

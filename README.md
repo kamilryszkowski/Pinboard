@@ -1,10 +1,10 @@
 # <img src="docs/images/icon.svg" width="32" height="32" align="absmiddle" alt="" /> Pinboard
 
-**A single-player local review canvas for UI developers working with AI coding agents.**
+**A local review canvas for UI developers working with AI coding agents.**
 
 ![Pinboard loop: coding agent uploads v1, developer drops two pinned comments on the canvas, agent reads the exact pin coordinates and edits code, non-blocking refresh banner announces v2, and Refresh opens Before/Latest side-by-side](docs/images/demo.webp)
 
-Compare multiple screens, viewports, and design directions on one local canvas — click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local with no account or script tags — it works on **anything your agent can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, or GIFs).
+Built for the single developer ↔ AI agent iteration loop: compare multiple screens, viewports, and design directions on one local canvas, click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local with no account or script tags — it works on **anything your agent can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, or GIFs).
 
 ## Quick Start
 
