@@ -1021,7 +1021,7 @@ export const App: React.FC = () => {
           <div className="tool-group">
             <button
               className={`tool-btn ${tool === "comment" ? "active comment-active" : ""}`}
-              title="Comment pin mode (C)"
+              title="Click to pin or drag to highlight an area (C)"
               aria-label="Comment pin mode"
               onClick={() => setTool("comment")}
             >
@@ -1451,6 +1451,8 @@ export const App: React.FC = () => {
                     revisionId: draft.revisionId,
                     x: draft.x,
                     y: draft.y,
+                    width: draft.width ?? null,
+                    height: draft.height ?? null,
                     body,
                     attachments: attachments.map((a) => ({
                       filename: a.filename,

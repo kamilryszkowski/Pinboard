@@ -20,8 +20,15 @@ import type {
 } from "../shared/types.js";
 import { computeDisplaySize, slugify } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
+import { ensureCommentCropFile } from "./image-crop.js";
 
 export { computeDisplaySize, slugify };
+
+function normalizeCommitSha(raw?: string | null): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const cleaned = raw.trim().toLowerCase();
+  return /^[0-9a-f]{4,40}$/.test(cleaned) ? cleaned : null;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -135,6 +142,7 @@ export class PinboardDB {
         natural_width INTEGER NOT NULL,
         natural_height INTEGER NOT NULL,
         label TEXT,
+        commit_sha TEXT,
         uploaded_by TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
@@ -147,12 +155,15 @@ export class PinboardDB {
         number INTEGER NOT NULL,
         x REAL NOT NULL,
         y REAL NOT NULL,
+        width REAL,
+        height REAL,
         author TEXT NOT NULL,
         author_type TEXT NOT NULL DEFAULT 'human',
         body TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'open',
         resolved_by TEXT,
         resolved_at TEXT,
+        resolved_commit_sha TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -163,6 +174,7 @@ export class PinboardDB {
         author TEXT NOT NULL,
         author_type TEXT NOT NULL DEFAULT 'human',
         body TEXT NOT NULL,
+        commit_sha TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -202,10 +214,29 @@ export class PinboardDB {
       CREATE INDEX IF NOT EXISTS idx_projects_repo_path ON projects(repo_path);
     `);
 
-    // Safe migration for existing databases created before content_hash existed
+    // Safe additive migrations for existing databases
     const revCols = this.db.prepare(`PRAGMA table_info(item_revisions)`).all() as Array<{ name: string }>;
     if (!revCols.some((c) => c.name === "content_hash")) {
       this.db.exec(`ALTER TABLE item_revisions ADD COLUMN content_hash TEXT;`);
+    }
+    if (!revCols.some((c) => c.name === "commit_sha")) {
+      this.db.exec(`ALTER TABLE item_revisions ADD COLUMN commit_sha TEXT;`);
+    }
+
+    const commentCols = this.db.prepare(`PRAGMA table_info(comments)`).all() as Array<{ name: string }>;
+    if (!commentCols.some((c) => c.name === "width")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN width REAL;`);
+    }
+    if (!commentCols.some((c) => c.name === "height")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN height REAL;`);
+    }
+    if (!commentCols.some((c) => c.name === "resolved_commit_sha")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN resolved_commit_sha TEXT;`);
+    }
+
+    const replyCols = this.db.prepare(`PRAGMA table_info(comment_replies)`).all() as Array<{ name: string }>;
+    if (!replyCols.some((c) => c.name === "commit_sha")) {
+      this.db.exec(`ALTER TABLE comment_replies ADD COLUMN commit_sha TEXT;`);
     }
   }
 
@@ -897,6 +928,7 @@ export class PinboardDB {
       naturalWidth: Number(row.natural_width),
       naturalHeight: Number(row.natural_height),
       label: row.label ? String(row.label) : null,
+      commitSha: row.commit_sha ? String(row.commit_sha) : null,
       uploadedBy: String(row.uploaded_by),
       createdAt: String(row.created_at),
     };
@@ -996,6 +1028,7 @@ export class PinboardDB {
     naturalWidth: number;
     naturalHeight: number;
     revisionLabel?: string | null;
+    commitSha?: string | null;
     seedIfEmpty?: boolean;
     actor?: string;
     actorType?: ActorType;
@@ -1011,6 +1044,7 @@ export class PinboardDB {
 
     const actor = input.actor || "AI";
     const actorType: ActorType = input.actorType || "ai";
+    const commitSha = normalizeCommitSha(input.commitSha);
     const ts = nowIso();
 
     let existing: CanvasItem | null = null;
@@ -1087,8 +1121,8 @@ export class PinboardDB {
       this.db
         .prepare(
           `INSERT INTO item_revisions
-           (id, item_id, version, asset_filename, content_hash, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, item_id, version, asset_filename, content_hash, mime_type, byte_size, natural_width, natural_height, label, commit_sha, uploaded_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           revId,
@@ -1101,6 +1135,7 @@ export class PinboardDB {
           input.naturalWidth,
           input.naturalHeight,
           input.revisionLabel ?? null,
+          commitSha,
           actor,
           ts
         );
@@ -1145,7 +1180,12 @@ export class PinboardDB {
         actor,
         actorType,
         summary: `Uploaded v${nextVersion} for "${input.title || existing.title}"`,
-        payload: { itemId: existing.id, version: nextVersion, label: input.revisionLabel ?? null },
+        payload: {
+          itemId: existing.id,
+          version: nextVersion,
+          label: input.revisionLabel ?? null,
+          commitSha,
+        },
       });
 
       const updatedItem = this.getItem(existing.id)!;
@@ -1190,8 +1230,8 @@ export class PinboardDB {
     this.db
       .prepare(
         `INSERT INTO item_revisions
-         (id, item_id, version, asset_filename, content_hash, mime_type, byte_size, natural_width, natural_height, label, uploaded_by, created_at)
-         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, item_id, version, asset_filename, content_hash, mime_type, byte_size, natural_width, natural_height, label, commit_sha, uploaded_by, created_at)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         revId,
@@ -1203,6 +1243,7 @@ export class PinboardDB {
         input.naturalWidth,
         input.naturalHeight,
         input.revisionLabel ?? "Initial upload",
+        commitSha,
         actor,
         ts
       );
@@ -1224,6 +1265,7 @@ export class PinboardDB {
         sourcePath: input.sourcePath ?? null,
         badge: input.badge ?? null,
         dimensions: `${input.naturalWidth}x${input.naturalHeight}`,
+        commitSha,
       },
     });
 
@@ -1457,13 +1499,17 @@ export class PinboardDB {
       author: String(row.author),
       authorType: String(row.author_type) as ActorType,
       body: String(row.body),
+      commitSha: row.commit_sha ? String(row.commit_sha) : null,
       attachments,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
   }
 
-  listComments(pageId: string, opts?: { status?: CommentStatus | "all"; itemId?: string }): CommentThread[] {
+  listComments(
+    pageId: string,
+    opts?: { status?: CommentStatus | "all"; itemId?: string; includeCrops?: boolean }
+  ): CommentThread[] {
     const status = opts?.status || "all";
     const items = this.listItems(pageId);
     const itemMap = new Map<string, CanvasItem>(items.map((i) => [i.id, i]));
@@ -1537,8 +1583,28 @@ export class PinboardDB {
 
       const x = Number(r.x);
       const y = Number(r.y);
+      const width = r.width != null ? Number(r.width) : null;
+      const height = r.height != null ? Number(r.height) : null;
       const pixelX = rev ? Math.round((x / 100) * rev.naturalWidth) : null;
       const pixelY = rev ? Math.round((y / 100) * rev.naturalHeight) : null;
+      const pixelWidth = rev && width != null ? Math.max(1, Math.round((width / 100) * rev.naturalWidth)) : null;
+      const pixelHeight = rev && height != null ? Math.max(1, Math.round((height / 100) * rev.naturalHeight)) : null;
+
+      const crop =
+        opts?.includeCrops && rev
+          ? ensureCommentCropFile({
+              assetsDir: this.config.assetsDir,
+              cropsDir: this.config.cropsDir,
+              assetFilename: rev.assetFilename,
+              mimeType: rev.mimeType,
+              naturalWidth: rev.naturalWidth,
+              naturalHeight: rev.naturalHeight,
+              x,
+              y,
+              width,
+              height,
+            })
+          : null;
 
       return {
         id: String(r.id),
@@ -1548,8 +1614,18 @@ export class PinboardDB {
         number: Number(r.number),
         x,
         y,
+        width,
+        height,
         pixelX,
         pixelY,
+        pixelWidth,
+        pixelHeight,
+        ...(opts?.includeCrops
+          ? {
+              cropFilePath: crop?.cropFilePath ?? null,
+              cropBounds: crop?.cropBounds ?? null,
+            }
+          : {}),
         itemTitle: item?.title ?? null,
         itemSourcePath: item?.sourcePath ?? null,
         itemBadge: item?.badge ?? null,
@@ -1560,6 +1636,7 @@ export class PinboardDB {
         status: String(r.status) as CommentStatus,
         resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
         resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+        resolvedCommitSha: r.resolved_commit_sha ? String(r.resolved_commit_sha) : null,
         createdAt: String(r.created_at),
         updatedAt: String(r.updated_at),
         replies: replyMap.get(String(r.id)) || [],
@@ -1567,7 +1644,11 @@ export class PinboardDB {
     });
   }
 
-  listAllComments(opts?: { projectId?: string; status?: CommentStatus | "all" }): Array<
+  listAllComments(opts?: {
+    projectId?: string;
+    status?: CommentStatus | "all";
+    includeCrops?: boolean;
+  }): Array<
     CommentThread & { projectSlug: string; projectName: string; pageSlug: string; pagePath: string; pageTitle: string }
   > {
     const projects = opts?.projectId
@@ -1581,7 +1662,10 @@ export class PinboardDB {
     for (const proj of projects) {
       const pages = this.listPages(proj.id);
       for (const pg of pages) {
-        const list = this.listComments(pg.id, { status: opts?.status || "open" });
+        const list = this.listComments(pg.id, {
+          status: opts?.status || "open",
+          includeCrops: opts?.includeCrops,
+        });
         for (const c of list) {
           results.push({
             ...c,
@@ -1599,12 +1683,12 @@ export class PinboardDB {
     return results;
   }
 
-  getComment(commentId: string): CommentThread | null {
+  getComment(commentId: string, opts?: { includeCrops?: boolean }): CommentThread | null {
     const row = this.db.prepare(`SELECT page_id FROM comments WHERE id = ?`).get(commentId) as
       | { page_id: string }
       | undefined;
     if (!row) return null;
-    return this.listComments(row.page_id).find((c) => c.id === commentId) || null;
+    return this.listComments(row.page_id, { includeCrops: opts?.includeCrops }).find((c) => c.id === commentId) || null;
   }
 
   private insertAttachments(
@@ -1647,6 +1731,8 @@ export class PinboardDB {
     revisionId?: string | null;
     x: number;
     y: number;
+    width?: number | null;
+    height?: number | null;
     body: string;
     attachments?: Array<{
       assetFilename: string;
@@ -1693,11 +1779,22 @@ export class PinboardDB {
     const trimmedBody = (input.body || "").trim();
     const attachments = input.attachments || [];
 
+    const hasArea =
+      input.itemId != null &&
+      typeof input.width === "number" &&
+      typeof input.height === "number" &&
+      Number.isFinite(input.width) &&
+      Number.isFinite(input.height) &&
+      input.width > 0 &&
+      input.height > 0;
+    const width = hasArea ? Number(Math.min(100, input.width!).toFixed(2)) : null;
+    const height = hasArea ? Number(Math.min(100, input.height!).toFixed(2)) : null;
+
     this.db
       .prepare(
         `INSERT INTO comments
-         (id, page_id, item_id, revision_id, number, x, y, author, author_type, body, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
+         (id, page_id, item_id, revision_id, number, x, y, width, height, author, author_type, body, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
       )
       .run(
         id,
@@ -1707,6 +1804,8 @@ export class PinboardDB {
         number,
         Number(input.x.toFixed(2)),
         Number(input.y.toFixed(2)),
+        width,
+        height,
         author,
         authorType,
         trimmedBody,
@@ -1738,12 +1837,14 @@ export class PinboardDB {
         itemId: input.itemId ?? null,
         x: input.x,
         y: input.y,
+        width,
+        height,
         body: trimmedBody,
         attachmentCount: attachments.length,
       },
     });
 
-    return this.getComment(id)!;
+    return this.getComment(id, { includeCrops: true })!;
   }
 
   updateComment(
@@ -1752,7 +1853,10 @@ export class PinboardDB {
       body?: string;
       x?: number;
       y?: number;
+      width?: number | null;
+      height?: number | null;
       status?: CommentStatus;
+      commitSha?: string | null;
       actor?: string;
       actorType?: ActorType;
     }
@@ -1767,25 +1871,43 @@ export class PinboardDB {
     const body = patch.body !== undefined ? patch.body.trim() : existing.body;
     const x = patch.x !== undefined ? Number(patch.x.toFixed(2)) : existing.x;
     const y = patch.y !== undefined ? Number(patch.y.toFixed(2)) : existing.y;
+    const width =
+      patch.width === null
+        ? null
+        : patch.width !== undefined && patch.width > 0
+          ? Number(Math.min(100, patch.width).toFixed(2))
+          : existing.width;
+    const height =
+      patch.height === null
+        ? null
+        : patch.height !== undefined && patch.height > 0
+          ? Number(Math.min(100, patch.height).toFixed(2))
+          : existing.height;
     const status = patch.status !== undefined ? patch.status : existing.status;
+    const commitSha = normalizeCommitSha(patch.commitSha);
 
     let resolvedBy = existing.resolvedBy;
     let resolvedAt = existing.resolvedAt;
+    let resolvedCommitSha = existing.resolvedCommitSha;
     if (patch.status === "resolved" && existing.status !== "resolved") {
       resolvedBy = actor;
       resolvedAt = ts;
+      resolvedCommitSha = commitSha;
+    } else if (patch.status === "resolved" && commitSha && !existing.resolvedCommitSha) {
+      resolvedCommitSha = commitSha;
     } else if (patch.status === "open" && existing.status !== "open") {
       resolvedBy = null;
       resolvedAt = null;
+      resolvedCommitSha = null;
     }
 
     this.db
       .prepare(
         `UPDATE comments
-         SET body = ?, x = ?, y = ?, status = ?, resolved_by = ?, resolved_at = ?, updated_at = ?
+         SET body = ?, x = ?, y = ?, width = ?, height = ?, status = ?, resolved_by = ?, resolved_at = ?, resolved_commit_sha = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(body, x, y, status, resolvedBy, resolvedAt, ts, existing.id);
+      .run(body, x, y, width, height, status, resolvedBy, resolvedAt, resolvedCommitSha, ts, existing.id);
 
     let action = "updated";
     let summary = `Edited comment #${existing.number}`;
@@ -1809,10 +1931,20 @@ export class PinboardDB {
       actor,
       actorType,
       summary,
-      payload: { number: existing.number, before: existing.body, after: body, status, x, y },
+      payload: {
+        number: existing.number,
+        before: existing.body,
+        after: body,
+        status,
+        x,
+        y,
+        width,
+        height,
+        commitSha: action === "resolved" ? resolvedCommitSha : commitSha,
+      },
     });
 
-    return this.getComment(existing.id);
+    return this.getComment(existing.id, { includeCrops: true });
   }
 
   deleteComment(commentId: string, actor?: string, actorType?: ActorType): boolean {
@@ -1838,6 +1970,7 @@ export class PinboardDB {
   addReply(input: {
     commentId: string;
     body: string;
+    commitSha?: string | null;
     attachments?: Array<{
       assetFilename: string;
       originalName: string;
@@ -1858,14 +1991,15 @@ export class PinboardDB {
     const author = input.author || "You";
     const authorType: ActorType = input.authorType || "human";
     const trimmedBody = (input.body || "").trim();
+    const commitSha = normalizeCommitSha(input.commitSha);
     const attachments = input.attachments || [];
 
     this.db
       .prepare(
-        `INSERT INTO comment_replies (id, comment_id, author, author_type, body, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO comment_replies (id, comment_id, author, author_type, body, commit_sha, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, existing.id, author, authorType, trimmedBody, ts, ts);
+      .run(id, existing.id, author, authorType, trimmedBody, commitSha, ts, ts);
 
     if (attachments.length > 0) {
       this.insertAttachments(existing.id, id, attachments, ts);
@@ -1893,6 +2027,7 @@ export class PinboardDB {
         commentId: existing.id,
         number: existing.number,
         body: trimmedBody,
+        commitSha,
         attachmentCount: attachments.length,
       },
     });

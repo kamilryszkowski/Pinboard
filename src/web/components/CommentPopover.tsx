@@ -16,6 +16,8 @@ export interface DraftPin {
   revisionId: string | null;
   x: number;
   y: number;
+  width?: number | null;
+  height?: number | null;
   screenX: number;
   screenY: number;
   body: string;
@@ -297,7 +299,11 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
         <div className="pop-head">
           <div className="pop-head-title">
             <div className="pop-title">
-              {hasContent ? "Pending draft" : "New pin"}{" "}
+              {hasContent
+                ? "Pending draft"
+                : draftPin.width && draftPin.height
+                  ? "New area"
+                  : "New pin"}{" "}
               {targetItem ? `· ${targetItem.title}` : "· Canvas"}
             </div>
           </div>
@@ -533,6 +539,11 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
               <span className="author-tag">
                 {rep.author}
                 {rep.authorType === "ai" && <span className="author-chip">AI</span>}
+                {rep.commitSha && (
+                  <code className="commit-chip" title={`Git commit ${rep.commitSha}`}>
+                    {rep.commitSha.slice(0, 7)}
+                  </code>
+                )}
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                 <span className="msg-time">{formatTime(rep.createdAt)}</span>
@@ -550,6 +561,17 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
             {renderAttachments(rep.attachments)}
           </div>
         ))}
+
+        {activeComment.status === "resolved" &&
+          activeComment.resolvedCommitSha &&
+          !activeComment.replies.some((r) => r.commitSha === activeComment.resolvedCommitSha) && (
+            <div className="resolved-commit-note">
+              <span>Resolved</span>
+              <code className="commit-chip" title={`Git commit ${activeComment.resolvedCommitSha}`}>
+                {activeComment.resolvedCommitSha.slice(0, 7)}
+              </code>
+            </div>
+          )}
       </div>
 
       <div className="pop-composer">

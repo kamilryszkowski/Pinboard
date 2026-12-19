@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import zlib from "node:zlib";
 import { getActor, getBool, getStr, getStrList, parseArgs } from "../src/cli/args.ts";
+import { computePinCropBounds, cropPngBuffer } from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
 import { buildPagePath, computeDisplaySize, slugify } from "../src/shared/utils.ts";
-import { computeDisplayLayout, resolveItemRevisions } from "../src/web/canvas/layout.ts";
+import {
+  computeDisplayLayout,
+  formatRevisionOption,
+  resolveItemRevisions,
+} from "../src/web/canvas/layout.ts";
 
 function makePng(width, height) {
   const buf = Buffer.alloc(33);
@@ -271,5 +277,104 @@ describe("Shared utilities & image metadata unit tests", () => {
       actor: "Custom",
       actorType: "human",
     });
+  });
+
+  it("computePinCropBounds and cropPngBuffer accurately crop area boxes and point pins from real PNGs", () => {
+    // 1. Point pin on tall 1280x4335 screenshot -> 480x480 window clamped to edges
+    const topPin = computePinCropBounds(1280, 4335, { x: 5, y: 2 });
+    assert.deepEqual(topPin, { x: 0, y: 0, width: 480, height: 480 });
+
+    const midPin = computePinCropBounds(1280, 4335, { x: 50, y: 50 });
+    assert.deepEqual(midPin, { x: 400, y: 1928, width: 480, height: 480 });
+
+    // 2. Area box pin -> includes context padding around the drawn rectangle
+    const areaBounds = computePinCropBounds(1000, 1000, { x: 20, y: 30, width: 20, height: 10 });
+    assert.deepEqual(areaBounds, { x: 152, y: 252, width: 296, height: 196 });
+
+    // 3. Build a real 100x80 RGBA PNG using mixed scanline filters (Sub & Up) and crop a 30x20 patch
+    const W = 100;
+    const H = 80;
+    const stride = W * 4;
+    const raw = Buffer.alloc((stride + 1) * H);
+    const pixels = Buffer.alloc(stride * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = (y * W + x) * 4;
+        pixels[idx] = x * 2; // R
+        pixels[idx + 1] = y * 3; // G
+        pixels[idx + 2] = (x + y) & 0xff; // B
+        pixels[idx + 3] = 255; // A
+      }
+      const rowStart = y * (stride + 1);
+      if (y === 0) {
+        raw[rowStart] = 1; // Sub filter
+        for (let i = 0; i < stride; i++) {
+          const cur = pixels[y * stride + i];
+          const left = i >= 4 ? pixels[y * stride + i - 4] : 0;
+          raw[rowStart + 1 + i] = (cur - left) & 0xff;
+        }
+      } else {
+        raw[rowStart] = 2; // Up filter
+        for (let i = 0; i < stride; i++) {
+          const cur = pixels[y * stride + i];
+          const up = pixels[(y - 1) * stride + i];
+          raw[rowStart + 1 + i] = (cur - up) & 0xff;
+        }
+      }
+    }
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(W, 0);
+    ihdr.writeUInt32BE(H, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 6; // RGBA
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(zlib.crc32(Buffer.concat([t, data])) >>> 0, 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const fullPng = Buffer.concat([
+      sig,
+      chunk("IHDR", ihdr),
+      chunk("IDAT", zlib.deflateSync(raw)),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const cropped = cropPngBuffer(fullPng, { x: 25, y: 15, width: 30, height: 20 });
+    assert.ok(cropped, "cropPngBuffer should return a valid PNG buffer");
+    const croppedMeta = parseImageMetadata(cropped, "crop.png");
+    assert.deepEqual(croppedMeta, { width: 30, height: 20, mimeType: "image/png", ext: ".png" });
+
+    // Verify the first pixel (25, 15) in the cropped PNG matches exact RGB values (50, 45, 40, 255)
+    // Locate IDAT payload inside cropped PNG
+    let off = 8;
+    let idat = null;
+    while (off + 12 <= cropped.length) {
+      const len = cropped.readUInt32BE(off);
+      const type = cropped.toString("ascii", off + 4, off + 8);
+      if (type === "IDAT") idat = cropped.subarray(off + 8, off + 8 + len);
+      off += 12 + len;
+    }
+    assert.ok(idat);
+    const inflated = zlib.inflateSync(idat);
+    assert.equal(inflated[0], 0); // None filter
+    assert.deepEqual([inflated[1], inflated[2], inflated[3], inflated[4]], [50, 45, 40, 255]);
+  });
+
+  it("formatRevisionOption includes short commit SHA when present", () => {
+    const item = {
+      revisions: [
+        { id: "r1", version: 1, label: "Before", commitSha: null },
+        { id: "r2", version: 2, label: "Fixed padding", commitSha: "a1b2c3d4e5f6" },
+      ],
+    };
+    assert.equal(formatRevisionOption(item.revisions[0], item), "Prev · v1 · Before");
+    assert.equal(
+      formatRevisionOption(item.revisions[1], item),
+      "Latest · v2 · Fixed padding (a1b2c3d)"
+    );
   });
 });

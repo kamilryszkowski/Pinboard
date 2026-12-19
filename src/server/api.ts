@@ -565,6 +565,7 @@ async function handleRequest(
       width?: number;
       height?: number;
       revisionLabel?: string | null;
+      commitSha?: string | null;
       seedIfEmpty?: boolean;
       actor?: string;
       actorType?: ActorType;
@@ -659,6 +660,7 @@ async function handleRequest(
       naturalWidth: meta.width,
       naturalHeight: meta.height,
       revisionLabel: body.revisionLabel,
+      commitSha: body.commitSha,
       seedIfEmpty: body.seedIfEmpty,
       actor: body.actor,
       actorType: body.actorType,
@@ -832,7 +834,7 @@ async function handleRequest(
       if (!proj) throw new HttpError(404, `Project not found: ${projectParam}`);
       projectId = proj.id;
     }
-    const comments = db.listAllComments({ projectId, status: statusParam });
+    const comments = db.listAllComments({ projectId, status: statusParam, includeCrops: true });
     sendJson(res, 200, { comments });
     return;
   }
@@ -846,7 +848,7 @@ async function handleRequest(
     if (method === "GET") {
       const statusParam = (url.searchParams.get("status") || "all") as CommentStatus | "all";
       const itemId = url.searchParams.get("itemId") || undefined;
-      const comments = db.listComments(pageId, { status: statusParam, itemId });
+      const comments = db.listComments(pageId, { status: statusParam, itemId, includeCrops: true });
       sendJson(res, 200, { page, comments });
       return;
     }
@@ -857,6 +859,8 @@ async function handleRequest(
         revisionId?: string | null;
         x?: number;
         y?: number;
+        width?: number | null;
+        height?: number | null;
         body?: string;
         attachments?: Array<{ dataBase64: string; filename?: string }>;
         author?: string;
@@ -869,6 +873,21 @@ async function handleRequest(
       }
       if (typeof body.x !== "number" || !Number.isFinite(body.x) || typeof body.y !== "number" || !Number.isFinite(body.y)) {
         throw new HttpError(400, "Finite numeric x and y coordinates are required");
+      }
+      if (body.width !== null && body.width !== undefined) {
+        assertFiniteOptional(body.width, "width");
+        if (body.width <= 0 || body.width > 100) {
+          throw new HttpError(400, "width must be between 0 and 100");
+        }
+      }
+      if (body.height !== null && body.height !== undefined) {
+        assertFiniteOptional(body.height, "height");
+        if (body.height <= 0 || body.height > 100) {
+          throw new HttpError(400, "height must be between 0 and 100");
+        }
+      }
+      if ((body.width != null) !== (body.height != null)) {
+        throw new HttpError(400, "Both width and height must be provided together for an area comment");
       }
 
       if (body.itemId) {
@@ -891,6 +910,8 @@ async function handleRequest(
         revisionId: body.revisionId ?? null,
         x: body.x,
         y: body.y,
+        width: body.width ?? null,
+        height: body.height ?? null,
         body: trimmedBody,
         attachments: savedAttachments,
         author: body.author,
@@ -912,7 +933,7 @@ async function handleRequest(
   if (commentMatch) {
     const commentId = safeDecode(commentMatch[1]);
     if (method === "GET") {
-      const comment = db.getComment(commentId);
+      const comment = db.getComment(commentId, { includeCrops: true });
       if (!comment) throw new HttpError(404, "Comment not found");
       sendJson(res, 200, { comment });
       return;
@@ -922,12 +943,21 @@ async function handleRequest(
         body?: string;
         x?: number;
         y?: number;
+        width?: number | null;
+        height?: number | null;
         status?: CommentStatus;
+        commitSha?: string | null;
         actor?: string;
         actorType?: ActorType;
       }>(req);
       assertFiniteOptional(body.x, "x");
       assertFiniteOptional(body.y, "y");
+      if (body.width !== null && body.width !== undefined) {
+        assertFiniteOptional(body.width, "width");
+      }
+      if (body.height !== null && body.height !== undefined) {
+        assertFiniteOptional(body.height, "height");
+      }
       const comment = db.updateComment(commentId, body);
       if (!comment) throw new HttpError(404, "Comment not found");
       events.broadcast({
@@ -955,6 +985,7 @@ async function handleRequest(
     const commentId = safeDecode(commentRepliesMatch[1]);
     const body = await readJsonBody<{
       body?: string;
+      commitSha?: string | null;
       attachments?: Array<{ dataBase64: string; filename?: string }>;
       author?: string;
       authorType?: ActorType;
@@ -971,6 +1002,7 @@ async function handleRequest(
     const result = db.addReply({
       commentId,
       body: trimmedBody,
+      commitSha: body.commitSha,
       attachments: savedAttachments,
       author: body.author,
       authorType: body.authorType,

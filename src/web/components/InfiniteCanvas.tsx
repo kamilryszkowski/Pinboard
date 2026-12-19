@@ -166,6 +166,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     const [itemDrag, setItemDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
     const [sectionDrag, setSectionDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
     const [pinDrag, setPinDrag] = useState<{ id: string; x: number; y: number } | null>(null);
+    const [boxDraw, setBoxDraw] = useState<{
+      itemId: string;
+      revisionId: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    } | null>(null);
     const suppressNextImageClickRef = useRef(false);
 
     const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
@@ -344,7 +352,17 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     }, [contextMenu]);
 
     const getAnchorWorldPos = useCallback(
-      (anchor: { itemId: string | null; revisionId: string | null; x: number; y: number }, commentId?: string): { wx: number; wy: number } => {
+      (
+        anchor: {
+          itemId: string | null;
+          revisionId: string | null;
+          x: number;
+          y: number;
+          width?: number | null;
+          height?: number | null;
+        },
+        commentId?: string
+      ): { wx: number; wy: number } => {
         if (anchor.itemId) {
           const it = itemMap.get(anchor.itemId);
           if (it) {
@@ -359,19 +377,21 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               (sectionDrag && it.sectionId === sectionDrag.id ? sectionDrag.dy : 0);
             const px = commentId && pinDrag?.id === commentId ? pinDrag.x : anchor.x;
             const py = commentId && pinDrag?.id === commentId ? pinDrag.y : anchor.y;
+            const anchorPctX =
+              anchor.width && anchor.width > 0 ? Math.min(100, px + anchor.width) : px;
             if (g?.isCompare) {
               const { afterRev } = resolveRevisions(it);
               const onAfterPane = Boolean(afterRev && anchor.revisionId === afterRev.id);
               const paneX = onAfterPane ? baseX + it.width + COMPARE_GAP : baseX;
               const paneH = onAfterPane ? g.afterH : g.beforeH;
               return {
-                wx: paneX + dx + (px / 100) * it.width,
+                wx: paneX + dx + (anchorPctX / 100) * it.width,
                 wy: baseY + dy + CARD_HEADER_OFFSET + COMPARE_SUBHEADER_OFFSET + (py / 100) * paneH,
               };
             }
             const renderedH = g?.height ?? it.height;
             return {
-              wx: baseX + dx + (px / 100) * it.width,
+              wx: baseX + dx + (anchorPctX / 100) * it.width,
               wy: baseY + dy + CARD_HEADER_OFFSET + (py / 100) * renderedH,
             };
           }
@@ -734,40 +754,91 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       window.addEventListener("pointerup", onUp);
     };
 
-    const handleImageClick = (
-      e: React.MouseEvent<HTMLDivElement>,
+    const startImageCommentInteraction = (
+      e: React.PointerEvent<HTMLDivElement>,
       item: CanvasItem,
-      targetRevisionId: string | null
+      targetRevisionId: string
     ) => {
+      if (e.button !== 0 || spacePressed || tool !== "comment") return;
+      e.preventDefault();
+      e.stopPropagation();
+
       if (suppressNextImageClickRef.current) {
         suppressNextImageClickRef.current = false;
-        e.stopPropagation();
         return;
       }
-      if (spacePressed || tool === "hand") return;
-      e.stopPropagation();
-      if (tool === "select") {
-        setSelectedItemId(item.id);
-        return;
-      }
+
       if (activeCommentId || activeDraftId) {
         onSelectComment(null);
         onDismissDraft();
         return;
       }
-      // Measure against the exact rendered image content box so pin coordinates always map 1:1 to image pixels
-      const rect = getContainedImageRect(e.currentTarget);
-      const x = clamp(((e.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
-      const y = clamp(((e.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
-      onSelectComment(null);
-      onStartDraft({
-        itemId: item.id,
-        revisionId: targetRevisionId,
-        x: Number(x.toFixed(2)),
-        y: Number(y.toFixed(2)),
-        screenX: e.clientX,
-        screenY: e.clientY,
-      });
+
+      const frameEl = e.currentTarget;
+      const rect = getContainedImageRect(frameEl);
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      const startPctX = clamp(((startClientX - rect.left) / Math.max(1, rect.width)) * 100, 0, 100);
+      const startPctY = clamp(((startClientY - rect.top) / Math.max(1, rect.height)) * 100, 0, 100);
+
+      let draggingBox = false;
+      let latestBox = { x: startPctX, y: startPctY, width: 0, height: 0 };
+
+      const onMove = (ev: PointerEvent) => {
+        if (!draggingBox && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) < 8) {
+          return;
+        }
+        draggingBox = true;
+        const curPctX = clamp(((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0, 100);
+        const curPctY = clamp(((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0, 100);
+        latestBox = {
+          x: Math.min(startPctX, curPctX),
+          y: Math.min(startPctY, curPctY),
+          width: Math.abs(curPctX - startPctX),
+          height: Math.abs(curPctY - startPctY),
+        };
+        setBoxDraw({
+          itemId: item.id,
+          revisionId: targetRevisionId,
+          ...latestBox,
+        });
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        setBoxDraw(null);
+        onSelectComment(null);
+
+        if (draggingBox && latestBox.width >= 1 && latestBox.height >= 1) {
+          const anchorScreenX = rect.left + ((latestBox.x + latestBox.width) / 100) * rect.width;
+          const anchorScreenY = rect.top + (latestBox.y / 100) * rect.height;
+          onStartDraft({
+            itemId: item.id,
+            revisionId: targetRevisionId,
+            x: Number(latestBox.x.toFixed(2)),
+            y: Number(latestBox.y.toFixed(2)),
+            width: Number(latestBox.width.toFixed(2)),
+            height: Number(latestBox.height.toFixed(2)),
+            screenX: anchorScreenX,
+            screenY: anchorScreenY,
+          });
+        } else {
+          const px = clamp(startPctX, 0.5, 99.5);
+          const py = clamp(startPctY, 0.5, 99.5);
+          onStartDraft({
+            itemId: item.id,
+            revisionId: targetRevisionId,
+            x: Number(px.toFixed(2)),
+            y: Number(py.toFixed(2)),
+            screenX: ev.clientX,
+            screenY: ev.clientY,
+          });
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
     };
 
     const startPinInteraction = (
@@ -781,14 +852,17 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       const startY = e.clientY;
       let moved = false;
       let latestPos: { x: number; y: number } | null = null;
+      const maxPctX = c.width && c.width > 0 ? Math.max(0, 100 - c.width) : 99.5;
+      const maxPctY = c.height && c.height > 0 ? Math.max(0, 100 - c.height) : 99.5;
+      const minPct = c.width && c.width > 0 ? 0 : 0.5;
 
       const onMove = (ev: PointerEvent) => {
         if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
         moved = true;
         if (c.itemId && frameEl) {
           const rect = getContainedImageRect(frameEl);
-          const nx = clamp(((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100, 0.5, 99.5);
-          const ny = clamp(((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100, 0.5, 99.5);
+          const nx = clamp(((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100, minPct, maxPctX);
+          const ny = clamp(((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100, minPct, maxPctY);
           latestPos = { x: Number(nx.toFixed(2)), y: Number(ny.toFixed(2)) };
           setPinDrag({ id: c.id, ...latestPos });
         } else if (stageRef.current) {
@@ -1112,14 +1186,25 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   d.itemId === item.id &&
                   (d.revisionId ? d.revisionId === rev.id : rev.id === activeRev?.id)
               );
+              const activeBoxDraw =
+                boxDraw && boxDraw.itemId === item.id && boxDraw.revisionId === rev.id ? boxDraw : null;
               return (
                 <div
                   className="card-frame"
                   style={{ width: item.width, height: frameHeight }}
                   onPointerDown={(e) => {
-                    if (tool === "select") startItemDrag(e, item);
+                    if (tool === "select") {
+                      startItemDrag(e, item);
+                    } else if (tool === "comment") {
+                      startImageCommentInteraction(e, item, rev.id);
+                    }
                   }}
-                  onClick={(e) => handleImageClick(e, item, rev.id)}
+                  onClick={(e) => {
+                    if (tool === "select") {
+                      e.stopPropagation();
+                      setSelectedItemId(item.id);
+                    }
+                  }}
                   onContextMenu={(e) => {
                     if (e.shiftKey) return;
                     e.preventDefault();
@@ -1146,6 +1231,59 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   <div className="card-image-clip">
                     <img src={rev.assetUrl} alt={item.title} draggable={false} decoding="async" />
                   </div>
+
+                  {/* Live drag-to-highlight area box */}
+                  {activeBoxDraw && (
+                    <div
+                      className="pin-region-box drawing"
+                      style={{
+                        left: `${activeBoxDraw.x}%`,
+                        top: `${activeBoxDraw.y}%`,
+                        width: `${activeBoxDraw.width}%`,
+                        height: `${activeBoxDraw.height}%`,
+                      }}
+                    />
+                  )}
+
+                  {/* Area highlight boxes for posted comments */}
+                  {paneComments.map((c) => {
+                    if (!c.width || !c.height || c.width <= 0 || c.height <= 0) return null;
+                    const px = pinDrag?.id === c.id ? pinDrag.x : c.x;
+                    const py = pinDrag?.id === c.id ? pinDrag.y : c.y;
+                    return (
+                      <div
+                        key={`box_${c.id}`}
+                        className={`pin-region-box ${c.status === "resolved" ? "resolved" : ""} ${
+                          c.authorType === "ai" ? "ai" : ""
+                        } ${c.id === activeCommentId ? "active" : ""}`}
+                        style={{
+                          left: `${px}%`,
+                          top: `${py}%`,
+                          width: `${c.width}%`,
+                          height: `${c.height}%`,
+                        }}
+                      />
+                    );
+                  })}
+
+                  {/* Area highlight boxes for pending draft pins */}
+                  {paneDrafts.map((d) => {
+                    if (!d.width || !d.height || d.width <= 0 || d.height <= 0) return null;
+                    const hasContent = d.body.trim().length > 0 || d.attachments.length > 0;
+                    const isActive = d.id === activeDraftId;
+                    return (
+                      <div
+                        key={`dbox_${d.id}`}
+                        className={`pin-region-box draft ${hasContent ? "pending" : ""} ${isActive ? "active" : ""}`}
+                        style={{
+                          left: `${d.x}%`,
+                          top: `${d.y}%`,
+                          width: `${d.width}%`,
+                          height: `${d.height}%`,
+                        }}
+                      />
+                    );
+                  })}
 
                   {/* Pins anchored to this revision */}
                   {paneComments.map((c) => {
@@ -1267,7 +1405,13 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                     <ChevronDown size={11} className="rev-select-chevron" aria-hidden="true" />
                   </span>
                 ) : (
-                  <span className="rev-pill latest">Latest · v{activeRev.version}</span>
+                  <span
+                    className="rev-pill latest"
+                    title={activeRev.commitSha ? `Commit ${activeRev.commitSha}` : undefined}
+                  >
+                    Latest · v{activeRev.version}
+                    {activeRev.commitSha ? ` · ${activeRev.commitSha.slice(0, 7)}` : ""}
+                  </span>
                 )
               ) : null;
 

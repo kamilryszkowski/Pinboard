@@ -67,7 +67,7 @@ async function ensureProjectAndPage(
   config: PinboardConfig,
   flags: ParsedArgs["flags"],
   opts?: { requirePage?: boolean; bindWorktree?: boolean }
-): Promise<{ project: Project; page?: Page; commitBinding: () => void }> {
+): Promise<{ project: Project; page?: Page; autoCommitSha: string | null; commitBinding: () => void }> {
   const ctx = detectRepoContext();
   const binding = readWorktreeBinding(ctx);
   const rawUrl = getStr(flags, "url");
@@ -75,7 +75,15 @@ async function ensureProjectAndPage(
 
   if (urlParsed.pageId) {
     const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
-    return { project: detail.project, page: detail.page, commitBinding: () => {} };
+    const matchesCurrent =
+      Boolean(detail.project.repoPath) &&
+      path.resolve(detail.project.repoPath!) === path.resolve(ctx.repoPath);
+    return {
+      project: detail.project,
+      page: detail.page,
+      autoCommitSha: matchesCurrent ? ctx.commitSha : null,
+      commitBinding: () => {},
+    };
   }
 
   const flagProject = getStr(flags, "project");
@@ -126,7 +134,7 @@ async function ensureProjectAndPage(
         "Missing --page <slug> (pass --page <name>, --url <pinboard-url>, or run from a feature branch/bound worktree)"
       );
     }
-    return { project, commitBinding: () => {} };
+    return { project, autoCommitSha: null, commitBinding: () => {} };
   }
 
   const parentPath = getStr(flags, "parent");
@@ -167,7 +175,7 @@ async function ensureProjectAndPage(
     }
   };
 
-  return { project, page, commitBinding };
+  return { project, page, autoCommitSha: matchesCurrentRepo ? ctx.commitSha : null, commitBinding };
 }
 
 /**
@@ -321,20 +329,34 @@ function formatCommentLines(
 ): string[] {
   const lines: string[] = [];
   for (const c of comments) {
+    const hasBox = c.width != null && c.height != null && c.width > 0 && c.height > 0;
+    const pixelDesc =
+      c.pixelX != null
+        ? hasBox && c.pixelWidth != null && c.pixelHeight != null
+          ? ` (${c.pixelX},${c.pixelY} ${c.pixelWidth}x${c.pixelHeight}px)`
+          : ` (${c.pixelX}x${c.pixelY}px)`
+        : "";
     const loc = c.itemTitle
       ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
-          c.pixelX != null ? ` (${c.pixelX}x${c.pixelY}px)` : ""
-        }`
+          hasBox ? ` [area ${c.width}%x${c.height}%]` : ""
+        }${pixelDesc}`
       : `Canvas @ (${c.x}, ${c.y})`;
     const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
+    const commitTag = c.resolvedCommitSha ? ` [${c.resolvedCommitSha.slice(0, 7)}]` : "";
     const prefix = opts?.includePrefix && c.projectName && c.pageTitle ? `[${c.projectName} / ${c.pageTitle}] ` : "";
-    lines.push(`${prefix}#${c.number} [${c.status.toUpperCase()}] (${c.id}) — ${loc}${src}`);
+    lines.push(`${prefix}#${c.number} [${c.status.toUpperCase()}${commitTag}] (${c.id}) — ${loc}${src}`);
     if (c.body) lines.push(`  ${c.author}: ${c.body}`);
+    if (c.cropFilePath) {
+      const b = c.cropBounds;
+      const bDesc = b ? ` (${b.x},${b.y} ${b.width}x${b.height}px)` : "";
+      lines.push(`  [crop] ${c.cropFilePath}${bDesc}`);
+    }
     for (const att of c.attachments || []) {
       lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
     }
     for (const r of c.replies) {
-      if (r.body) lines.push(`  ↳ ${r.author}: ${r.body}`);
+      const rCommit = r.commitSha ? ` [${r.commitSha.slice(0, 7)}]` : "";
+      if (r.body) lines.push(`  ↳ ${r.author}${rCommit}: ${r.body}`);
       for (const att of r.attachments || []) {
         lines.push(`    [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
       }
@@ -383,6 +405,7 @@ Uploading Visuals & Notes (auto-starts server):
     --slot <key>              Stable slot key — re-uploading adds v2/v3 onto the same card!
     --replace <itemId>        Add a new revision onto an existing item ID
     --revision-label <text>   Label for this revision (e.g. "Fixed spacing")
+    --commit <sha>            Git commit SHA for this revision (auto-detected from HEAD)
     --layout <mode>           column | row | grid | compare (default: column)
     --author <name>           Actor name (default: "AI" or $PINBOARD_ACTOR)
     --json                    Structured JSON output
@@ -394,9 +417,9 @@ Uploading Visuals & Notes (auto-starts server):
 
 Comments & Feedback Loop:
   pinboard comments list [--page <slug> | --url <url>] [--project <p>] [--all] [--status open|resolved|all] [--json]
-  pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--body <text>] [--attach <img...>] [--author <name>]
-  pinboard comments reply <commentId> [--body <text>] [--attach <img...>] [--author <name>] [--resolve]
-  pinboard comments resolve <commentId> [--author <name>]
+  pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] [--body <text>] [--attach <img...>] [--author <name>]
+  pinboard comments reply <commentId> [--body <text>] [--attach <img...>] [--commit <sha>] [--author <name>] [--resolve]
+  pinboard comments resolve <commentId> [--commit <sha>] [--author <name>]
   pinboard comments reopen <commentId> [--author <name>]
   pinboard comments edit <commentId> --body <text> [--author <name>]
   pinboard comments delete <commentId> [--author <name>]
@@ -416,6 +439,7 @@ interface BatchManifest {
   parent?: string;
   pageDescription?: string;
   author?: string;
+  commitSha?: string;
   autoLayout?: boolean;
   notes?: Array<{
     title: string;
@@ -441,6 +465,8 @@ interface BatchManifest {
     group?: string;
     slotKey?: string;
     revisionLabel?: string;
+    commitSha?: string;
+    beforeCommitSha?: string;
     x?: number;
     y?: number;
   }>;
@@ -576,6 +602,7 @@ async function uploadSingleFile(
     sectionTitle?: string;
     layout?: string;
     revisionLabel?: string;
+    commitSha?: string | null;
     seedIfEmpty?: boolean;
     x?: number;
     y?: number;
@@ -608,6 +635,7 @@ async function uploadSingleFile(
         sectionTitle: opts.sectionTitle ?? null,
         layout: opts.layout || "column",
         revisionLabel: opts.revisionLabel ?? null,
+        commitSha: opts.commitSha ?? null,
         seedIfEmpty: opts.seedIfEmpty ?? false,
         x: opts.x,
         y: opts.y,
@@ -673,6 +701,7 @@ export async function main(argv: string[]): Promise<void> {
           repoPath: ctx.repoPath,
           worktreePath: ctx.worktreePath,
           branch: ctx.branch,
+          commitSha: ctx.commitSha,
           binding,
           suggestedPage,
           boundUrl,
@@ -681,6 +710,7 @@ export async function main(argv: string[]): Promise<void> {
           `Repo:      ${ctx.name} (${ctx.slug})`,
           `Worktree:  ${ctx.worktreePath}`,
           `Branch:    ${ctx.branch || "(none)"}`,
+          `Commit:    ${ctx.commitSha || "(none)"}`,
           `Bound:     ${binding ? `${binding.project} / ${binding.page} (${boundUrl})` : "(not bound yet)"}`,
         ].join("\n")
       );
@@ -867,8 +897,10 @@ export async function main(argv: string[]): Promise<void> {
       // Validate ALL image files up front before creating/mutating any board state
       validateImageFilesUpFront(beforeFile ? [beforeFile, files[0]] : files);
 
-      const { project, page, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
+      const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
       const { actor, actorType } = getActor(flags);
+      const commitSha = getStr(flags, "commit") || autoCommitSha;
+      const beforeCommitSha = getStr(flags, "before-commit") || null;
       const sectionTitle = getStr(flags, "section");
       const groupKey = getStr(flags, "group");
       const layout = getStr(flags, "layout") || (beforeFile ? "compare" : "column");
@@ -891,6 +923,7 @@ export async function main(argv: string[]): Promise<void> {
           sectionTitle,
           layout,
           revisionLabel: getStr(flags, "before-label") || "Before",
+          commitSha: beforeCommitSha,
           seedIfEmpty: Boolean(slotKey),
           actor,
           actorType,
@@ -906,6 +939,7 @@ export async function main(argv: string[]): Promise<void> {
           sectionTitle,
           layout,
           revisionLabel: getStr(flags, "revision-label") || "After",
+          commitSha,
           actor,
           actorType,
         });
@@ -924,6 +958,7 @@ export async function main(argv: string[]): Promise<void> {
             sectionTitle,
             layout,
             revisionLabel: getStr(flags, "revision-label"),
+            commitSha,
             actor,
             actorType,
           });
@@ -978,8 +1013,9 @@ export async function main(argv: string[]): Promise<void> {
       }
       if (!mergedFlags.author && manifest.author) mergedFlags.author = manifest.author;
 
-      const { project, page, commitBinding } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
+      const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
       const { actor, actorType } = getActor(mergedFlags);
+      const batchCommitSha = getStr(mergedFlags, "commit") || manifest.commitSha || autoCommitSha;
 
       // 1. Sections
       for (const sec of manifest.sections || []) {
@@ -1036,6 +1072,7 @@ export async function main(argv: string[]): Promise<void> {
               slotKey: entry.slotKey,
               sectionTitle: entry.section,
               revisionLabel: "Before",
+              commitSha: entry.beforeCommitSha ?? null,
               seedIfEmpty: Boolean(entry.slotKey),
               x: entry.x,
               y: entry.y,
@@ -1057,6 +1094,7 @@ export async function main(argv: string[]): Promise<void> {
               replaceItemId: bRes.item.id,
               sectionTitle: entry.section,
               revisionLabel: entry.revisionLabel || "After",
+              commitSha: entry.commitSha ?? batchCommitSha,
               actor,
               actorType,
             }
@@ -1072,6 +1110,7 @@ export async function main(argv: string[]): Promise<void> {
             slotKey: entry.slotKey,
             sectionTitle: entry.section,
             revisionLabel: entry.revisionLabel,
+            commitSha: entry.commitSha ?? batchCommitSha,
             x: entry.x,
             y: entry.y,
             actor,
@@ -1344,6 +1383,20 @@ export async function main(argv: string[]): Promise<void> {
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
           throw new Error("Coordinates --x and --y must be finite numbers");
         }
+        const rawW = getStr(flags, "width");
+        const rawH = getStr(flags, "height");
+        let width: number | null = null;
+        let height: number | null = null;
+        if (rawW !== undefined || rawH !== undefined) {
+          if (rawW === undefined || rawH === undefined) {
+            throw new Error("Pass both --width and --height together for an area comment");
+          }
+          width = Number(rawW);
+          height = Number(rawH);
+          if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+            throw new Error("Area dimensions --width and --height must be positive finite numbers");
+          }
+        }
         const { actor, actorType } = getActor(flags);
         const res = await apiRequest<{ comment: CommentThread }>(
           config,
@@ -1354,6 +1407,8 @@ export async function main(argv: string[]): Promise<void> {
               itemId: getStr(flags, "item") ?? null,
               x,
               y,
+              width,
+              height,
               body,
               attachments,
               author: actor,
@@ -1385,12 +1440,14 @@ export async function main(argv: string[]): Promise<void> {
           };
         });
         const { actor, actorType } = getActor(flags);
+        const ctx = detectRepoContext();
+        const commitSha = getStr(flags, "commit") || ctx.commitSha;
         const res = await apiRequest<{ comment: CommentThread }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}/replies`,
           {
             method: "POST",
-            body: JSON.stringify({ body, attachments, author: actor, authorType: actorType }),
+            body: JSON.stringify({ body, commitSha, attachments, author: actor, authorType: actorType }),
           }
         );
         let finalComment = res.comment;
@@ -1400,7 +1457,7 @@ export async function main(argv: string[]): Promise<void> {
             `/api/comments/${encodeURIComponent(commentId)}`,
             {
               method: "PATCH",
-              body: JSON.stringify({ status: "resolved", actor, actorType }),
+              body: JSON.stringify({ status: "resolved", commitSha, actor, actorType }),
             }
           );
           finalComment = resolved.comment;
@@ -1420,12 +1477,13 @@ export async function main(argv: string[]): Promise<void> {
         if (!commentId) throw new Error(`Provide comment ID: \`pinboard comments ${sub} <commentId>\``);
         const { actor, actorType } = getActor(flags);
         const status = sub === "resolve" ? "resolved" : "open";
+        const commitSha = status === "resolved" ? getStr(flags, "commit") || detectRepoContext().commitSha : null;
         const res = await apiRequest<{ comment: CommentThread }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}`,
           {
             method: "PATCH",
-            body: JSON.stringify({ status, actor, actorType }),
+            body: JSON.stringify({ status, commitSha, actor, actorType }),
           }
         );
         output(
@@ -1511,17 +1569,26 @@ export async function main(argv: string[]): Promise<void> {
         `URL: ${url}`,
         "",
         `## Visuals (${detail.items.length})`,
-        ...detail.items.map((i) => `- **${i.title}**${i.badge ? ` [${i.badge}]` : ""}${i.sourcePath ? ` (\`${i.sourcePath}\`)` : ""}`),
+        ...detail.items.map((i) => {
+          const latest = i.revisions[i.revisions.length - 1];
+          const commitSuffix = latest?.commitSha ? ` · \`${latest.commitSha.slice(0, 7)}\`` : "";
+          return `- **${i.title}**${i.badge ? ` [${i.badge}]` : ""}${i.sourcePath ? ` (\`${i.sourcePath}\`)` : ""}${commitSuffix}`;
+        }),
         "",
         `## Comments (${detail.comments.length})`,
-        ...detail.comments.flatMap((c) => [
-          `- **#${c.number} [${c.status}]** ${c.itemTitle || "Canvas"} @ ${c.x}%, ${c.y}% — ${c.author}: ${c.body || "(image attachment)"}`,
-          ...(c.attachments || []).map((a) => `  - Attachment: \`${a.originalName}\` (${a.filePath})`),
-          ...c.replies.flatMap((r) => [
-            `  - ${r.author}: ${r.body || "(image attachment)"}`,
-            ...(r.attachments || []).map((a) => `    - Attachment: \`${a.originalName}\` (${a.filePath})`),
-          ]),
-        ]),
+        ...detail.comments.flatMap((c) => {
+          const hasBox = c.width != null && c.height != null && c.width > 0 && c.height > 0;
+          const areaSuffix = hasBox ? ` [area ${c.width}%×${c.height}%]` : "";
+          const commitSuffix = c.resolvedCommitSha ? ` (${c.resolvedCommitSha.slice(0, 7)})` : "";
+          return [
+            `- **#${c.number} [${c.status}${commitSuffix}]** ${c.itemTitle || "Canvas"} @ ${c.x}%, ${c.y}%${areaSuffix} — ${c.author}: ${c.body || "(image attachment)"}`,
+            ...(c.attachments || []).map((a) => `  - Attachment: \`${a.originalName}\` (${a.filePath})`),
+            ...c.replies.flatMap((r) => [
+              `  - ${r.author}${r.commitSha ? ` (\`${r.commitSha.slice(0, 7)}\`)` : ""}: ${r.body || "(image attachment)"}`,
+              ...(r.attachments || []).map((a) => `    - Attachment: \`${a.originalName}\` (${a.filePath})`),
+            ]),
+          ];
+        }),
       ];
       console.log(lines.join("\n"));
       return;

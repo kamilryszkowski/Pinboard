@@ -1124,6 +1124,53 @@ select {
   border: 1.5px solid #fff;
 }
 
+/* Area / Box highlight rectangles for region comments */
+.pin-region-box {
+  position: absolute;
+  border: 2px solid var(--pin-open);
+  background: rgba(229, 72, 46, 0.12);
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 12;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.65);
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.pin-region-box.ai {
+  border-color: var(--pin-ai);
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.pin-region-box.resolved {
+  border-color: var(--pin-resolved);
+  border-style: dashed;
+  background: rgba(148, 163, 184, 0.1);
+  opacity: 0.72;
+}
+
+.pin-region-box.active {
+  z-index: 14;
+  background: rgba(229, 72, 46, 0.2);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85), 0 0 0 4px rgba(37, 99, 235, 0.35);
+}
+
+.pin-region-box.ai.active {
+  background: rgba(37, 99, 235, 0.2);
+}
+
+.pin-region-box.draft,
+.pin-region-box.drawing {
+  border-color: var(--accent);
+  border-style: dashed;
+  background: rgba(37, 99, 235, 0.14);
+  z-index: 16;
+}
+
+.pin-region-box.draft.pending {
+  border-color: #d97706;
+  background: rgba(217, 119, 6, 0.14);
+}
+
 /* Floating Zoom HUD */
 .zoom-hud {
   position: absolute;
@@ -1270,6 +1317,27 @@ select {
   text-transform: uppercase;
   background: var(--info-bg);
   color: var(--info-fg);
+}
+
+.commit-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  letter-spacing: -0.01em;
+}
+
+.resolved-commit-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  padding-top: 4px;
 }
 
 .msg-time {

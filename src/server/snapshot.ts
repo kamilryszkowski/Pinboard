@@ -36,9 +36,15 @@ function readAssetDataUri(assetsDir: string, assetFilename: string, mimeType: st
 function renderPinsHtml(comments: CommentThread[]): string {
   return comments
     .map((c) => {
-      const cls = c.status === "resolved" ? "pin resolved" : c.authorType === "ai" ? "pin ai" : "pin";
+      const isResolved = c.status === "resolved";
+      const roleCls = isResolved ? "resolved" : c.authorType === "ai" ? "ai" : "";
+      const cls = ["pin", roleCls].filter(Boolean).join(" ");
       const title = escapeHtml(`#${c.number} (${c.author}): ${c.body || "Attachment"}`);
-      return `<span class="${cls}" style="left:${Number(c.x).toFixed(2)}%;top:${Number(c.y).toFixed(2)}%;" title="${title}">${c.number}</span>`;
+      const boxHtml =
+        c.width != null && c.height != null && c.width > 0 && c.height > 0
+          ? `<span class="pin-box ${roleCls}" style="left:${Number(c.x).toFixed(2)}%;top:${Number(c.y).toFixed(2)}%;width:${Number(c.width).toFixed(2)}%;height:${Number(c.height).toFixed(2)}%;" title="${title}"></span>`
+          : "";
+      return `${boxHtml}<span class="${cls}" style="left:${Number(c.x).toFixed(2)}%;top:${Number(c.y).toFixed(2)}%;" title="${title}">${c.number}</span>`;
     })
     .join("");
 }
@@ -67,7 +73,7 @@ function renderCommentsHtml(comments: CommentThread[], assetsDir: string): strin
             })
             .join("");
           return `<div class="reply">
-            <div class="meta"><strong>${escapeHtml(r.author)}</strong>${r.authorType === "ai" ? '<span class="chip ai">AI</span>' : ""}</div>
+            <div class="meta"><strong>${escapeHtml(r.author)}</strong>${r.authorType === "ai" ? '<span class="chip ai">AI</span>' : ""}${r.commitSha ? `<code class="commit">${escapeHtml(r.commitSha.slice(0, 7))}</code>` : ""}</div>
             ${r.body ? `<div class="body">${escapeHtml(r.body)}</div>` : ""}
             ${repAtts ? `<div class="atts">${repAtts}</div>` : ""}
           </div>`;
@@ -80,6 +86,7 @@ function renderCommentsHtml(comments: CommentThread[], assetsDir: string): strin
           <strong>${escapeHtml(c.author)}</strong>
           ${c.authorType === "ai" ? '<span class="chip ai">AI</span>' : ""}
           <span class="chip ${statusCls}">${c.status}</span>
+          ${c.resolvedCommitSha ? `<code class="commit">${escapeHtml(c.resolvedCommitSha.slice(0, 7))}</code>` : ""}
         </div>
         ${c.body ? `<div class="body">${escapeHtml(c.body)}</div>` : ""}
         ${attachmentsHtml ? `<div class="atts">${attachmentsHtml}</div>` : ""}
@@ -102,6 +109,7 @@ function renderRevisionPane(
     <div class="pane-head">
       <span class="badge ${badgeClass}">${escapeHtml(label)}</span>
       <span class="rev-meta">${escapeHtml(sub)}</span>
+      ${rev.commitSha ? `<code class="commit">${escapeHtml(rev.commitSha.slice(0, 7))}</code>` : ""}
       <span class="dims">${rev.naturalWidth}×${rev.naturalHeight}</span>
     </div>
     <div class="img-wrap">
@@ -251,6 +259,10 @@ export function buildPageSnapshotHtml(detail: PageDetail, assetsDir: string): st
   .pin { position: absolute; transform: translate(0, -100%); width: 24px; height: 24px; border-radius: 50% 50% 50% 4px; background: var(--pin); color: #fff; font-size: 11px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid #fff; box-shadow: 0 3px 10px rgba(0,0,0,.35); }
   .pin.ai { background: var(--pin-ai); }
   .pin.resolved { background: var(--pin-res); }
+  .pin-box { position: absolute; border: 2px solid var(--pin); background: rgba(229,72,46,.14); border-radius: 4px; pointer-events: none; }
+  .pin-box.ai { border-color: var(--pin-ai); background: rgba(37,99,235,.14); }
+  .pin-box.resolved { border-color: var(--pin-res); background: rgba(148,163,184,.12); opacity: 0.72; }
+  .commit { font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 1px 5px; border-radius: 4px; background: var(--border); color: var(--muted); }
   .note-card { background: var(--note-bg); border: 1px solid var(--note-border); border-radius: 12px; padding: 14px 16px; }
   .note-card h3 { margin: 0 0 6px; font-size: 14px; }
   .note-body { font-size: 13px; white-space: pre-wrap; }

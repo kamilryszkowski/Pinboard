@@ -25,6 +25,7 @@ export interface RepoContext {
   worktreePath: string; // current worktree checkout root
   gitDir: string | null; // per-worktree git dir (e.g. .git/worktrees/<name>)
   branch: string | null; // current branch (null if detached or not git)
+  commitSha: string | null; // short HEAD commit SHA (null if not git or unborn)
 }
 
 export interface WorktreeBinding {
@@ -47,6 +48,7 @@ export function detectRepoContext(): RepoContext {
       worktreePath: cwd,
       gitDir: null,
       branch: null,
+      commitSha: null,
     };
   }
 
@@ -72,6 +74,7 @@ export function detectRepoContext(): RepoContext {
 
   const rawBranch = runGit(["rev-parse", "--abbrev-ref", "HEAD"], worktreeTop);
   const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
+  const commitSha = runGit(["rev-parse", "--short=7", "HEAD"], worktreeTop);
 
   return {
     name: name || "workspace",
@@ -80,6 +83,7 @@ export function detectRepoContext(): RepoContext {
     worktreePath: worktreeTop,
     gitDir,
     branch,
+    commitSha,
   };
 }
 

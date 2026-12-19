@@ -219,11 +219,18 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <span>
                       {c.author} · {relativeTime(c.createdAt)}
                     </span>
-                    {c.replies.length > 0 && (
-                      <span>
-                        {c.replies.length} {c.replies.length === 1 ? "reply" : "replies"}
-                      </span>
-                    )}
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {c.status === "resolved" && c.resolvedCommitSha && (
+                        <code className="commit-chip" title={`Resolved in commit ${c.resolvedCommitSha}`}>
+                          {c.resolvedCommitSha.slice(0, 7)}
+                        </code>
+                      )}
+                      {c.replies.length > 0 && (
+                        <span>
+                          {c.replies.length} {c.replies.length === 1 ? "reply" : "replies"}
+                        </span>
+                      )}
+                    </span>
                   </div>
                 </div>
               ))
@@ -235,17 +242,28 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           {history.length === 0 ? (
             <div className="sidebar-empty">No history recorded yet for this page.</div>
           ) : (
-            history.map((ev) => (
-              <div key={ev.id} className={`history-item ${ev.actorType === "ai" ? "ai" : ""}`}>
-                <div className="history-summary">{ev.summary}</div>
-                <div className="history-meta">
-                  <strong>{ev.actor}</strong>
-                  {ev.actorType === "ai" && <span className="author-chip">AI</span>}
-                  <span>·</span>
-                  <span>{relativeTime(ev.createdAt)}</span>
+            history.map((ev) => {
+              const commitSha =
+                typeof ev.payload?.commitSha === "string" && ev.payload.commitSha
+                  ? ev.payload.commitSha
+                  : null;
+              return (
+                <div key={ev.id} className={`history-item ${ev.actorType === "ai" ? "ai" : ""}`}>
+                  <div className="history-summary">{ev.summary}</div>
+                  <div className="history-meta">
+                    <strong>{ev.actor}</strong>
+                    {ev.actorType === "ai" && <span className="author-chip">AI</span>}
+                    {commitSha && (
+                      <code className="commit-chip" title={`Git commit ${commitSha}`}>
+                        {commitSha.slice(0, 7)}
+                      </code>
+                    )}
+                    <span>·</span>
+                    <span>{relativeTime(ev.createdAt)}</span>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

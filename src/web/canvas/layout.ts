@@ -64,10 +64,11 @@ export function formatRevisionOption(r: ItemRevision, item: CanvasItem): string 
   const len = item.revisions.length;
   const isLatest = r.id === item.revisions[len - 1]?.id;
   const isPrev = len > 1 && r.id === item.revisions[len - 2]?.id;
-  const suffix = r.label ? ` · ${r.label}` : "";
-  if (isLatest) return `Latest · v${r.version}${suffix}`;
-  if (isPrev) return `Prev · v${r.version}${suffix}`;
-  return `v${r.version}${suffix}`;
+  const labelPart = r.label ? ` · ${r.label}` : "";
+  const commitPart = r.commitSha ? ` (${r.commitSha.slice(0, 7)})` : "";
+  if (isLatest) return `Latest · v${r.version}${labelPart}${commitPart}`;
+  if (isPrev) return `Prev · v${r.version}${labelPart}${commitPart}`;
+  return `v${r.version}${labelPart}${commitPart}`;
 }
 
 export function resolveItemRevisions(

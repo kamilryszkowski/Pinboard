@@ -53,6 +53,7 @@ export interface ItemRevision {
   naturalWidth: number;
   naturalHeight: number;
   label: string | null;
+  commitSha: string | null;
   uploadedBy: string;
   createdAt: string;
 }
@@ -101,12 +102,20 @@ export interface CommentReply {
   author: string;
   authorType: ActorType;
   body: string;
+  commitSha: string | null;
   attachments: CommentAttachment[];
   createdAt: string;
   updatedAt: string;
 }
 
 export type CommentStatus = "open" | "resolved";
+
+export interface CropBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export interface CommentThread {
   id: string;
@@ -116,8 +125,14 @@ export interface CommentThread {
   number: number;
   x: number;
   y: number;
+  width: number | null;
+  height: number | null;
   pixelX?: number | null;
   pixelY?: number | null;
+  pixelWidth?: number | null;
+  pixelHeight?: number | null;
+  cropFilePath?: string | null;
+  cropBounds?: CropBounds | null;
   itemTitle?: string | null;
   itemSourcePath?: string | null;
   itemBadge?: string | null;
@@ -128,6 +143,7 @@ export interface CommentThread {
   status: CommentStatus;
   resolvedBy: string | null;
   resolvedAt: string | null;
+  resolvedCommitSha: string | null;
   createdAt: string;
   updatedAt: string;
   replies: CommentReply[];

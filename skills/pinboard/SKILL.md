@@ -144,12 +144,14 @@ When the user says they left comments on Pinboard:
    # Or read directly from a Pinboard URL pasted by the user
    pinboard comments list --url http://localhost:4789/p/<project>/<page> --status open --json
    ```
-   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `revisionId`, `(x%, y%)`, `(pixelX, pixelY)`, `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, and `replies[]` (which may also include `attachments[]`).
+   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `revisionId`, `(x%, y%)`, `(pixelX, pixelY)` (plus `width`/`height` & `pixelWidth`/`pixelHeight` when the user dragged a highlight area box), `cropFilePath` & `cropBounds` (an auto-cropped local PNG focused on the pin or area), `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, `resolvedCommitSha`, and `replies[]` (which may also include `commitSha` and `attachments[]`).
 2. **Understand every pin precisely**:
-   - Check `(x%, y%)` and `(pixelX, pixelY)` against the screenshot if needed.
+   - Inspect `cropFilePath` when present — on tall full-page screenshots, the auto-cropped PNG gives you an immediate close-up of the exact pinned element or highlighted box without downscaling.
+   - Check `(x%, y%)`, `(pixelX, pixelY)`, and any `(width%, height%)` area box against the full screenshot if broader layout context is needed.
    - If a comment or reply includes `attachments[]`, read those attached image files via `filePath` so you don't miss visual references or mockups the user attached.
    - If a comment is ambiguous, reply asking a clarifying question and leave it **open**.
 3. **Implement fixes & upload v2 revisions**:
+   Uploads automatically record the current git `HEAD` short commit SHA on the revision (override with `--commit <sha>` if needed).
    ```bash
    pinboard upload ./after/team-access-v2.png \
      --page <page-slug> \
@@ -158,6 +160,7 @@ When the user says they left comments on Pinboard:
      --author "AI (Antigravity)"
    ```
 4. **Reply to each thread & resolve addressed ones**:
+   Replies and resolutions also auto-record the current git `HEAD` commit SHA (`--commit <sha>` to override).
    ```bash
    pinboard comments reply <commentId> \
      --body "Updated in v2: tightened header gap from 16px to 8px." \

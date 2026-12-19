@@ -6,6 +6,7 @@ export interface PinboardConfig {
   homeDir: string;
   dbPath: string;
   assetsDir: string;
+  cropsDir: string;
   pidFile: string;
   logFile: string;
   host: string;
@@ -29,6 +30,7 @@ export function getConfig(overrides?: Partial<PinboardConfig>): PinboardConfig {
     homeDir,
     dbPath: path.join(homeDir, "pinboard.db"),
     assetsDir: path.join(homeDir, "assets"),
+    cropsDir: path.join(homeDir, "crops"),
     pidFile: path.join(homeDir, "server.json"),
     logFile: path.join(homeDir, "server.log"),
     host,
@@ -39,9 +41,11 @@ export function getConfig(overrides?: Partial<PinboardConfig>): PinboardConfig {
 export function ensureDataDirs(config: PinboardConfig): void {
   fs.mkdirSync(config.homeDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(config.assetsDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(config.cropsDir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(config.homeDir, 0o700);
     fs.chmodSync(config.assetsDir, 0o700);
+    fs.chmodSync(config.cropsDir, 0o700);
   } catch {
     // ignore on platforms without POSIX chmod
   }

@@ -172,6 +172,8 @@ export const api = {
       revisionId?: string | null;
       x: number;
       y: number;
+      width?: number | null;
+      height?: number | null;
       body: string;
       attachments?: Array<{ filename: string; dataBase64: string }>;
       author?: string;
@@ -185,7 +187,14 @@ export const api = {
 
   updateComment: (
     commentId: string,
-    patch: { body?: string; x?: number; y?: number; status?: CommentStatus }
+    patch: {
+      body?: string;
+      x?: number;
+      y?: number;
+      width?: number | null;
+      height?: number | null;
+      status?: CommentStatus;
+    }
   ) =>
     req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}`, {
       method: "PATCH",

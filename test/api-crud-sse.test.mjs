@@ -490,4 +490,124 @@ describe("Pinboard API CRUD, cascades, SSE events, layout resize, and HTML snaps
     const ws = await (await fetch(`${baseUrl}/api/workspace`)).json();
     assert.ok(!ws.projects.some((p) => p.id === projectId));
   });
+
+  it("supports area/box comments with auto-cropped PNGs and auto-records git commit SHAs on revisions & resolutions", async () => {
+    // Set up a real temporary git repo with an initial commit
+    const gitRepo = path.join(tmpDir, "git-app");
+    fs.mkdirSync(gitRepo, { recursive: true });
+    const git = (args) =>
+      execFileSync("git", args, {
+        cwd: gitRepo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test Dev",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test Dev",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    git(["init"]);
+    fs.writeFileSync(path.join(gitRepo, "README.md"), "# GitApp\n");
+    git(["add", "README.md"]);
+    git(["commit", "-m", "Initial commit"]);
+    const sha1 = git(["rev-parse", "--short=7", "HEAD"]);
+
+    // Copy png1 & png2 into gitRepo and upload v1 from inside gitRepo -> auto-records sha1
+    const shot1 = path.join(gitRepo, "screen-v1.png");
+    const shot2 = path.join(gitRepo, "screen-v2.png");
+    fs.copyFileSync(png1, shot1);
+    fs.copyFileSync(png2, shot2);
+
+    const up1 = runCli(
+      ["upload", shot1, "--page", "checkout", "--title", "Checkout", "--slot", "checkout", "--json"],
+      { cwd: gitRepo, json: true }
+    );
+    const item = up1.items[0];
+    assert.equal(item.revisions[0].commitSha, sha1);
+
+    // Create an area/box comment via CLI -> verify width/height, pixelWidth/pixelHeight, and generated cropFilePath!
+    const areaRes = runCli(
+      [
+        "comments",
+        "add",
+        "--page",
+        "checkout",
+        "--item",
+        item.id,
+        "--x",
+        "10",
+        "--y",
+        "20",
+        "--width",
+        "40",
+        "--height",
+        "30",
+        "--body",
+        "Tighten padding in this card",
+        "--json",
+      ],
+      { cwd: gitRepo, json: true }
+    );
+    const areaComment = areaRes.comment;
+    assert.equal(areaComment.width, 40);
+    assert.equal(areaComment.height, 30);
+    assert.ok(areaComment.pixelWidth >= 1);
+    assert.ok(areaComment.pixelHeight >= 1);
+    assert.ok(areaComment.cropFilePath, "cropFilePath should be generated for PNG comments");
+    assert.ok(fs.existsSync(areaComment.cropFilePath), "Cropped PNG file should exist on disk");
+    assert.ok(areaComment.cropBounds && areaComment.cropBounds.width >= 1);
+
+    // Make a second commit, upload v2, and reply+resolve -> auto-records sha2 on v2, reply, and resolvedCommitSha
+    fs.writeFileSync(path.join(gitRepo, "README.md"), "# GitApp v2\n");
+    git(["add", "README.md"]);
+    git(["commit", "-m", "Fix padding"]);
+    const sha2 = git(["rev-parse", "--short=7", "HEAD"]);
+    assert.notEqual(sha1, sha2);
+
+    const up2 = runCli(
+      [
+        "upload",
+        shot2,
+        "--page",
+        "checkout",
+        "--slot",
+        "checkout",
+        "--revision-label",
+        "Tightened padding",
+        "--json",
+      ],
+      { cwd: gitRepo, json: true }
+    );
+    assert.equal(up2.items[0].revisions[1].commitSha, sha2);
+
+    const repRes = runCli(
+      [
+        "comments",
+        "reply",
+        areaComment.id,
+        "--body",
+        "Fixed padding in v2",
+        "--resolve",
+        "--json",
+      ],
+      { cwd: gitRepo, json: true }
+    );
+    assert.equal(repRes.comment.status, "resolved");
+    assert.equal(repRes.comment.resolvedCommitSha, sha2);
+    assert.equal(repRes.comment.replies[0].commitSha, sha2);
+
+    // Comments list text output includes area box, crop path, and commit SHA
+    const listText = runCli(["comments", "list", "--page", "checkout", "--status", "all"], {
+      cwd: gitRepo,
+    });
+    assert.ok(listText.includes("[area 40%x30%]"));
+    assert.ok(listText.includes("[crop]"));
+    assert.ok(listText.includes(sha2));
+
+    // HTML snapshot includes area highlight box and commit SHAs
+    const snapHtml = await (await fetch(`${baseUrl}/api/pages/${up1.page.id}/snapshot`)).text();
+    assert.ok(snapHtml.includes("pin-box"));
+    assert.ok(snapHtml.includes(sha2));
+  });
 });
