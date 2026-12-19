@@ -4,7 +4,7 @@
 
 ![Pinboard loop: coding agent uploads v1, developer drops two pinned comments on the canvas, agent reads the exact pin coordinates and edits code, non-blocking refresh banner announces v2, and Refresh opens Before/Latest side-by-side](docs/images/demo.webp)
 
-Compare multiple screens, viewports, and design directions on one local canvas — click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local, zero script tags, no account, and works on **anything you can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, GIFs).
+Compare multiple screens, viewports, and design directions on one local canvas — click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local with no account or script tags — it works on **anything your agent can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, or GIFs).
 
 ## Quick Start
 
@@ -64,7 +64,7 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 | **Live-DOM overlays** ([Agentation](https://github.com/benjitaylor/agentation), [Redline](https://redlinejs.com), Cursor Design Mode) | Clicking a single live web element with CSS selectors / component paths | One live page at a time; "Before" vanishes on hot-reload; web-only |
 | **Hosted client tools + MCP** ([Pinthread](https://pinthread.dev), [Layerdock](https://layerdock.io), [Pincushion](https://pincushion.io), [Pastel](https://usepastel.com), [Huddlekit](https://huddlekit.com)) | External clients or teams commenting on staging URLs | Cloud-hosted accounts/workspaces; built around live-site links |
 | **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)** | Cloud vector design systems and team multiplayer | Heavyweight; requires cloud accounts, paid seats, and MCP rate limits |
-| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & screenshot-based (no live DOM selectors or cloud multiplayer); works on **anything you can screenshot** with persistent Before/After history |
+| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & screenshot-based (no live DOM selectors or cloud multiplayer); works on **anything your agent can screenshot** with persistent Before/After history |
 
 ---
 
