@@ -23,15 +23,19 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 ## How It Works
 
 1. **Ask your agent to capture and upload screenshots**
+
    > *"Start the app, take mobile screenshots of the before and after billing screen with Playwright, and upload them to Pinboard."*
 
    Your coding agent captures visuals using whatever fits your project (Playwright, an iOS/Android simulator, desktop capture, or mockups) and runs `pinboard upload` or `pinboard batch`. Pinboard auto-starts the single local server (`http://localhost:4789`), organizes screens into titled sections, and prints a direct link to the board.
 
 2. **Review visually and drop pins or highlight boxes**
+
    Open the link, zoom and pan freely across all screens and viewports, toggle **Side by side** (`Shift+C`) to compare Before/After or `v1`/`v2` revisions, click anywhere on a screen to drop a numbered pin — or **click and drag** to highlight an exact region (attach reference screenshots by paste, drop, or file picker). Right-click any asset or empty canvas spot for quick actions.
 
 3. **Tell your agent to fix based on your comments**
+
    Click **Copy fix prompt** in the Comments panel (or just ask your agent):
+
    > *"Check my Pinboard comments and fix them."*
 
    The agent runs `pinboard comments list --status open --json` — receiving exact `(x%, y%)` coordinates, area bounding boxes, natural pixel positions, an **auto-cropped local PNG** focused around each pin/box (so it never squints at a 4000px full-page capture), source file paths, and attached reference images. It edits the code, stacks `v2` onto the same card (`--slot`) with the git commit SHA auto-recorded, replies, and resolves addressed threads. Pinboard notifies you with a non-blocking **New revision available · Refresh** banner so ongoing comments are never disturbed; clicking **Refresh** opens and frames the Before/After comparison automatically.
@@ -75,6 +79,7 @@ pnpm install:global
 ```
 
 What `pnpm install:global` does:
+
 - Copies a self-contained runtime into `~/.pinboard/install/` (safe to delete the cloned repo afterward).
 - Links the `pinboard` CLI to `~/.local/bin/pinboard` (make sure `~/.local/bin` is on your `PATH`, e.g. `export PATH="$HOME/.local/bin:$PATH"`).
 - Links the `pinboard` agent skill (`SKILL.md`) into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if `~/.claude` exists).
