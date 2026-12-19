@@ -61,10 +61,11 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 | Tool | Best for | Tradeoff vs. Pinboard |
 |---|---|---|
+| **Claude Artifacts** | Quickly previewing standalone HTML/React snippets inside Claude | Tied to Claude and isolated HTML components; Pinboard works on screenshots of your real app and lets you switch or mix any coding agents on the same board |
 | **Live-DOM overlays** ([Agentation](https://github.com/benjitaylor/agentation), [Redline](https://redlinejs.com), Cursor Design Mode) | Clicking a single live web element with CSS selectors / component paths | One live page at a time; "Before" vanishes on hot-reload; web-only |
 | **Hosted client tools + MCP** ([Pinthread](https://pinthread.dev), [Layerdock](https://layerdock.io), [Pincushion](https://pincushion.io), [Pastel](https://usepastel.com), [Huddlekit](https://huddlekit.com)) | External clients or teams commenting on staging URLs | Cloud-hosted accounts/workspaces; built around live-site links |
 | **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)** | Cloud vector design systems and team multiplayer | Heavyweight; requires cloud accounts, paid seats, and MCP rate limits |
-| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & screenshot-based (no live DOM selectors or cloud multiplayer); works on **anything your agent can screenshot** with persistent Before/After history |
+| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & screenshot-based (no live DOM selectors or cloud multiplayer); works across any agent (or combination of agents) on **anything your agent can screenshot** with persistent Before/After history |
 
 ---
 
