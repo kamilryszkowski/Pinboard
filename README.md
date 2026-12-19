@@ -133,9 +133,9 @@ Every command auto-starts the single local server and supports `--json`. See [sk
 
 - **Storage (`~/.pinboard/`, override via `PINBOARD_HOME`):** SQLite database (`pinboard.db`), immutable media (`assets/`), cached pin close-up crops (`crops/`), and standalone runtime (`install/`), created with user-private permissions (`0700` dirs / `0600` files on POSIX).
 - **Security boundary:** Pinboard is an unauthenticated local tool bound strictly to loopback (`127.0.0.1` by default; `PINBOARD_ALLOW_REMOTE=1` required otherwise) with loopback `Host` validation, same-port CORS isolation (blocking external sites and unrelated `localhost` apps on other ports; opt-in via `PINBOARD_CORS_ORIGINS`), clickjacking headers (`X-Frame-Options: SAMEORIGIN`, `frame-ancestors 'self'`), `Cross-Origin-Resource-Policy: same-origin` on media, and sandboxed SVG CSP headers. See [SECURITY.md](SECURITY.md) for details.
-- **Known limitations:** Single-user local tool (no auth or multi-user sync); deleting items, pages, or comments removes them from active boards while keeping media files in `assets/` and audit text in `history_events` (run `pinboard stop && rm -rf ~/.pinboard` to wipe all local data); CI runs on macOS and Linux (Windows and Firefox are best-effort).
+- **Known limitations:** Single-user local tool (no auth or multi-user sync); deleting items, pages, or comments removes them from active boards while keeping media files in `assets/` / `crops/` and audit text in `history_events` (run `pinboard stop && rm -rf ~/.pinboard` to wipe all local data); CI runs on macOS and Linux (Windows and Firefox are best-effort).
 - **Configuration env vars:** `PINBOARD_HOME` (default `~/.pinboard`), `PINBOARD_PORT` (default `4789`), `PINBOARD_HOST` (default `127.0.0.1`), `PINBOARD_ACTOR` (default `AI`), `PINBOARD_CORS_ORIGINS` (optional comma-separated allowlist).
-- **Development & tests:** `pnpm typecheck`, `pnpm build`, `pnpm test`, or `pnpm dev:web` + `pnpm start` for hot reload. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+- **Development & tests:** `pnpm verify` (`typecheck`, `lint`, `build`, `test`), or `pnpm start` + `pnpm dev:web` for hot reload. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

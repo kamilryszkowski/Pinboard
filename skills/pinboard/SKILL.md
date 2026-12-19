@@ -33,7 +33,7 @@ Multiple AI threads often run in parallel across different repos and git worktre
 - **Sections**: Group related visuals on the canvas into titled sections (`--section "Billing Flow"`, `--section "Settings"`, `--section "Before vs After"`).
 - **Review Brief**: Add a short sticky note (`pinboard note add` or `notes` in `batch`) summarizing what changed and any specific feedback questions.
 - **Metadata**: Include human-readable `--title`, repo-relative `--source-path`, and `--badge` (`BEFORE`, `AFTER`, `DESKTOP`, `MOBILE`, `EMPTY`, `ERROR`, `GIF`).
-- **Before / After & Revisions (`--slot`)**: **ALWAYS** pass a stable `--slot` key (e.g. `team-access-desktop`) on every visual upload. Initial before/after redesigns (`--before old.png new.png` or `beforeFile` + `afterFile` in `batch`) create **one card** with `v1` (Before) and `v2` (After/Latest). When fixing feedback in later rounds, **always re-upload using that exact same `--slot`** (and `--revision-label "Fixed padding"`) so `v2`/`v3` stacks onto the existing card rather than creating a duplicate card below the old screenshot — Pinboard automatically opens side-by-side compare live and frames both Before and After in view, while initial opens show Latest and a global **Side by side** toggle (`Shift+C`) flips compare on/off.
+- **Before / After & Revisions (`--slot`)**: **ALWAYS** pass a stable `--slot` key (e.g. `team-access-desktop`) on every visual upload. Initial before/after redesigns (`--before old.png new.png` or `beforeFile` + `afterFile` in `batch`) create **one card** with `v1` (Before) and `v2` (After/Latest). When fixing feedback in later rounds, **always re-upload using that exact same `--slot`** (and `--revision-label "Fixed padding"`) so `v2`/`v3` stacks onto the existing card rather than creating a duplicate card below the old screenshot — Pinboard notifies the user with a non-blocking **Refresh** banner whose click opens side-by-side compare and frames both Before and After in view, while initial opens show Latest and a global **Side by side** toggle (`Shift+C`) flips compare on/off.
 - **Author Attribution**: Always pass `--author "AI (Antigravity)"`, `--author "AI (Codex)"`, or `--author "AI (Claude Code)"`.
 
 ---
@@ -167,7 +167,7 @@ When the user says they left comments on Pinboard:
      --author "AI (Antigravity)" \
      --resolve
    ```
-5. **Share the updated link**: the user's open browser tab updates live via SSE.
+5. **Share the updated link**: the user's open browser tab receives a non-blocking **Refresh** banner via SSE so any in-progress comments aren't disturbed.
 
 ---
 
@@ -175,16 +175,18 @@ When the user says they left comments on Pinboard:
 
 | Action | Command |
 |---|---|
-| Inspect repo/worktree binding | `pinboard context --json` |
+| Inspect repo/worktree/commit binding | `pinboard context --json` |
 | Check/start single local server | `pinboard status` / `pinboard start` |
 | List projects & pages | `pinboard project list --json` / `pinboard page list --json` |
-| Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--group <g>] [--slot <k>]` |
-| Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t>` |
+| Tidy / re-layout a page | `pinboard page auto-layout --page <slug>` |
+| Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--group <g>] [--slot <k>] [--commit <sha>]` |
+| Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t> --slot <k>` |
 | Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
 | Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url>] --status open --json` |
-| Reply (+ resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] --author "AI (...)" [--resolve]` |
-| Resolve / Reopen | `pinboard comments resolve <id>` / `pinboard comments reopen <id>` |
+| Add pin or area comment | `pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] --body "..."` |
+| Reply (+ attach / resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] [--commit <sha>] --author "AI (...)" [--resolve]` |
+| Resolve / Reopen | `pinboard comments resolve <id> [--commit <sha>]` / `pinboard comments reopen <id>` |
 | Edit / Delete comment | `pinboard comments edit <id> --body "..."` / `pinboard comments delete <id>` |
 | View CRUD history | `pinboard history --page <slug> --limit 50 --json` |
 | Export board to Markdown / JSON | `pinboard export --page <slug> --format markdown` |

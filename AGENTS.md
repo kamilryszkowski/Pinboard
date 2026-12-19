@@ -1,6 +1,6 @@
 # Pinboard Agent Guide
 
-Pinboard is a local Figma-like infinite canvas for human + AI visual reviews.
+Pinboard is a single-player local review canvas for UI developers working with AI coding agents.
 
 ## Installing Pinboard (For AI Agents)
 
@@ -8,10 +8,12 @@ When a user asks you to install and use Pinboard from this repository:
 
 1. **Check if already installed:** Run `command -v pinboard || ~/.local/bin/pinboard --version`. If present, skip installation.
 2. **Prerequisites:** Requires **Node.js `>= 24.0.0`** (uses built-in `node:sqlite`) and **pnpm**.
-3. **Standalone install:** Clone the repo into a temporary directory, run:
+3. **Standalone install:** Clone the repo into a temporary directory and run:
+
    ```bash
    pnpm install && pnpm build && pnpm install:global
    ```
+
    Then delete the temporary clone — `pnpm install:global` installs a self-contained runtime with a `.pinboard-runtime.json` manifest into `~/.pinboard/install/`, links `~/.local/bin/pinboard`, and non-destructively links `skills/pinboard/SKILL.md` into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if `~/.claude` exists). Never pass `--force` unless the user asks to replace an existing conflicting path or unmanaged file.
 4. **PATH:** If `pinboard` is not found on `PATH`, run `~/.local/bin/pinboard` directly and let the user know to add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile.
 5. **Run & publish:** Follow `skills/pinboard/SKILL.md` when uploading visuals, organizing sections/groups/slots, and reading/replying to comments. Every `pinboard` command auto-starts the single local server at `http://localhost:4789` (never start separate servers on custom ports). When using `pinboard batch`, put all visuals in the top-level `"items"` array (referencing `"section": "..."`, never nested inside `"sections"`) and include at least one item or note — invalid or empty batches abort before modifying Pinboard. Open the board locally with `pinboard open --page <slug>` and share the clickable board URL.
@@ -19,9 +21,9 @@ When a user asks you to install and use Pinboard from this repository:
 ## Repo Layout
 
 - `src/shared/` — Shared TypeScript types (`types.ts`), pure utilities (`utils.ts`: `slugify`, `computeDisplaySize`, `buildPagePath`), and build-injected version (`version.ts`).
-- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`, `http.ts`), offline HTML snapshot export (`snapshot.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`) backed by built-in `node:sqlite` (`~/.pinboard/pinboard.db` + `~/.pinboard/assets/`).
-- `src/cli/` — `pinboard` CLI (`index.ts`), arg parser (`args.ts`), git worktree isolation (`git-context.ts`: binding only updates after commands succeed), and background daemon lifecycle (`client.ts`).
-- `src/web/` — React + TypeScript + Vite infinite canvas UI (`App.tsx`, `canvas/layout.ts`, `hooks/useTheme.ts`, `components/`, `utils.ts`, `styles.css`) with dark/light/system theming, custom right-click context menu, non-blocking AI update banner, aspect-adaptive minimap, and live SSE sync.
+- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`, `http.ts`), offline HTML snapshot export (`snapshot.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), pure-JS PNG pin cropper (`image-crop.ts`), and layout engine (`layout.ts`) backed by built-in `node:sqlite` (`~/.pinboard/pinboard.db`, `~/.pinboard/assets/`, and `~/.pinboard/crops/`).
+- `src/cli/` — `pinboard` CLI (`index.ts`), arg parser (`args.ts`), git worktree isolation & HEAD commit SHA detection (`git-context.ts`: binding only updates after commands succeed), and background daemon lifecycle (`client.ts`).
+- `src/web/` — React + TypeScript + Vite infinite canvas UI (`App.tsx`, `canvas/layout.ts`, `hooks/useTheme.ts`, `components/`, `utils.ts`, `styles.css`) with click-to-pin & drag-to-highlight area comments, dark/light/system theming in the sidebar header, custom right-click context menu, non-blocking AI update banner, aspect-adaptive minimap, and live SSE sync.
 - `bin/pinboard.mjs` — CLI entrypoint with a Node `>= 24` runtime guard.
 - `skills/pinboard/SKILL.md` — Agent skill linked into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if present).
 - `test/` — Fast unit tests (`unit.test.mjs`) and isolated API/SSE/CLI integration tests (`api-crud-sse.test.mjs`, `pinboard.test.mjs`).

@@ -29,8 +29,8 @@ pnpm dev:web
 ## Project Layout
 
 - `src/shared/` — Shared TypeScript types (`types.ts`), pure utilities (`utils.ts`), and build-injected version (`version.ts`)
-- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`, `http.ts`), offline HTML snapshot export (`snapshot.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), and layout engine (`layout.ts`)
-- `src/cli/` — `pinboard` CLI (`index.ts`), arg parser (`args.ts`), git worktree/URL targeting (`git-context.ts`), and daemon lifecycle (`client.ts`)
+- `src/server/` — Zero-dependency Node HTTP + SSE server (`api.ts`, `http.ts`), offline HTML snapshot export (`snapshot.ts`), SQLite persistence (`db.ts`), image validation (`image-meta.ts`), pure-JS PNG pin cropper (`image-crop.ts`), and layout engine (`layout.ts`)
+- `src/cli/` — `pinboard` CLI (`index.ts`), arg parser (`args.ts`), git worktree/URL targeting & commit SHA detection (`git-context.ts`), and daemon lifecycle (`client.ts`)
 - `src/web/` — React + TypeScript infinite canvas UI (`App.tsx`, `canvas/layout.ts`, `hooks/useTheme.ts`, `components/`, `utils.ts`, `styles.css`)
 - `skills/pinboard/SKILL.md` — Agent skill instructions for Antigravity, Codex, and Claude Code
 - `test/` — Fast unit tests (`unit.test.mjs`) plus isolated end-to-end API/SSE/CLI suites (`api-crud-sse.test.mjs`, `pinboard.test.mjs`)
