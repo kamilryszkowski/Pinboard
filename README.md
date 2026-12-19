@@ -1,6 +1,6 @@
 # <img src="docs/images/icon.svg" width="32" height="32" align="absmiddle" alt="" /> Pinboard
 
-**A single-player local crit wall for UI developers working with AI coding agents.**
+**A single-player local review canvas for UI developers working with AI coding agents.**
 
 Your coding agent uploads UI screenshots to a local infinite canvas. You compare multiple screens, viewports, and design directions side-by-side — click to drop pins or drag to highlight regions directly on the UI. The agent reads the exact pin/box coordinates plus an auto-cropped close-up of each pin, edits the code, and pushes the next revision while preserving full Before/After history.
 
@@ -44,7 +44,7 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 ## Key Features
 
-- **Multi-screen crit wall & persistent revision history:** Compare multiple directions, desktop + mobile viewports, and light/dark states in one zoomable canvas. Stack `v1` → `v2` → `v3` revisions onto the same card (`--slot`) with descriptive labels and **auto-recorded git commit SHAs** while keeping every historical version accessible. Comment pins stay anchored to the exact revision they were left on, and new AI revisions surface in a non-blocking **Refresh** banner that opens and frames Before/Latest side-by-side (`Shift+C`).
+- **Multi-screen review canvas & persistent revision history:** Compare multiple directions, desktop + mobile viewports, and light/dark states in one zoomable canvas. Stack `v1` → `v2` → `v3` revisions onto the same card (`--slot`) with descriptive labels and **auto-recorded git commit SHAs** while keeping every historical version accessible. Comment pins stay anchored to the exact revision they were left on, and new AI revisions surface in a non-blocking **Refresh** banner that opens and frames Before/Latest side-by-side (`Shift+C`).
 - **Precision pins, highlight boxes & auto-cropped regions:** Click to drop a point pin or drag to draw a highlight rectangle around any UI block. Every comment automatically generates a local cropped close-up PNG (`cropFilePath`) alongside exact `(x%, y%)` + pixel bounds, giving vision-capable agents high-resolution context even on tall scrolling screenshots.
 - **One local hub, safe across repos & git worktrees:** Every repo and review board lives at `http://localhost:4789` in a resizable 2-level sidebar (**Repo → Pages**, sorted by last updated). Git worktrees resolve to their canonical repo (`--git-common-dir`), use collision-safe branch slugs, and bind invisibly (`<git-dir>/pinboard.json`) so parallel AI threads never cross-contaminate comments.
 - **Built for solo UI developers:** One-click **Copy fix prompt** (for all open comments or an individual pin), custom canvas right-click menu, pending draft pins, image attachments on comments and replies (paste, drop, picker, or CLI), drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`), and one-click offline **HTML snapshot export** when you want to share a static copy of a board.
@@ -57,8 +57,8 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 - **In-browser live-DOM overlays** ([Agentation](https://github.com/benjitaylor/agentation), [Redline](https://redlinejs.com), Cursor Design Mode): Great when you want to click a single live web element and send its CSS selector / component path straight to an agent, though they inspect one live page at a time and lose the "Before" visual as soon as hot-reload runs.
 - **Hosted client feedback tools with MCP** ([Pinthread](https://pinthread.dev), [Layerdock](https://layerdock.io), [Pincushion](https://pincushion.io), [Pastel](https://usepastel.com), [Huddlekit](https://huddlekit.com)): Great when external clients or teams need to comment on live/staging URLs in a hosted workspace.
-- **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)**: Full cloud vector design system and team multiplayer, though heavier than a draft review wall and subject to cloud accounts, seat pricing, and MCP rate limits.
-- **Pinboard**: A single-player, 100% local **multi-screen crit wall** (`127.0.0.1`, no account, no script tags, no cloud upload) built for UI developers iterating with coding agents — compare multiple screens, viewports, and design directions together, keep persistent `v1`/`v2`/`v3` Before/After history with commit SHAs, and review **anything you can screenshot** (web, iOS/Android simulators, native desktop apps, emails, mockups, GIFs).
+- **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)**: Full cloud vector design system and team multiplayer, though heavier than a lightweight review board and subject to cloud accounts, seat pricing, and MCP rate limits.
+- **Pinboard**: A single-player, 100% local **multi-screen review canvas** (`127.0.0.1`, no account, no script tags, no cloud upload) built for UI developers iterating with coding agents — compare multiple screens, viewports, and design directions together, keep persistent `v1`/`v2`/`v3` Before/After history with commit SHAs, and review **anything you can screenshot** (web, iOS/Android simulators, native desktop apps, emails, mockups, GIFs).
 
 ---
 
