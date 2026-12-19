@@ -22,9 +22,9 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 1. **Ask your agent to upload screenshots**
 
-   > *"Start the app, take mobile screenshots of the before and after billing screen with Playwright, and upload them to Pinboard."*
+   > *"Start the app, take mobile screenshots of the before and after billing screen, and upload them to Pinboard."*
 
-   Your agent captures visuals with whatever fits your stack (Playwright, iOS/Android simulator, desktop capture, or mockups) and runs `pinboard upload` or `pinboard batch`. Pinboard auto-starts at `http://localhost:4789` and returns a direct link to the board.
+   Your agent captures visuals with whatever fits your stack (a headless browser, iOS/Android simulator, desktop capture, or mockups) and runs `pinboard upload` or `pinboard batch`. Pinboard auto-starts at `http://localhost:4789` and returns a direct link to the board.
 
 2. **Review visually and drop pins or highlight boxes**
 
