@@ -2,7 +2,7 @@
 
 **A local review canvas for UI developers working with AI coding agents.**
 
-<img src="docs/images/demo.webp" width="680" alt="Pinboard loop: agent uploads v1, developer drops a pin and drags a highlight box, agent fixes code and pushes v2 with commit SHA, and Refresh opens Before/Latest side-by-side" />
+<img src="docs/images/demo.webp" width="720" alt="Pinboard loop: drop numbered pins and area highlight boxes on UI screens, coding agent fixes code and pushes v2 with commit SHA, compare Before/After side-by-side and review all viewports on one local canvas" />
 
 Built for the single developer ↔ AI agent iteration loop: compare multiple screens, viewports, and design directions on one local canvas, click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local with no account or script tags — it works on **anything your agent can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, or GIFs).
 
