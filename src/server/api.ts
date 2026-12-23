@@ -514,6 +514,10 @@ async function handleRequest(
       actor: body.actor,
       includeCrops: true,
     });
+    const claimedRounds = db
+      .listRounds(pageId, { activeOnly: true })
+      .filter((r) => r.status === "claimed" && (!round || r.id !== round.id))
+      .sort((a, b) => a.number - b.number);
     if (round) {
       events.broadcast({
         type: "round:changed",
@@ -525,7 +529,7 @@ async function handleRequest(
         reason: "round",
       });
     }
-    sendJson(res, 200, { project, page, round });
+    sendJson(res, 200, { project, page, round, claimedRounds });
     return;
   }
 
