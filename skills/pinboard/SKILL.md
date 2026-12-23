@@ -127,8 +127,8 @@ EOF
 
 Always return the exact deep-link URL printed by `pinboard` (`http://localhost:4789/p/<project>/<page>`) as a clickable link plus a 1-line summary.
 
-### Optional Zero-Window-Switching Loop (`pinboard comments watch`)
-If your harness wakes you when a background shell command finishes (**Claude Code** and **Antigravity** do), you can start a watcher right after uploading so the user never has to switch back to your window after finishing their pins:
+### Default Live Review Loop (`pinboard comments watch`)
+In harnesses that wake you when a background shell command finishes (**Claude Code** and **Antigravity**), **start a watcher in the background by default** right after uploading visuals — and resume it after uploading each new revision — unless the user explicitly asks not to watch (opt-out):
 
 ```bash
 pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Code)" --json
@@ -140,7 +140,7 @@ pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Co
 - When you upload the next revision (`--slot`), the pill morphs into **Revision ready · Refresh** (alongside the top banner). Resolving all comments in the round auto-completes it.
 - Check `"status"` in the JSON output of `watch`: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error).
 - For safe retries on an already-claimed round without re-waiting, run `pinboard comments list --round <roundId> --json`.
-- If your harness does not wake on background command exit (e.g. **Codex**), skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.
+- If your harness does not wake on background command exit (e.g. **Codex**) or the user opted out of watching, skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.
 
 ---
 
@@ -182,7 +182,7 @@ When the user says they left comments on Pinboard:
      --author "AI (Antigravity)" \
      --resolve
    ```
-5. **Share the updated link**: the user's open browser tab receives a non-blocking **Refresh** banner via SSE so any in-progress comments aren't disturbed.
+5. **Resume watching & share the updated link**: the user's open browser tab receives a non-blocking **Revision ready · Refresh** prompt via SSE so any in-progress comments aren't disturbed. In harnesses that support background-command wakeup (Claude Code, Antigravity), start `pinboard comments watch --page <page-slug> --timeout 30m --author "AI (...)" --json` in the background again by default (unless the user opted out) so follow-up rounds wake you automatically.
 
 ---
 

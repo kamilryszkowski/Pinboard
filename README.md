@@ -32,11 +32,11 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 3. **Let your agent fix and push the next revision**
 
-   When your agent is listening with `pinboard comments watch`, click the floating **Send N comments** pill at the bottom of the canvas — or click **Copy fix prompt** in the Comments panel (or just ask your agent):
+   In **Claude Code** and **Antigravity**, your agent watches the board in the background by default (`pinboard comments watch`, opt-out). When you finish pinning comments, click the floating **Send N comments** pill at the bottom of the canvas — or use **Copy fix prompt** in the Comments panel (or prompt your agent directly in **Codex** / manual mode):
 
    > *"Check my Pinboard comments and fix them."*
 
-   Clicking **Send** freezes the current batch of open comments into a revision round ID, wakes your background watcher automatically in **Claude Code** and **Antigravity**, and turns the pill into a live **working…** indicator. If you leave additional comments while the agent is working, click **Send N more** to queue them into the ongoing iteration — Pinboard surfaces queued follow-up rounds right in the CLI so the agent can fold them into the next revision. The agent reads exact pin/box coordinates plus an **auto-cropped close-up PNG** of each comment, edits the code, stacks `v2` onto the same card (`--slot`) with the git commit SHA recorded, and resolves the threads. When `v2` is ready, the pill turns into **Revision ready · Refresh** (alongside the non-blocking top banner) and opens Before/Latest side-by-side on click.
+   Clicking **Send** freezes the current batch of open comments into a revision round ID, wakes your background watcher automatically, and turns the pill into a live **working…** indicator. If you leave additional comments while the agent is working, click **Send N more** to queue them into the ongoing iteration — Pinboard surfaces queued follow-up rounds right in the CLI so the agent can fold them into the next revision. The agent reads exact pin/box coordinates plus an **auto-cropped close-up PNG** of each comment, edits the code, stacks `v2` onto the same card (`--slot`) with the git commit SHA recorded, and resolves the threads. When `v2` is ready, the pill turns into **Revision ready · Refresh** (alongside the non-blocking top banner) and opens Before/Latest side-by-side on click.
 
 ![Pinboard infinite canvas in light mode showing consolidated Before and Latest mobile screens side-by-side with numbered workflow callouts: 1 Agent uploads Before/After, 2 Drop pinned comments on screens, 3 AI reads pins and resolves](docs/images/hero-canvas.png)
 
