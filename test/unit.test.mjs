@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import zlib from "node:zlib";
 import { getActor, getBool, getStr, getStrList, parseArgs } from "../src/cli/args.ts";
-import { computePinCropBounds, cropPngBuffer } from "../src/server/image-crop.ts";
+import { computePinCropBounds, cropPngBuffer, ensureCommentCropFile } from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
-import { buildPagePath, computeDisplaySize, slugify } from "../src/shared/utils.ts";
+import { buildPagePath, computeDisplaySize, parseByteRange, slugify } from "../src/shared/utils.ts";
 import {
   computeDisplayLayout,
   formatRevisionOption,
@@ -59,6 +59,155 @@ function makeWebpVp8x(width, height) {
   buf[28] = (hMinus1 >> 8) & 0xff;
   buf[29] = (hMinus1 >> 16) & 0xff;
   return buf;
+}
+
+function makeIsoBox(type, body) {
+  const buf = Buffer.alloc(8 + body.length);
+  buf.writeUInt32BE(buf.length, 0);
+  buf.write(type, 4, "ascii");
+  body.copy(buf, 8);
+  return buf;
+}
+
+function makeMp4({
+  width,
+  height,
+  tkhdVersion = 0,
+  rotated90 = false,
+  audioTrackFirst = false,
+  useStsdOnly = false,
+  moovAtEnd = false,
+  audioOnly = false,
+}) {
+  const ftypBody = Buffer.alloc(16);
+  ftypBody.write("isom", 0, "ascii");
+  ftypBody.writeUInt32BE(0x200, 4);
+  ftypBody.write("isom", 8, "ascii");
+  ftypBody.write("mp41", 12, "ascii");
+  const ftyp = makeIsoBox("ftyp", ftypBody);
+
+  const makeTrack = ({ handler, tkhdW, tkhdH, stsdW, stsdH }) => {
+    const tkhdLen = tkhdVersion === 1 ? 96 : 84;
+    const tkhdBody = Buffer.alloc(tkhdLen);
+    tkhdBody[0] = tkhdVersion;
+    const matrixOff = tkhdVersion === 1 ? 52 : 40;
+    if (rotated90 && handler === "vide") {
+      // 90-degree clockwise rotation matrix: [0, 1, 0, -1, 0, 0, 0, 0, 1] in 16.16 / 2.30 fixed point
+      tkhdBody.writeInt32BE(0, matrixOff);
+      tkhdBody.writeInt32BE(0x00010000, matrixOff + 4);
+      tkhdBody.writeInt32BE(-0x00010000, matrixOff + 12);
+      tkhdBody.writeInt32BE(0, matrixOff + 16);
+      tkhdBody.writeInt32BE(0x40000000, matrixOff + 32);
+    } else {
+      // Identity matrix
+      tkhdBody.writeInt32BE(0x00010000, matrixOff);
+      tkhdBody.writeInt32BE(0x00010000, matrixOff + 16);
+      tkhdBody.writeInt32BE(0x40000000, matrixOff + 32);
+    }
+    const widthOff = tkhdVersion === 1 ? 88 : 76;
+    tkhdBody.writeUInt32BE(tkhdW * 65536, widthOff);
+    tkhdBody.writeUInt32BE(tkhdH * 65536, widthOff + 4);
+    const tkhd = makeIsoBox("tkhd", tkhdBody);
+
+    const hdlrBody = Buffer.alloc(24);
+    hdlrBody.write(handler, 8, "ascii");
+    const hdlr = makeIsoBox("hdlr", hdlrBody);
+
+    const entryBody = Buffer.alloc(36);
+    entryBody.writeUInt16BE(stsdW, 24);
+    entryBody.writeUInt16BE(stsdH, 26);
+    const entry = makeIsoBox(handler === "vide" ? "avc1" : "mp4a", entryBody);
+    const stsdHeader = Buffer.alloc(8);
+    stsdHeader.writeUInt32BE(1, 4); // entry_count = 1
+    const stsd = makeIsoBox("stsd", Buffer.concat([stsdHeader, entry]));
+    const stbl = makeIsoBox("stbl", stsd);
+    const minf = makeIsoBox("minf", stbl);
+    const mdia = makeIsoBox("mdia", Buffer.concat([hdlr, minf]));
+    return makeIsoBox("trak", Buffer.concat([tkhd, mdia]));
+  };
+
+  const traks = [];
+  if (audioTrackFirst || audioOnly) {
+    traks.push(makeTrack({ handler: "soun", tkhdW: 0, tkhdH: 0, stsdW: 0, stsdH: 0 }));
+  }
+  if (!audioOnly) {
+    traks.push(
+      makeTrack({
+        handler: "vide",
+        tkhdW: useStsdOnly ? 0 : width,
+        tkhdH: useStsdOnly ? 0 : height,
+        stsdW: width,
+        stsdH: height,
+      })
+    );
+  }
+  const moov = makeIsoBox("moov", Buffer.concat(traks));
+  const mdat = makeIsoBox("mdat", Buffer.from("fake-video-payload-bytes"));
+  return moovAtEnd ? Buffer.concat([ftyp, mdat, moov]) : Buffer.concat([ftyp, moov, mdat]);
+}
+
+function encodeEbmlVintSize(size) {
+  if (size < 0x7f) return Buffer.from([0x80 | size]);
+  if (size < 0x3fff) return Buffer.from([0x40 | (size >> 8), size & 0xff]);
+  throw new Error("Fixture helper only supports sizes < 16383");
+}
+
+function makeEbmlElement(idBytes, body) {
+  return Buffer.concat([Buffer.from(idBytes), encodeEbmlVintSize(body.length), body]);
+}
+
+function encodeUintBE(value) {
+  if (value <= 0xff) return Buffer.from([value]);
+  const buf = Buffer.alloc(2);
+  buf.writeUInt16BE(value, 0);
+  return buf;
+}
+
+function makeWebm({
+  width,
+  height,
+  docType = "webm",
+  unknownSegmentSize = false,
+  audioTrackFirst = false,
+  omitTracks = false,
+}) {
+  const docTypeEl = makeEbmlElement([0x42, 0x82], Buffer.from(docType, "ascii"));
+  const ebmlHeader = makeEbmlElement([0x1a, 0x45, 0xdf, 0xa3], docTypeEl);
+
+  const trackEntries = [];
+  if (audioTrackFirst) {
+    const audioEntry = makeEbmlElement([0xae], makeEbmlElement([0x83], Buffer.from([2])));
+    trackEntries.push(audioEntry);
+  }
+  if (!omitTracks) {
+    const videoEl = makeEbmlElement(
+      [0xe0],
+      Buffer.concat([
+        makeEbmlElement([0xb0], encodeUintBE(width)),
+        makeEbmlElement([0xba], encodeUintBE(height)),
+      ])
+    );
+    const videoEntry = makeEbmlElement(
+      [0xae],
+      Buffer.concat([makeEbmlElement([0x83], Buffer.from([1])), videoEl])
+    );
+    trackEntries.push(videoEntry);
+  }
+
+  const segmentBody = omitTracks
+    ? makeEbmlElement([0x15, 0x49, 0xa9, 0x66], Buffer.from([0x00]))
+    : makeEbmlElement([0x16, 0x54, 0xae, 0x6b], Buffer.concat(trackEntries));
+
+  if (unknownSegmentSize) {
+    return Buffer.concat([
+      ebmlHeader,
+      Buffer.from([0x18, 0x53, 0x80, 0x67]),
+      Buffer.from([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+      segmentBody,
+    ]);
+  }
+  const segment = makeEbmlElement([0x18, 0x53, 0x80, 0x67], segmentBody);
+  return Buffer.concat([ebmlHeader, segment]);
 }
 
 describe("Shared utilities & image metadata unit tests", () => {
@@ -131,6 +280,136 @@ describe("Shared utilities & image metadata unit tests", () => {
 
     assert.throws(() => parseImageMetadata(Buffer.from("not an image"), "fake.png"));
     assert.throws(() => parseImageMetadata(Buffer.alloc(4), "tiny.png"));
+  });
+
+  it("parseImageMetadata parses MP4 & WebM headers (including rotation, stsd fallback, unknown-size Segment) and rejects corrupt videos", () => {
+    // Standard MP4 (tkhd v0, faststart)
+    assert.deepEqual(parseImageMetadata(makeMp4({ width: 1920, height: 1080 }), "demo.mp4"), {
+      width: 1920,
+      height: 1080,
+      mimeType: "video/mp4",
+      ext: ".mp4",
+    });
+
+    // MP4 with tkhd v1 (64-bit timestamps), audio track before video track, moov after mdat
+    assert.deepEqual(
+      parseImageMetadata(
+        makeMp4({
+          width: 1280,
+          height: 720,
+          tkhdVersion: 1,
+          audioTrackFirst: true,
+          moovAtEnd: true,
+        }),
+        "recording.mp4"
+      ),
+      {
+        width: 1280,
+        height: 720,
+        mimeType: "video/mp4",
+        ext: ".mp4",
+      }
+    );
+
+    // Rotated 90° portrait MP4 swaps display width & height
+    assert.deepEqual(
+      parseImageMetadata(makeMp4({ width: 1920, height: 1080, rotated90: true }), "portrait.mp4"),
+      {
+        width: 1080,
+        height: 1920,
+        mimeType: "video/mp4",
+        ext: ".mp4",
+      }
+    );
+
+    // MP4 with 0x0 tkhd falls back to stsd VisualSampleEntry dimensions
+    assert.deepEqual(
+      parseImageMetadata(makeMp4({ width: 800, height: 600, useStsdOnly: true }), "stsd.mp4"),
+      {
+        width: 800,
+        height: 600,
+        mimeType: "video/mp4",
+        ext: ".mp4",
+      }
+    );
+
+    // Standard WebM
+    assert.deepEqual(parseImageMetadata(makeWebm({ width: 1440, height: 900 }), "flow.webm"), {
+      width: 1440,
+      height: 900,
+      mimeType: "video/webm",
+      ext: ".webm",
+    });
+
+    // Streaming/MediaRecorder WebM with unknown-size Segment and audio track before video track
+    assert.deepEqual(
+      parseImageMetadata(
+        makeWebm({ width: 390, height: 844, unknownSegmentSize: true, audioTrackFirst: true }),
+        "mobile.webm"
+      ),
+      {
+        width: 390,
+        height: 844,
+        mimeType: "video/webm",
+        ext: ".webm",
+      }
+    );
+
+    // Reject corrupt / audio-only / truncated / non-webm videos
+    const ftypOnly = makeIsoBox("ftyp", Buffer.from("isom\x00\x00\x02\x00isommp41", "latin1"));
+    assert.throws(() => parseImageMetadata(ftypOnly, "no-moov.mp4"));
+    assert.throws(() => parseImageMetadata(makeMp4({ width: 0, height: 0, audioOnly: true }), "audio.mp4"));
+    const truncatedMp4 = makeMp4({ width: 1280, height: 720 }).subarray(0, 40);
+    assert.throws(() => parseImageMetadata(truncatedMp4, "truncated.mp4"));
+
+    assert.throws(() =>
+      parseImageMetadata(makeWebm({ width: 640, height: 480, docType: "matroska" }), "movie.mkv")
+    );
+    assert.throws(() =>
+      parseImageMetadata(makeWebm({ width: 640, height: 480, omitTracks: true }), "no-tracks.webm")
+    );
+    const truncatedWebm = makeWebm({ width: 640, height: 480 }).subarray(0, 12);
+    assert.throws(() => parseImageMetadata(truncatedWebm, "truncated.webm"));
+
+    // Cropping gracefully returns null for video MIME types
+    assert.equal(
+      ensureCommentCropFile({
+        assetsDir: "/nonexistent",
+        cropsDir: "/nonexistent",
+        assetFilename: "clip.mp4",
+        mimeType: "video/mp4",
+        naturalWidth: 1280,
+        naturalHeight: 720,
+        x: 50,
+        y: 50,
+      }),
+      null
+    );
+    assert.equal(
+      ensureCommentCropFile({
+        assetsDir: "/nonexistent",
+        cropsDir: "/nonexistent",
+        assetFilename: "clip.webm",
+        mimeType: "video/webm",
+        naturalWidth: 1280,
+        naturalHeight: 720,
+        x: 50,
+        y: 50,
+      }),
+      null
+    );
+  });
+
+  it("parseByteRange validates valid, suffix, clamped, and unsatisfiable HTTP byte ranges", () => {
+    assert.deepEqual(parseByteRange("bytes=0-9", 100), { kind: "ok", start: 0, end: 9 });
+    assert.deepEqual(parseByteRange("bytes=50-", 100), { kind: "ok", start: 50, end: 99 });
+    assert.deepEqual(parseByteRange("bytes=-20", 100), { kind: "ok", start: 80, end: 99 });
+    assert.deepEqual(parseByteRange("bytes=0-999", 100), { kind: "ok", start: 0, end: 99 });
+    assert.deepEqual(parseByteRange("bytes=100-", 100), { kind: "unsatisfiable" });
+    assert.deepEqual(parseByteRange("bytes=50-10", 100), { kind: "unsatisfiable" });
+    assert.deepEqual(parseByteRange("bytes=-0", 100), { kind: "unsatisfiable" });
+    assert.deepEqual(parseByteRange("bytes=abc-def", 100), { kind: "unsatisfiable" });
+    assert.deepEqual(parseByteRange("bytes=0-5", 0), { kind: "unsatisfiable" });
   });
 
   it("computeDisplayLayout expands compare cards, shifts siblings, and prevents section/row overlaps", () => {

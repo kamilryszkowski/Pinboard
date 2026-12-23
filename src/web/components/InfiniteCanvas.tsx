@@ -29,6 +29,7 @@ import type {
   RevisionRound,
   Section,
 } from "../../shared/types.js";
+import { isVideoMimeType } from "../../shared/utils.js";
 import {
   CARD_HEADER_OFFSET,
   COMPARE_GAP,
@@ -45,6 +46,7 @@ import { MOD_KEY } from "../utils.js";
 import { CanvasContextMenu, type CanvasContextMenuState } from "./CanvasContextMenu.js";
 import { CanvasMinimap } from "./CanvasMinimap.js";
 import type { DraftPin } from "./CommentPopover.js";
+import { VideoCardMedia } from "./VideoCardMedia.js";
 
 export type CanvasTool = "comment" | "select" | "hand";
 
@@ -93,7 +95,7 @@ interface InfiniteCanvasProps {
   onAddNoteAt: (worldPos: { x: number; y: number }) => void;
   onAutoLayout: () => void;
   onDropFiles: (files: File[], worldPos: { x: number; y: number }) => void;
-  onOpenLightbox: (src: string, caption: string) => void;
+  onOpenLightbox: (src: string, caption: string, mimeType?: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
   watchers?: PageWatcherInfo[];
   rounds?: RevisionRound[];
@@ -119,17 +121,26 @@ function formatWatcherShort(watchers: PageWatcherInfo[]): string {
 }
 
 /**
- * Returns the exact screen-space bounding box of the rendered image pixels inside an `<img>`
- * using `object-fit: contain`, so pin percentages map 1:1 to natural image pixels even on
- * ultra-wide banners or extreme aspect ratios.
+ * Returns the exact screen-space bounding box of the rendered media pixels inside an `<img>` or
+ * `<video>` using `object-fit: contain`, so pin percentages map 1:1 to natural media pixels even
+ * on ultra-wide banners or extreme aspect ratios.
  */
 function getContainedImageRect(containerEl: HTMLElement): { left: number; top: number; width: number; height: number } {
-  const imgEl = containerEl.querySelector("img");
-  const rect = (imgEl || containerEl).getBoundingClientRect();
-  if (!imgEl?.naturalWidth || !imgEl.naturalHeight || rect.width <= 0 || rect.height <= 0) {
+  const mediaEl = containerEl.querySelector<HTMLImageElement | HTMLVideoElement>("img, video");
+  const rect = (mediaEl || containerEl).getBoundingClientRect();
+  let natW = 0;
+  let natH = 0;
+  if (mediaEl instanceof HTMLVideoElement) {
+    natW = mediaEl.videoWidth || Number(mediaEl.dataset.naturalWidth) || 0;
+    natH = mediaEl.videoHeight || Number(mediaEl.dataset.naturalHeight) || 0;
+  } else if (mediaEl instanceof HTMLImageElement) {
+    natW = mediaEl.naturalWidth;
+    natH = mediaEl.naturalHeight;
+  }
+  if (!natW || !natH || rect.width <= 0 || rect.height <= 0) {
     return { left: rect.left, top: rect.top, width: Math.max(1, rect.width), height: Math.max(1, rect.height) };
   }
-  const natRatio = imgEl.naturalWidth / imgEl.naturalHeight;
+  const natRatio = natW / natH;
   const boxRatio = rect.width / rect.height;
   if (Math.abs(natRatio - boxRatio) < 0.005) {
     return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
@@ -1279,7 +1290,18 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                   }}
                 >
                   <div className="card-image-clip">
-                    <img src={rev.assetUrl} alt={item.title} draggable={false} decoding="async" />
+                    {isVideoMimeType(rev.mimeType) ? (
+                      <VideoCardMedia
+                        key={rev.id}
+                        src={rev.assetUrl}
+                        naturalWidth={rev.naturalWidth}
+                        naturalHeight={rev.naturalHeight}
+                        title={item.title}
+                        stageEl={stageRef.current}
+                      />
+                    ) : (
+                      <img src={rev.assetUrl} alt={item.title} draggable={false} decoding="async" />
+                    )}
                   </div>
 
                   {/* Live drag-to-highlight area box */}
@@ -1518,7 +1540,9 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                           className="card-action-btn"
                           title="Inspect full size"
                           aria-label={`Inspect ${item.title} full size`}
-                          onClick={() => onOpenLightbox(activeRev.assetUrl, item.title)}
+                          onClick={() =>
+                            onOpenLightbox(activeRev.assetUrl, item.title, activeRev.mimeType)
+                          }
                         >
                           <Maximize2 size={12} />
                         </button>
@@ -1702,7 +1726,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
         {/* Drag & Drop Overlay */}
         {dragOver && (
           <div className="drop-overlay">
-            <span>Drop PNG, JPEG, GIF, WebP, AVIF, or SVG to place here</span>
+            <span>Drop PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, or WebM to place here</span>
             {dropCursor && (
               <div
                 className="drop-crosshair"

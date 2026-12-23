@@ -1,5 +1,7 @@
 import type React from "react";
 import type { Project } from "../../shared/types.js";
+import { isVideoMimeType } from "../../shared/utils.js";
+import { isVideoAssetUrl } from "../utils.js";
 
 export interface ConfirmModalState {
   title: string;
@@ -14,7 +16,7 @@ interface WorkspaceModalsProps {
   noteModal: boolean;
   hasActivePage: boolean;
   confirmModal: ConfirmModalState | null;
-  lightbox: { src: string; caption: string } | null;
+  lightbox: { src: string; caption: string; mimeType?: string } | null;
   formName: string;
   formExtra: string;
   modalBusy: boolean;
@@ -248,12 +250,25 @@ export const WorkspaceModals: React.FC<WorkspaceModalsProps> = ({
         className="lightbox"
         role="dialog"
         aria-modal="true"
-        aria-label={lightbox.caption || "Image preview"}
+        aria-label={lightbox.caption || "Media preview"}
         onClick={onCloseLightbox}
       >
-        <img src={lightbox.src} alt={lightbox.caption} />
+        {isVideoMimeType(lightbox.mimeType) || isVideoAssetUrl(lightbox.src) ? (
+          <video
+            src={lightbox.src}
+            controls
+            autoPlay
+            loop
+            muted
+            playsInline
+            aria-label={lightbox.caption || "Video preview"}
+            onClick={(e) => e.stopPropagation()}
+          />
+        ) : (
+          <img src={lightbox.src} alt={lightbox.caption} />
+        )}
         <div className="lightbox-caption">
-          {lightbox.caption} (click anywhere or press Esc to close)
+          {lightbox.caption} (click outside or press Esc to close)
         </div>
       </div>
     )}

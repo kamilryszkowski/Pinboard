@@ -252,7 +252,9 @@ export function ensureCommentCropFile(opts: {
   width?: number | null;
   height?: number | null;
 }): { cropFilePath: string; cropBounds: CropBounds } | null {
-  if (opts.mimeType === "image/svg+xml") return null;
+  if (opts.mimeType === "image/svg+xml" || opts.mimeType.toLowerCase().startsWith("video/")) {
+    return null;
+  }
   const bounds = computePinCropBounds(opts.naturalWidth, opts.naturalHeight, {
     x: opts.x,
     y: opts.y,

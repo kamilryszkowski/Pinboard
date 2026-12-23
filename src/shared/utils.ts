@@ -43,3 +43,55 @@ export function buildPagePath(projectSlug: string, pagePath?: string | null): st
     .join("/");
   return encodedSegments ? `${base}/${encodedSegments}` : base;
 }
+
+export function isVideoMimeType(mimeType?: string | null): boolean {
+  if (!mimeType) return false;
+  const clean = mimeType.split(";")[0].trim().toLowerCase();
+  return clean === "video/mp4" || clean === "video/webm" || clean.startsWith("video/");
+}
+
+export function parseByteRange(
+  rangeHeader: string,
+  totalSize: number
+): { kind: "ok"; start: number; end: number } | { kind: "unsatisfiable" } {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match || totalSize <= 0) {
+    return { kind: "unsatisfiable" };
+  }
+  const [, startStr, endStr] = match;
+  if (startStr === "" && endStr === "") {
+    return { kind: "unsatisfiable" };
+  }
+
+  if (startStr === "") {
+    const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+      return { kind: "unsatisfiable" };
+    }
+    return {
+      kind: "ok",
+      start: Math.max(0, totalSize - suffix),
+      end: totalSize - 1,
+    };
+  }
+
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+    return { kind: "unsatisfiable" };
+  }
+
+  if (endStr === "") {
+    return { kind: "ok", start, end: totalSize - 1 };
+  }
+
+  const parsedEnd = Number(endStr);
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+    return { kind: "unsatisfiable" };
+  }
+
+  return {
+    kind: "ok",
+    start,
+    end: Math.min(parsedEnd, totalSize - 1),
+  };
+}
