@@ -1267,8 +1267,9 @@ select {
   flex-shrink: 0;
 }
 
-.round-dispatch-btn:hover:not(:disabled) {
+.btn.round-dispatch-btn:hover:not(:disabled) {
   background: #1d4ed8;
+  color: #ffffff;
   border-color: #1d4ed8;
 }
 
@@ -1890,10 +1891,10 @@ select {
   border-color: var(--accent-border);
 }
 
-.agent-prompt-btn:hover {
-  background: var(--accent);
+.btn.agent-prompt-btn:hover:not(:disabled) {
+  background: #2563eb;
   color: #ffffff;
-  border-color: var(--accent);
+  border-color: #2563eb;
 }
 
 /* Modals & Lightbox */
