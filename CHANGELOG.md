@@ -2,6 +2,11 @@
 
 All notable changes to Pinboard are documented in this file.
 
+## Unreleased
+
+- **Frozen revision rounds & live agent watcher (`pinboard comments watch`):** Zero-window-switching feedback loop for harnesses that wake on background command exit (Claude Code, Antigravity). Clicking the floating bottom-right **Send N comments** pill freezes open comments into a round ID (`rnd_...`), atomically wakes one listening watcher with coordinates + auto-cropped PNGs, shows a live **working…** indicator with **Send N more** follow-up queueing (`pendingRounds` surfaced on `upload`/`reply`/`resolve`), and transitions into **Revision ready · Refresh** when the new revision arrives.
+- **Comments panel polish:** Simplified filter pills to **Open** / **All** (no line wrapping) and fixed **Copy fix prompt** hover contrast specificity.
+
 ## 0.1.0 — Initial Open-Source Release
 
 ### Highlights

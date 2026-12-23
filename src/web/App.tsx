@@ -1300,6 +1300,7 @@ export const App: React.FC = () => {
                 items={pageDetail.items}
                 comments={pageDetail.comments}
                 watchers={pageDetail.watchers}
+                rounds={pageDetail.rounds}
                 unsubmittedOpenCount={(() => {
                   const activeFrozen = new Set(
                     pageDetail.rounds
@@ -1311,6 +1312,7 @@ export const App: React.FC = () => {
                   ).length;
                 })()}
                 hasPendingAiUpdate={Boolean(pendingAiUpdate?.isCurrentPage)}
+                refreshingUpdate={refreshingUpdate}
                 submittingRound={submittingRound}
                 onSubmitRound={async () => {
                   const targetPageId = pageDetail.page.id;
@@ -1323,19 +1325,31 @@ export const App: React.FC = () => {
                   }
                   setSubmittingRound(true);
                   try {
-                    const { round } = await api.submitRound(targetPageId);
+                    await api.submitRound(targetPageId);
                     await refreshCommentsIfPending(targetPageId);
-                    toast(
-                      `Sent ${round.commentIds.length} ${
-                        round.commentIds.length === 1 ? "pin" : "pins"
-                      } to agent`
-                    );
                   } catch (err) {
                     toast(err instanceof Error ? err.message : "Failed to send comments to agent");
                   } finally {
                     setSubmittingRound(false);
                   }
                 }}
+                onCancelActiveRounds={async () => {
+                  const targetPageId = pageDetail.page.id;
+                  if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
+                  const active = pageDetail.rounds.filter(
+                    (r) => r.status === "submitted" || r.status === "claimed"
+                  );
+                  if (active.length === 0) return;
+                  try {
+                    await Promise.all(active.map((r) => api.cancelRound(r.id)));
+                    await refreshCommentsIfPending(targetPageId);
+                    toast("Cancelled active revision round");
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to cancel revision round");
+                  }
+                }}
+                onApplyPendingAiUpdate={() => void handleApplyPendingAiUpdate()}
+                onDismissPendingAiUpdate={clearPendingAiUpdate}
                 tool={tool}
                 hidePins={hidePins}
                 showResolvedPins={showResolvedPins}

@@ -8,12 +8,25 @@ import {
   useRef,
   useState,
 } from "react";
-import { ChevronDown, Maximize2, Minus, Plus, Scan, Send, Trash2, Upload } from "lucide-react";
+import {
+  ChevronDown,
+  Loader2,
+  Maximize2,
+  Minus,
+  Plus,
+  RefreshCw,
+  Scan,
+  Send,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import type {
   CanvasItem,
   CommentThread,
   ItemRevision,
   PageWatcherInfo,
+  RevisionRound,
   Section,
 } from "../../shared/types.js";
 import {
@@ -83,18 +96,26 @@ interface InfiniteCanvasProps {
   onOpenLightbox: (src: string, caption: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
   watchers?: PageWatcherInfo[];
+  rounds?: RevisionRound[];
   unsubmittedOpenCount?: number;
   hasPendingAiUpdate?: boolean;
+  refreshingUpdate?: boolean;
   submittingRound?: boolean;
   onSubmitRound?: () => void;
+  onCancelActiveRounds?: () => void;
+  onApplyPendingAiUpdate?: () => void;
+  onDismissPendingAiUpdate?: () => void;
+}
+
+function stripAiActorWrapper(raw?: string | null): string {
+  const cleaned = raw?.trim() || "Agent";
+  const match = /^AI\s*\(([^)]+)\)$/i.exec(cleaned);
+  return match ? match[1].trim() : cleaned;
 }
 
 function formatWatcherShort(watchers: PageWatcherInfo[]): string {
-  if (watchers.length > 1) return `${watchers.length} agents listening`;
-  const raw = watchers[0]?.actor?.trim() || "Agent";
-  const match = /^AI\s*\(([^)]+)\)$/i.exec(raw);
-  const name = match ? match[1].trim() : raw;
-  return `${name} listening`;
+  if (watchers.length > 1) return `${watchers.length} agents`;
+  return stripAiActorWrapper(watchers[0]?.actor);
 }
 
 /**
@@ -165,10 +186,15 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onOpenLightbox,
       onAnchorChange,
       watchers = [],
+      rounds = [],
       unsubmittedOpenCount = 0,
       hasPendingAiUpdate = false,
+      refreshingUpdate = false,
       submittingRound = false,
       onSubmitRound,
+      onCancelActiveRounds,
+      onApplyPendingAiUpdate,
+      onDismissPendingAiUpdate,
     },
     ref
   ) => {
@@ -1734,59 +1760,179 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           </button>
         </div>
 
-        {/* Bottom-right HUD: floating Send-to-agent pill (left of navigator) + Minimap */}
-        {((watchers.length > 0 && unsubmittedOpenCount > 0 && !hasPendingAiUpdate && onSubmitRound) ||
-          items.length > 0 ||
-          sections.length > 0) && (
-          <div className="canvas-bottom-right">
-            {watchers.length > 0 &&
-              unsubmittedOpenCount > 0 &&
-              !hasPendingAiUpdate &&
-              onSubmitRound && (
-                <div
-                  className="round-dispatch-pill"
-                  role="status"
-                  aria-live="polite"
-                  onPointerDown={(e) => e.stopPropagation()}
+        {/* Bottom-right HUD: floating agent loop pill (left of navigator) + Minimap */}
+        {(() => {
+          const claimedRounds = rounds.filter((r) => r.status === "claimed");
+          const submittedRounds = rounds.filter((r) => r.status === "submitted");
+          const queuedCount = submittedRounds.reduce((sum, r) => sum + r.commentIds.length, 0);
+          const hasMinimap = items.length > 0 || sections.length > 0;
+
+          let hudPill: React.ReactNode = null;
+          if (hasPendingAiUpdate && onApplyPendingAiUpdate) {
+            hudPill = (
+              <div
+                className="round-dispatch-pill update-ready"
+                role="status"
+                aria-live="polite"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <span className="round-ready-dot" aria-hidden="true" />
+                <span className="round-dispatch-label">Revision ready</span>
+                <button
+                  type="button"
+                  className="btn round-dispatch-btn"
+                  disabled={refreshingUpdate}
+                  onClick={onApplyPendingAiUpdate}
                 >
-                  <span className="watcher-dot" aria-hidden="true" />
-                  <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
+                  <RefreshCw size={13} />
+                  <span>Refresh</span>
+                </button>
+                {onDismissPendingAiUpdate && (
+                  <button
+                    type="button"
+                    className="round-pill-dismiss"
+                    title="Dismiss"
+                    aria-label="Dismiss update notification"
+                    onClick={onDismissPendingAiUpdate}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            );
+          } else if (claimedRounds.length > 0) {
+            const agentName = stripAiActorWrapper(claimedRounds[0]?.claimedBy);
+            hudPill = (
+              <div
+                className="round-dispatch-pill working"
+                role="status"
+                aria-live="polite"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <Loader2 size={14} className="round-working-spinner" aria-hidden="true" />
+                <span className="round-dispatch-label">
+                  {unsubmittedOpenCount > 0
+                    ? "Working…"
+                    : `${agentName} working…${queuedCount > 0 ? ` · +${queuedCount}` : ""}`}
+                </span>
+                {unsubmittedOpenCount > 0 && onSubmitRound && (
                   <button
                     type="button"
                     className="btn round-dispatch-btn"
                     disabled={submittingRound}
-                    title={`Freeze ${unsubmittedOpenCount} open ${
+                    title={`Queue ${unsubmittedOpenCount} additional ${
                       unsubmittedOpenCount === 1 ? "comment" : "comments"
-                    } and wake the listening agent`}
+                    } for the agent's next revision`}
                     onClick={onSubmitRound}
                   >
-                    <Send size={13} />
-                    <span>
-                      {submittingRound
-                        ? "Sending…"
-                        : `Send ${unsubmittedOpenCount} ${
-                            unsubmittedOpenCount === 1 ? "pin" : "pins"
-                          }`}
-                    </span>
+                    <Send size={12} />
+                    <span>{submittingRound ? "Sending…" : `Send ${unsubmittedOpenCount} more`}</span>
                   </button>
-                </div>
-              )}
+                )}
+                {onCancelActiveRounds && (
+                  <button
+                    type="button"
+                    className="round-pill-dismiss"
+                    title="Cancel active round (if agent stopped)"
+                    aria-label="Cancel active revision round"
+                    onClick={onCancelActiveRounds}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            );
+          } else if (submittedRounds.length > 0) {
+            hudPill = (
+              <div
+                className="round-dispatch-pill queued"
+                role="status"
+                aria-live="polite"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <span className="round-queued-dot" aria-hidden="true" />
+                <span className="round-dispatch-label">
+                  {queuedCount} {queuedCount === 1 ? "comment" : "comments"} queued
+                </span>
+                {unsubmittedOpenCount > 0 && onSubmitRound && (
+                  <button
+                    type="button"
+                    className="btn round-dispatch-btn"
+                    disabled={submittingRound}
+                    title={`Queue ${unsubmittedOpenCount} additional ${
+                      unsubmittedOpenCount === 1 ? "comment" : "comments"
+                    }`}
+                    onClick={onSubmitRound}
+                  >
+                    <Send size={12} />
+                    <span>{submittingRound ? "Sending…" : `Send ${unsubmittedOpenCount} more`}</span>
+                  </button>
+                )}
+                {onCancelActiveRounds && (
+                  <button
+                    type="button"
+                    className="round-pill-dismiss"
+                    title="Cancel queued round"
+                    aria-label="Cancel queued revision round"
+                    onClick={onCancelActiveRounds}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            );
+          } else if (watchers.length > 0 && unsubmittedOpenCount > 0 && onSubmitRound) {
+            hudPill = (
+              <div
+                className="round-dispatch-pill"
+                role="status"
+                aria-live="polite"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <span className="watcher-dot" aria-hidden="true" />
+                <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
+                <button
+                  type="button"
+                  className="btn round-dispatch-btn"
+                  disabled={submittingRound}
+                  title={`Freeze ${unsubmittedOpenCount} open ${
+                    unsubmittedOpenCount === 1 ? "comment" : "comments"
+                  } and wake the listening agent`}
+                  onClick={onSubmitRound}
+                >
+                  <Send size={13} />
+                  <span>
+                    {submittingRound
+                      ? "Sending…"
+                      : `Send ${unsubmittedOpenCount} ${
+                          unsubmittedOpenCount === 1 ? "comment" : "comments"
+                        }`}
+                  </span>
+                </button>
+              </div>
+            );
+          }
 
-            {(items.length > 0 || sections.length > 0) && (
-              <CanvasMinimap
-                bounds={boardBounds}
-                sections={sections}
-                items={items}
-                comments={comments}
-                displayLayout={displayLayout}
-                cam={cam}
-                stageSize={stageSize}
-                getCommentWorldPos={getCommentWorldPos}
-                onPanToWorldPoint={panCameraToWorldPoint}
-              />
-            )}
-          </div>
-        )}
+          if (!hudPill && !hasMinimap) return null;
+          return (
+            <div className="canvas-bottom-right">
+              {hudPill}
+              {hasMinimap && (
+                <CanvasMinimap
+                  bounds={boardBounds}
+                  sections={sections}
+                  items={items}
+                  comments={comments}
+                  displayLayout={displayLayout}
+                  cam={cam}
+                  stageSize={stageSize}
+                  getCommentWorldPos={getCommentWorldPos}
+                  onPanToWorldPoint={panCameraToWorldPoint}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {/* Custom Right-Click Context Menu */}
         {contextMenu && (

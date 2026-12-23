@@ -1224,8 +1224,8 @@ select {
 .round-dispatch-pill {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  padding: 5px 5px 5px 12px;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
   border-radius: 12px;
   background: var(--surface-floating);
   backdrop-filter: blur(12px);
@@ -1234,6 +1234,15 @@ select {
   box-shadow: var(--shadow-lg);
   min-width: 0;
   animation: roundPillIn 0.16s ease-out;
+}
+
+.round-dispatch-pill.update-ready {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-lg), 0 0 0 3px var(--accent-soft);
+}
+
+.round-dispatch-pill.working {
+  border-color: var(--accent-border);
 }
 
 @keyframes roundPillIn {
@@ -1247,6 +1256,56 @@ select {
   }
 }
 
+@keyframes roundSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.round-working-spinner {
+  color: var(--accent);
+  flex-shrink: 0;
+  animation: roundSpin 1s linear infinite;
+}
+
+.round-ready-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.round-queued-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #d97706;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.18);
+}
+
+.round-pill-dismiss {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+
+.round-pill-dismiss:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
 .round-dispatch-label {
   font-size: 12px;
   font-weight: 600;
@@ -1254,7 +1313,7 @@ select {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 150px;
+  max-width: 190px;
 }
 
 .round-dispatch-btn {
@@ -1603,9 +1662,11 @@ select {
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 600;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .filter-pill.active {
@@ -2045,7 +2106,7 @@ select {
 
 .toast {
   position: fixed;
-  bottom: 20px;
+  bottom: 68px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 100;
@@ -2136,6 +2197,7 @@ select {
 @media (prefers-reduced-motion: reduce) {
   .ai-update-banner,
   .round-dispatch-pill,
+  .round-working-spinner,
   .context-menu {
     animation: none;
   }

@@ -262,6 +262,33 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       [c1.id, c2.id]
     );
 
+    // While Round #1 is claimed and Round #2 is queued (submitted), agent upload & resolve surface `pendingRounds`
+    const uploadWhileQueued = runCli(
+      [
+        "upload",
+        pngPath,
+        "--project",
+        "rounds-demo",
+        "--page",
+        "checkout",
+        "--slot",
+        "hero",
+        "--revision-label",
+        "WIP",
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(uploadWhileQueued.pendingRounds?.length, 1);
+    assert.equal(uploadWhileQueued.pendingRounds[0].id, r2.id);
+
+    const resolveWhileQueued = runCli(
+      ["comments", "reply", c1.id, "--body", "Fixed in v2", "--resolve", "--json"],
+      { json: true }
+    );
+    assert.equal(resolveWhileQueued.pendingRounds?.length, 1);
+    assert.equal(resolveWhileQueued.pendingRounds[0].id, r2.id);
+
     const w2 = runCli(
       [
         "comments",
@@ -285,8 +312,7 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       [c3.id]
     );
 
-    // Resolving all comments in Round #1 auto-completes Round #1 without extra CLI call
-    runCli(["comments", "resolve", c1.id]);
+    // Resolving remaining comment in Round #1 auto-completes Round #1 without extra CLI call
     runCli(["comments", "resolve", c2.id]);
     const r1After = await (await fetch(`${baseUrl}/api/rounds/${encodeURIComponent(r1.id)}`)).json();
     assert.equal(r1After.round.status, "completed");

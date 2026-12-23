@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Check, Copy, History, MessageSquare, RotateCcw } from "lucide-react";
 import type { CanvasItem, CommentThread, HistoryEvent } from "../../shared/types.js";
 
-export type CommentFilter = "open" | "resolved" | "all";
+export type CommentFilter = "open" | "all";
 
 interface RightPanelProps {
   comments: CommentThread[];
@@ -47,8 +47,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   };
 
   const openCount = comments.filter((c) => c.status === "open").length;
-  const resolvedCount = comments.filter((c) => c.status === "resolved").length;
-  const filtered = comments.filter((c) => filter === "all" || c.status === filter);
+  const filtered = comments.filter((c) => filter === "all" || c.status === "open");
 
   return (
     <aside className="rightbar">
@@ -83,13 +82,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               onClick={() => onFilterChange("open")}
             >
               Open ({openCount})
-            </button>
-            <button
-              aria-pressed={filter === "resolved"}
-              className={`filter-pill ${filter === "resolved" ? "active" : ""}`}
-              onClick={() => onFilterChange("resolved")}
-            >
-              Resolved ({resolvedCount})
             </button>
             <button
               aria-pressed={filter === "all"}

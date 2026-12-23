@@ -619,7 +619,7 @@ async function uploadSingleFile(
     actor: string;
     actorType: ActorType;
   }
-): Promise<{ item: CanvasItem; created: boolean }> {
+): Promise<{ item: CanvasItem; created: boolean; pendingRounds?: RevisionRound[] }> {
   const abs = path.resolve(filePath);
   if (!fs.existsSync(abs)) {
     throw new Error(`File not found: ${abs}`);
@@ -627,7 +627,7 @@ async function uploadSingleFile(
   const buf = fs.readFileSync(abs);
   const dataBase64 = buf.toString("base64");
 
-  return apiRequest<{ item: CanvasItem; created: boolean }>(
+  return apiRequest<{ item: CanvasItem; created: boolean; pendingRounds?: RevisionRound[] }>(
     config,
     `/api/pages/${encodeURIComponent(pageId)}/items/upload`,
     {
@@ -654,6 +654,16 @@ async function uploadSingleFile(
       }),
     }
   );
+}
+
+function formatPendingRoundsNotice(pendingRounds?: RevisionRound[], pagePath?: string): string {
+  if (!pendingRounds || pendingRounds.length === 0) return "";
+  const total = pendingRounds.reduce((sum, r) => sum + r.commentIds.length, 0);
+  const labels = pendingRounds.map((r) => `R${r.number}`).join(", ");
+  const pageHint = pagePath ? ` --page ${pagePath}` : "";
+  return `\nQueued follow-up feedback (${labels}, ${total} ${
+    total === 1 ? "comment" : "comments"
+  }) arrived while you were working — run \`pinboard comments watch${pageHint} --json\` to claim it for the next revision.`;
 }
 
 export function parseDurationMs(raw?: string, defaultMs = 30 * 60 * 1000): number {
@@ -1102,6 +1112,7 @@ export async function main(argv: string[]): Promise<void> {
       const layout = getStr(flags, "layout") || (beforeFile ? "compare" : "column");
       const uploaded: CanvasItem[] = [];
 
+      let latestPendingRounds: RevisionRound[] = [];
       if (beforeFile) {
         // Consolidated single card: v1 = Before, v2 = After (latest) — compare side-by-side via toggle or revision!
         const afterFile = files[0];
@@ -1140,6 +1151,7 @@ export async function main(argv: string[]): Promise<void> {
           actorType,
         });
         uploaded.push(resAfter.item);
+        latestPendingRounds = resAfter.pendingRounds || [];
       } else {
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
@@ -1159,6 +1171,7 @@ export async function main(argv: string[]): Promise<void> {
             actorType,
           });
           uploaded.push(res.item);
+          latestPendingRounds = res.pendingRounds || [];
         }
       }
 
@@ -1169,10 +1182,17 @@ export async function main(argv: string[]): Promise<void> {
         page!,
         uploaded.length === 1 ? { item: uploaded[0].id } : undefined
       );
+      const pendingNotice = formatPendingRoundsNotice(latestPendingRounds, page!.path);
       output(
         asJson,
-        { project, page, url, items: uploaded },
-        `Uploaded ${uploaded.length} visual(s) to "${page!.title}".\nOpen in browser: ${url}`
+        {
+          project,
+          page,
+          url,
+          items: uploaded,
+          ...(latestPendingRounds.length > 0 ? { pendingRounds: latestPendingRounds } : {}),
+        },
+        `Uploaded ${uploaded.length} visual(s) to "${page!.title}".\nOpen in browser: ${url}${pendingNotice}`
       );
       return;
     }
@@ -1703,7 +1723,7 @@ export async function main(argv: string[]): Promise<void> {
         const { actor, actorType } = getActor(flags);
         const ctx = detectRepoContext();
         const commitSha = getStr(flags, "commit") || ctx.commitSha;
-        const res = await apiRequest<{ comment: CommentThread }>(
+        const res = await apiRequest<{ comment: CommentThread; pendingRounds?: RevisionRound[] }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}/replies`,
           {
@@ -1712,8 +1732,9 @@ export async function main(argv: string[]): Promise<void> {
           }
         );
         let finalComment = res.comment;
+        let pendingRounds = res.pendingRounds || [];
         if (getBool(flags, "resolve")) {
-          const resolved = await apiRequest<{ comment: CommentThread }>(
+          const resolved = await apiRequest<{ comment: CommentThread; pendingRounds?: RevisionRound[] }>(
             config,
             `/api/comments/${encodeURIComponent(commentId)}`,
             {
@@ -1722,13 +1743,18 @@ export async function main(argv: string[]): Promise<void> {
             }
           );
           finalComment = resolved.comment;
+          pendingRounds = resolved.pendingRounds || [];
         }
+        const pendingNotice = formatPendingRoundsNotice(pendingRounds);
         output(
           asJson,
-          { comment: finalComment },
+          {
+            comment: finalComment,
+            ...(pendingRounds.length > 0 ? { pendingRounds } : {}),
+          },
           `Replied to comment #${finalComment.number} (${finalComment.id})${
             finalComment.status === "resolved" ? " and marked resolved" : ""
-          }`
+          }${pendingNotice}`
         );
         return;
       }
@@ -1739,7 +1765,7 @@ export async function main(argv: string[]): Promise<void> {
         const { actor, actorType } = getActor(flags);
         const status = sub === "resolve" ? "resolved" : "open";
         const commitSha = status === "resolved" ? getStr(flags, "commit") || detectRepoContext().commitSha : null;
-        const res = await apiRequest<{ comment: CommentThread }>(
+        const res = await apiRequest<{ comment: CommentThread; pendingRounds?: RevisionRound[] }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}`,
           {
@@ -1747,10 +1773,15 @@ export async function main(argv: string[]): Promise<void> {
             body: JSON.stringify({ status, commitSha, actor, actorType }),
           }
         );
+        const pendingRounds = res.pendingRounds || [];
+        const pendingNotice = sub === "resolve" ? formatPendingRoundsNotice(pendingRounds) : "";
         output(
           asJson,
-          res,
-          `${sub === "resolve" ? "Resolved" : "Reopened"} comment #${res.comment.number} (${res.comment.id})`
+          {
+            comment: res.comment,
+            ...(pendingRounds.length > 0 ? { pendingRounds } : {}),
+          },
+          `${sub === "resolve" ? "Resolved" : "Reopened"} comment #${res.comment.number} (${res.comment.id})${pendingNotice}`
         );
         return;
       }

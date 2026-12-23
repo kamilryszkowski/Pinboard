@@ -134,9 +134,11 @@ If your harness wakes you when a background shell command finishes (**Claude Cod
 pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Code)" --json
 ```
 
-- While `watch` is connected and the page has open comments, Pinboard displays a floating **Send N pins** pill at the bottom of the canvas (next to the navigator). It auto-dismisses when dispatched, when the watcher disconnects, or when a new AI revision arrives.
-- When the user clicks **Send**, Pinboard freezes the current batch of open comments into a unique revision round ID (`rnd_...`), wakes **at most one** listening watcher with the frozen payload (including coordinates and `cropFilePath` close-ups), and keeps any later comments cleanly separated for the next round.
-- Check `"status"` in the JSON output: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error).
+- While `watch` is connected and the page has open comments, Pinboard displays a floating **Send N comments** pill at the bottom of the canvas (next to the navigator).
+- When the user clicks **Send**, Pinboard freezes the current batch of open comments into a unique revision round ID (`rnd_...`), wakes **at most one** listening watcher with the frozen payload (including coordinates and `cropFilePath` close-ups), and switches the pill to a live **working…** indicator.
+- If the user adds more comments while you are working and clicks **Send N more**, Pinboard queues them as the next round (`status: "submitted"`) and surfaces `pendingRounds` in the output of `pinboard upload`, `pinboard comments reply`, and `pinboard comments resolve`. Always check for `pendingRounds` (or run `pinboard comments watch --page <slug> --json` again) so follow-up comments are folded smoothly into the ongoing revision before stopping.
+- When you upload the next revision (`--slot`), the pill morphs into **Revision ready · Refresh** (alongside the top banner). Resolving all comments in the round auto-completes it.
+- Check `"status"` in the JSON output of `watch`: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error).
 - For safe retries on an already-claimed round without re-waiting, run `pinboard comments list --round <roundId> --json`.
 - If your harness does not wake on background command exit (e.g. **Codex**), skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.
 

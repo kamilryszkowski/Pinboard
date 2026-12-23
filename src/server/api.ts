@@ -808,7 +808,10 @@ async function handleRequest(
         version: result.revision.version,
       });
     }
-    sendJson(res, result.created ? 201 : 200, result);
+    const pendingRounds = db
+      .listRounds(pageId, { activeOnly: true })
+      .filter((r) => r.status === "submitted");
+    sendJson(res, result.created ? 201 : 200, { ...result, pendingRounds });
     return;
   }
 
@@ -1058,7 +1061,10 @@ async function handleRequest(
     if (method === "GET") {
       const comment = db.getComment(commentId, { includeCrops: true });
       if (!comment) throw new HttpError(404, "Comment not found");
-      sendJson(res, 200, { comment });
+      const pendingRounds = db
+        .listRounds(comment.pageId, { activeOnly: true })
+        .filter((r) => r.status === "submitted");
+      sendJson(res, 200, { comment, pendingRounds });
       return;
     }
     if (method === "PATCH") {
@@ -1089,7 +1095,10 @@ async function handleRequest(
         actorType: body.actorType || "human",
         reason: "comment",
       });
-      sendJson(res, 200, { comment });
+      const pendingRounds = db
+        .listRounds(comment.pageId, { activeOnly: true })
+        .filter((r) => r.status === "submitted");
+      sendJson(res, 200, { comment, pendingRounds });
       return;
     }
     if (method === "DELETE") {
@@ -1137,7 +1146,10 @@ async function handleRequest(
       actorType: body.authorType || "human",
       reason: "reply",
     });
-    sendJson(res, 201, result);
+    const pendingRounds = db
+      .listRounds(result.comment.pageId, { activeOnly: true })
+      .filter((r) => r.status === "submitted");
+    sendJson(res, 201, { ...result, pendingRounds });
     return;
   }
 
@@ -1159,7 +1171,10 @@ async function handleRequest(
         actorType: body.actorType || "human",
         reason: "reply",
       });
-      sendJson(res, 200, { comment });
+      const pendingRounds = db
+        .listRounds(comment.pageId, { activeOnly: true })
+        .filter((r) => r.status === "submitted");
+      sendJson(res, 200, { comment, pendingRounds });
       return;
     }
     if (method === "DELETE") {
@@ -1172,7 +1187,10 @@ async function handleRequest(
         actorType: actorType || "human",
         reason: "reply",
       });
-      sendJson(res, 200, { comment });
+      const pendingRounds = db
+        .listRounds(comment.pageId, { activeOnly: true })
+        .filter((r) => r.status === "submitted");
+      sendJson(res, 200, { comment, pendingRounds });
       return;
     }
   }
