@@ -774,8 +774,14 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
     };
 
     let claimMode = "deliver"; // "deliver" | "empty"
+    let closeSseDuringClaim = false;
+    let stallRoundsList = false;
+    let stubClaimedRounds = [];
+    let claimDelayMs = 220;
     let claimCount = 0;
+    let onClaimReceived = null;
     let sseStreamRes = null;
+    const stalledResponses = [];
 
     const stubServer = http.createServer((req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -811,9 +817,15 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       }
       if (req.method === "POST" && url.pathname === `/api/pages/${page.id}/rounds/claim`) {
         claimCount += 1;
-        // Delay longer than the CLI's --timeout (80ms) so the timer fires while claiming === true
-        if (claimMode === "empty" && sseStreamRes && !sseStreamRes.writableEnded) {
-          // Emit another round:submitted event mid-claim to verify no second claim starts after timeout
+        onClaimReceived?.();
+        if (closeSseDuringClaim && sseStreamRes && !sseStreamRes.writableEnded) {
+          setTimeout(() => {
+            if (sseStreamRes && !sseStreamRes.writableEnded) {
+              sseStreamRes.end();
+            }
+          }, 25);
+        } else if (claimMode === "empty" && sseStreamRes && !sseStreamRes.writableEnded) {
+          // Emit another round:submitted event mid-claim to verify no second claim starts after timeout/interrupt
           setTimeout(() => {
             if (sseStreamRes && !sseStreamRes.writableEnded) {
               sseStreamRes.write(
@@ -833,15 +845,19 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
               project,
               page,
               round: claimMode === "deliver" ? stubRound : null,
-              claimedRounds: [],
+              claimedRounds: stubClaimedRounds,
             })
           );
-        }, 220);
+        }, claimDelayMs);
         return;
       }
       if (req.method === "GET" && url.pathname === `/api/pages/${page.id}/rounds`) {
+        if (stallRoundsList) {
+          stalledResponses.push(res);
+          return;
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ page, rounds: [], watchers: [] }));
+        res.end(JSON.stringify({ page, rounds: stubClaimedRounds, watchers: [] }));
         return;
       }
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -856,7 +872,7 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       PINBOARD_PORT: String(stubPort),
     };
 
-    const runStubWatch = (args) => {
+    const spawnStubWatch = (args) => {
       const child = spawn(process.execPath, [cliPath, ...args], {
         cwd: tmpDir,
         env: stubEnv,
@@ -872,14 +888,21 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       child.stderr.on("data", (d) => {
         stderr += d;
       });
-      return new Promise((resolve) => {
+      const done = new Promise((resolve) => {
         child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
       });
+      return { child, done };
     };
+
+    const runStubWatch = (args) => spawnStubWatch(args).done;
 
     try {
       // 1. Timeout fires while claim is in flight, server claims & returns round -> CLI MUST deliver it (exit 0)
       claimMode = "deliver";
+      closeSseDuringClaim = false;
+      stallRoundsList = false;
+      stubClaimedRounds = [];
+      claimDelayMs = 220;
       claimCount = 0;
       const delivered = await runStubWatch([
         "comments",
@@ -920,8 +943,143 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       const timedOutJson = JSON.parse(timedOut.stdout);
       assert.equal(timedOutJson.status, "timeout");
       assert.equal(claimCount, 1, "Should not start another claim request after timeout elapsed");
+
+      // 3. SSE closes mid-claim while claim succeeds -> CLI delivers the round instead of failing
+      claimMode = "deliver";
+      closeSseDuringClaim = true;
+      claimDelayMs = 150;
+      claimCount = 0;
+      const sseDropDelivered = await runStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "2s",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      assert.equal(sseDropDelivered.code, 0, `Expected exit 0, got ${JSON.stringify(sseDropDelivered)}`);
+      assert.equal(JSON.parse(sseDropDelivered.stdout).round.id, stubRound.id);
+
+      // 4. SSE closes mid-claim and claim returns empty before timeout -> CLI surfaces deferred connection error (exit 1)
+      claimMode = "empty";
+      closeSseDuringClaim = true;
+      claimDelayMs = 150;
+      claimCount = 0;
+      const sseDropError = await runStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "2s",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      assert.equal(sseDropError.code, 1, `Expected exit 1, got ${JSON.stringify(sseDropError)}`);
+      assert.match(sseDropError.stderr, /Lost connection to Pinboard server/);
+
+      // 5. SIGTERM arrives mid-claim while claim succeeds -> CLI delivers the round (exit 0) instead of stranding it
+      claimMode = "deliver";
+      closeSseDuringClaim = false;
+      claimDelayMs = 200;
+      claimCount = 0;
+      const sigDeliver = spawnStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "2s",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      onClaimReceived = () => {
+        onClaimReceived = null;
+        setTimeout(() => sigDeliver.child.kill("SIGTERM"), 30);
+      };
+      const sigDeliverRes = await sigDeliver.done;
+      assert.equal(sigDeliverRes.code, 0, `Expected exit 0, got ${JSON.stringify(sigDeliverRes)}`);
+      assert.equal(JSON.parse(sigDeliverRes.stdout).round.id, stubRound.id);
+
+      // 6. SIGTERM arrives mid-claim and claim returns null -> CLI exits 143 without starting a 2nd claim
+      claimMode = "empty";
+      closeSseDuringClaim = false;
+      claimDelayMs = 200;
+      claimCount = 0;
+      const sigEmpty = spawnStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "2s",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      onClaimReceived = () => {
+        onClaimReceived = null;
+        setTimeout(() => sigEmpty.child.kill("SIGTERM"), 30);
+      };
+      const sigEmptyRes = await sigEmpty.done;
+      assert.equal(sigEmptyRes.code, 143, `Expected exit 143, got ${JSON.stringify(sigEmptyRes)}`);
+      assert.equal(claimCount, 1, "Should not start another claim request after SIGTERM");
+
+      // 7. Stalled GET /rounds?activeOnly=1 on timeout -> bounded refresh aborts promptly and falls back to cached claimedRounds
+      claimMode = "empty";
+      closeSseDuringClaim = false;
+      stallRoundsList = true;
+      claimDelayMs = 10;
+      stubClaimedRounds = [
+        {
+          ...stubRound,
+          id: "rnd_cached_claimed",
+          claimedBy: "AI (Previous)",
+          comments: undefined,
+        },
+      ];
+      const stallStart = Date.now();
+      const stalledRes = await runStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "100ms",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      const stallElapsed = Date.now() - stallStart;
+      assert.equal(stalledRes.code, 124, `Expected exit 124, got ${JSON.stringify(stalledRes)}`);
+      assert.ok(stallElapsed < 2500, `Expected prompt bounded timeout exit, took ${stallElapsed}ms`);
+      const stalledJson = JSON.parse(stalledRes.stdout);
+      assert.equal(stalledJson.status, "timeout");
+      assert.deepEqual(
+        stalledJson.claimedRounds?.map((r) => r.id),
+        ["rnd_cached_claimed"]
+      );
     } finally {
+      onClaimReceived = null;
       if (sseStreamRes && !sseStreamRes.writableEnded) sseStreamRes.end();
+      for (const r of stalledResponses) {
+        if (!r.writableEnded) r.destroy();
+      }
       await new Promise((resolve) => {
         stubServer.close(() => resolve());
         stubServer.closeAllConnections?.();

@@ -684,8 +684,34 @@ function formatClaimedRoundsNotice(
     return `  - #${r.number} (${r.id}) — ${cCount} ${cCount === 1 ? "comment" : "comments"} · ${who}${when}`;
   });
   const target = count === 1 ? claimedRounds[0].id : "<roundId>";
-  const hint = `Inspect with \`pinboard comments list --round ${target}\`, or release with \`pinboard rounds cancel ${target}\` (or click × on the canvas pill).`;
+  const hint = `Inspect with \`pinboard comments list --round ${target}\`, or if abandoned, release with \`pinboard rounds cancel ${target}\`.`;
   return `${header}\n${items.join("\n")}\n${hint}`;
+}
+
+async function fetchClaimedRoundsBestEffort(
+  config: PinboardConfig,
+  pageId: string,
+  fallback: RevisionRound[],
+  timeoutMs = 500
+): Promise<RevisionRound[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      `${getBaseUrl(config)}/api/pages/${encodeURIComponent(pageId)}/rounds?activeOnly=1`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as { rounds?: RevisionRound[] };
+    if (!Array.isArray(data.rounds)) return fallback;
+    return data.rounds
+      .filter((r) => r.status === "claimed")
+      .sort((a, b) => a.number - b.number);
+  } catch {
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function parseDurationMs(raw?: string, defaultMs = 30 * 60 * 1000): number {
@@ -728,16 +754,22 @@ async function watchPageForRound(
     let claiming = false;
     let claimAgain = false;
     let timedOut = false;
+    let interruptedSignal: NodeJS.Signals | null = null;
     let pendingStreamError: Error | null = null;
     let noticedClaimedKey = "";
     let latestClaimedRounds: RevisionRound[] = [];
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let interruptTimer: ReturnType<typeof setTimeout> | null = null;
     let req: http.ClientRequest | null = null;
 
     const cleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (interruptTimer) {
+        clearTimeout(interruptTimer);
+        interruptTimer = null;
       }
       process.off("SIGINT", onSigInt);
       process.off("SIGTERM", onSigTerm);
@@ -769,8 +801,20 @@ async function watchPageForRound(
       fail(err);
     };
 
-    const onSigInt = () => finish({ status: "interrupted", signal: "SIGINT" });
-    const onSigTerm = () => finish({ status: "interrupted", signal: "SIGTERM" });
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (settled) return;
+      if (!claiming || interruptedSignal) {
+        finish({ status: "interrupted", signal });
+        return;
+      }
+      interruptedSignal = signal;
+      interruptTimer = setTimeout(() => {
+        interruptTimer = null;
+        finish({ status: "interrupted", signal });
+      }, 2000);
+    };
+    const onSigInt = () => onSignal("SIGINT");
+    const onSigTerm = () => onSignal("SIGTERM");
     process.on("SIGINT", onSigInt);
     process.on("SIGTERM", onSigTerm);
 
@@ -785,7 +829,7 @@ async function watchPageForRound(
     }
 
     const tryClaim = async () => {
-      if (settled || timedOut) return;
+      if (settled || timedOut || interruptedSignal) return;
       if (claiming) {
         claimAgain = true;
         return;
@@ -811,21 +855,23 @@ async function watchPageForRound(
             finish({ status: "round", round: res.round, claimedRounds: latestClaimedRounds });
             return;
           }
-          if (!timedOut && latestClaimedRounds.length > 0 && opts?.onClaimedRounds) {
+          if (!timedOut && !interruptedSignal && latestClaimedRounds.length > 0 && opts?.onClaimedRounds) {
             const key = latestClaimedRounds.map((r) => r.id).join(",");
             if (key !== noticedClaimedKey) {
               noticedClaimedKey = key;
               opts.onClaimedRounds(latestClaimedRounds);
             }
           }
-        } while (claimAgain && !settled && !timedOut);
+        } while (claimAgain && !settled && !timedOut && !interruptedSignal);
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
       } finally {
         claiming = false;
       }
       if (!settled) {
-        if (timedOut) {
+        if (interruptedSignal) {
+          finish({ status: "interrupted", signal: interruptedSignal });
+        } else if (timedOut) {
           finish({ status: "timeout", claimedRounds: latestClaimedRounds });
         } else if (pendingStreamError) {
           fail(pendingStreamError);
@@ -1465,18 +1511,11 @@ export async function main(argv: string[]): Promise<void> {
         }
 
         if (outcome.status === "timeout") {
-          let claimedRounds = outcome.claimedRounds;
-          try {
-            const res = await apiRequest<{ rounds: RevisionRound[] }>(
-              config,
-              `/api/pages/${encodeURIComponent(page!.id)}/rounds?activeOnly=1`
-            );
-            claimedRounds = res.rounds
-              .filter((r) => r.status === "claimed")
-              .sort((a, b) => a.number - b.number);
-          } catch {
-            // fall back to last known claimed rounds from the watch session
-          }
+          const claimedRounds = await fetchClaimedRoundsBestEffort(
+            config,
+            page!.id,
+            outcome.claimedRounds
+          );
           const claimedNotice = formatClaimedRoundsNotice(claimedRounds);
           const timeoutLines = [
             `Timed out waiting for a revision round on ${project.name} / ${page!.title} (${url}).`,
