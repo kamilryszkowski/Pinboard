@@ -134,8 +134,8 @@ If your harness wakes you when a background shell command finishes (**Claude Cod
 pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Code)" --json
 ```
 
-- While `watch` is connected, Pinboard's Comments panel shows **Agent listening** and switches the primary action to **Send to agent (N)**.
-- When the user clicks **Send to agent**, Pinboard freezes the current batch of open comments into a unique revision round ID (`rnd_...`), wakes **at most one** listening watcher with the frozen payload (including coordinates and `cropFilePath` close-ups), and keeps any later comments cleanly separated for the next round.
+- While `watch` is connected and the page has open comments, Pinboard displays a floating **Send N pins** pill at the bottom of the canvas (next to the navigator). It auto-dismisses when dispatched, when the watcher disconnects, or when a new AI revision arrives.
+- When the user clicks **Send**, Pinboard freezes the current batch of open comments into a unique revision round ID (`rnd_...`), wakes **at most one** listening watcher with the frozen payload (including coordinates and `cropFilePath` close-ups), and keeps any later comments cleanly separated for the next round.
 - Check `"status"` in the JSON output: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error).
 - For safe retries on an already-claimed round without re-waiting, run `pinboard comments list --round <roundId> --json`.
 - If your harness does not wake on background command exit (e.g. **Codex**), skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.

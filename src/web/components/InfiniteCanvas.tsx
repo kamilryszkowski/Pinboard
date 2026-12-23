@@ -8,8 +8,14 @@ import {
   useRef,
   useState,
 } from "react";
-import { ChevronDown, Maximize2, Minus, Plus, Scan, Trash2, Upload } from "lucide-react";
-import type { CanvasItem, CommentThread, ItemRevision, Section } from "../../shared/types.js";
+import { ChevronDown, Maximize2, Minus, Plus, Scan, Send, Trash2, Upload } from "lucide-react";
+import type {
+  CanvasItem,
+  CommentThread,
+  ItemRevision,
+  PageWatcherInfo,
+  Section,
+} from "../../shared/types.js";
 import {
   CARD_HEADER_OFFSET,
   COMPARE_GAP,
@@ -76,6 +82,19 @@ interface InfiniteCanvasProps {
   onDropFiles: (files: File[], worldPos: { x: number; y: number }) => void;
   onOpenLightbox: (src: string, caption: string) => void;
   onAnchorChange: (anchor: { x: number; y: number } | null) => void;
+  watchers?: PageWatcherInfo[];
+  unsubmittedOpenCount?: number;
+  hasPendingAiUpdate?: boolean;
+  submittingRound?: boolean;
+  onSubmitRound?: () => void;
+}
+
+function formatWatcherShort(watchers: PageWatcherInfo[]): string {
+  if (watchers.length > 1) return `${watchers.length} agents listening`;
+  const raw = watchers[0]?.actor?.trim() || "Agent";
+  const match = /^AI\s*\(([^)]+)\)$/i.exec(raw);
+  const name = match ? match[1].trim() : raw;
+  return `${name} listening`;
 }
 
 /**
@@ -145,6 +164,11 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
       onDropFiles,
       onOpenLightbox,
       onAnchorChange,
+      watchers = [],
+      unsubmittedOpenCount = 0,
+      hasPendingAiUpdate = false,
+      submittingRound = false,
+      onSubmitRound,
     },
     ref
   ) => {
@@ -1710,19 +1734,58 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           </button>
         </div>
 
-        {/* Interactive Minimap */}
-        {(items.length > 0 || sections.length > 0) && (
-          <CanvasMinimap
-            bounds={boardBounds}
-            sections={sections}
-            items={items}
-            comments={comments}
-            displayLayout={displayLayout}
-            cam={cam}
-            stageSize={stageSize}
-            getCommentWorldPos={getCommentWorldPos}
-            onPanToWorldPoint={panCameraToWorldPoint}
-          />
+        {/* Bottom-right HUD: floating Send-to-agent pill (left of navigator) + Minimap */}
+        {((watchers.length > 0 && unsubmittedOpenCount > 0 && !hasPendingAiUpdate && onSubmitRound) ||
+          items.length > 0 ||
+          sections.length > 0) && (
+          <div className="canvas-bottom-right">
+            {watchers.length > 0 &&
+              unsubmittedOpenCount > 0 &&
+              !hasPendingAiUpdate &&
+              onSubmitRound && (
+                <div
+                  className="round-dispatch-pill"
+                  role="status"
+                  aria-live="polite"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <span className="watcher-dot" aria-hidden="true" />
+                  <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
+                  <button
+                    type="button"
+                    className="btn round-dispatch-btn"
+                    disabled={submittingRound}
+                    title={`Freeze ${unsubmittedOpenCount} open ${
+                      unsubmittedOpenCount === 1 ? "comment" : "comments"
+                    } and wake the listening agent`}
+                    onClick={onSubmitRound}
+                  >
+                    <Send size={13} />
+                    <span>
+                      {submittingRound
+                        ? "Sending…"
+                        : `Send ${unsubmittedOpenCount} ${
+                            unsubmittedOpenCount === 1 ? "pin" : "pins"
+                          }`}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+            {(items.length > 0 || sections.length > 0) && (
+              <CanvasMinimap
+                bounds={boardBounds}
+                sections={sections}
+                items={items}
+                comments={comments}
+                displayLayout={displayLayout}
+                cam={cam}
+                stageSize={stageSize}
+                getCommentWorldPos={getCommentWorldPos}
+                onPanToWorldPoint={panCameraToWorldPoint}
+              />
+            )}
+          </div>
         )}
 
         {/* Custom Right-Click Context Menu */}

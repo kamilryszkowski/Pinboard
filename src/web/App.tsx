@@ -1299,6 +1299,43 @@ export const App: React.FC = () => {
                 sections={pageDetail.sections}
                 items={pageDetail.items}
                 comments={pageDetail.comments}
+                watchers={pageDetail.watchers}
+                unsubmittedOpenCount={(() => {
+                  const activeFrozen = new Set(
+                    pageDetail.rounds
+                      .filter((r) => r.status === "submitted" || r.status === "claimed")
+                      .flatMap((r) => r.commentIds)
+                  );
+                  return pageDetail.comments.filter(
+                    (c) => c.status === "open" && !activeFrozen.has(c.id)
+                  ).length;
+                })()}
+                hasPendingAiUpdate={Boolean(pendingAiUpdate?.isCurrentPage)}
+                submittingRound={submittingRound}
+                onSubmitRound={async () => {
+                  const targetPageId = pageDetail.page.id;
+                  if (submittingRound || isNavigating || selectedPageIdRef.current !== targetPageId) {
+                    return;
+                  }
+                  if (draftPins.some(hasDraftContent)) {
+                    toast("Post or discard your draft comment before sending");
+                    return;
+                  }
+                  setSubmittingRound(true);
+                  try {
+                    const { round } = await api.submitRound(targetPageId);
+                    await refreshCommentsIfPending(targetPageId);
+                    toast(
+                      `Sent ${round.commentIds.length} ${
+                        round.commentIds.length === 1 ? "pin" : "pins"
+                      } to agent`
+                    );
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : "Failed to send comments to agent");
+                  } finally {
+                    setSubmittingRound(false);
+                  }
+                }}
                 tool={tool}
                 hidePins={hidePins}
                 showResolvedPins={showResolvedPins}
@@ -1595,48 +1632,9 @@ export const App: React.FC = () => {
               comments={pageDetail.comments}
               items={pageDetail.items}
               history={history}
-              rounds={pageDetail.rounds}
-              watchers={pageDetail.watchers}
-              submittingRound={submittingRound}
               activeCommentId={activeCommentId}
               filter={commentFilter}
               onFilterChange={setCommentFilter}
-              onSubmitRound={async () => {
-                const targetPageId = pageDetail.page.id;
-                if (submittingRound || isNavigating || selectedPageIdRef.current !== targetPageId) {
-                  return;
-                }
-                if (draftPins.some(hasDraftContent)) {
-                  toast("Post or discard your draft comment before sending the round");
-                  return;
-                }
-                setSubmittingRound(true);
-                try {
-                  const { round } = await api.submitRound(targetPageId);
-                  await refreshCommentsIfPending(targetPageId);
-                  const listening = pageDetail.watchers.length > 0;
-                  toast(
-                    listening
-                      ? `Sent revision round #${round.number} to agent`
-                      : `Queued revision round #${round.number} for pinboard comments watch`
-                  );
-                } catch (err) {
-                  toast(err instanceof Error ? err.message : "Failed to submit revision round");
-                } finally {
-                  setSubmittingRound(false);
-                }
-              }}
-              onCancelRound={async (roundId) => {
-                const targetPageId = pageDetail.page.id;
-                if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
-                try {
-                  const { round } = await api.cancelRound(roundId);
-                  await refreshCommentsIfPending(targetPageId);
-                  toast(`Cancelled revision round #${round.number}`);
-                } catch (err) {
-                  toast(err instanceof Error ? err.message : "Failed to cancel revision round");
-                }
-              }}
             onSelectComment={(c) => {
               dismissActiveDraft();
               if (c.itemId) {
