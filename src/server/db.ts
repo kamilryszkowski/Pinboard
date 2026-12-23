@@ -15,6 +15,8 @@ import type {
   Page,
   PageDetail,
   Project,
+  RevisionRound,
+  RevisionRoundStatus,
   Section,
   WorkspaceTree,
 } from "../shared/types.js";
@@ -206,12 +208,26 @@ export class PinboardDB {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS revision_rounds (
+        id TEXT PRIMARY KEY,
+        page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        number INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'submitted',
+        comment_ids_json TEXT NOT NULL,
+        submitted_by TEXT NOT NULL,
+        submitted_at TEXT NOT NULL,
+        claimed_by TEXT,
+        claimed_at TEXT,
+        completed_at TEXT
+      );
+
       CREATE INDEX IF NOT EXISTS idx_history_page_created ON history_events(page_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_history_project_created ON history_events(project_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_comments_page ON comments(page_id, number ASC);
       CREATE INDEX IF NOT EXISTS idx_comment_attachments_comment ON comment_attachments(comment_id, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_items_page ON items(page_id);
       CREATE INDEX IF NOT EXISTS idx_projects_repo_path ON projects(repo_path);
+      CREATE INDEX IF NOT EXISTS idx_revision_rounds_page ON revision_rounds(page_id, number DESC);
     `);
 
     // Safe additive migrations for existing databases
@@ -1460,6 +1476,7 @@ export class PinboardDB {
     if (!existing) return false;
     const page = this.getPageById(existing.pageId);
     this.db.prepare(`DELETE FROM items WHERE id = ?`).run(existing.id);
+    this.reconcileActiveRoundsForPage(existing.pageId);
     this.recordHistory({
       projectId: page?.projectId ?? null,
       pageId: existing.pageId,
@@ -1944,6 +1961,8 @@ export class PinboardDB {
       },
     });
 
+    this.reconcileActiveRoundsForPage(existing.pageId);
+
     return this.getComment(existing.id, { includeCrops: true });
   }
 
@@ -1952,6 +1971,7 @@ export class PinboardDB {
     if (!existing) return false;
     const page = this.getPageById(existing.pageId);
     this.db.prepare(`DELETE FROM comments WHERE id = ?`).run(existing.id);
+    this.reconcileActiveRoundsForPage(existing.pageId);
 
     this.recordHistory({
       projectId: page?.projectId ?? null,
@@ -2095,6 +2115,348 @@ export class PinboardDB {
     return this.getComment(comment.id);
   }
 
+  // ---------- Revision Rounds ----------
+
+  private mapRound(row: Record<string, unknown>, comments?: CommentThread[]): RevisionRound {
+    let commentIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.comment_ids_json || "[]"));
+      if (Array.isArray(parsed)) {
+        commentIds = parsed.map((id) => String(id));
+      }
+    } catch {
+      commentIds = [];
+    }
+    const round: RevisionRound = {
+      id: String(row.id),
+      pageId: String(row.page_id),
+      number: Number(row.number),
+      status: String(row.status) as RevisionRoundStatus,
+      commentIds,
+      submittedBy: String(row.submitted_by),
+      submittedAt: String(row.submitted_at),
+      claimedBy: row.claimed_by ? String(row.claimed_by) : null,
+      claimedAt: row.claimed_at ? String(row.claimed_at) : null,
+      completedAt: row.completed_at ? String(row.completed_at) : null,
+    };
+    if (comments !== undefined) {
+      round.comments = comments;
+    }
+    return round;
+  }
+
+  private resolveFrozenComments(
+    pageId: string,
+    commentIds: string[],
+    opts?: { includeCrops?: boolean }
+  ): CommentThread[] {
+    if (commentIds.length === 0) return [];
+    const all = this.listComments(pageId, { status: "all", includeCrops: opts?.includeCrops });
+    const byId = new Map(all.map((c) => [c.id, c]));
+    const resolved: CommentThread[] = [];
+    for (const cid of commentIds) {
+      const hit = byId.get(cid);
+      if (hit) resolved.push(hit);
+    }
+    return resolved;
+  }
+
+  listRounds(
+    pageId: string,
+    opts?: { includeComments?: boolean; includeCrops?: boolean; activeOnly?: boolean }
+  ): RevisionRound[] {
+    let sql = `SELECT * FROM revision_rounds WHERE page_id = ?`;
+    if (opts?.activeOnly) {
+      sql += ` AND status IN ('submitted', 'claimed')`;
+    }
+    sql += ` ORDER BY number DESC`;
+    const rows = this.db.prepare(sql).all(pageId) as Record<string, unknown>[];
+    if (!rows.length) return [];
+
+    let commentMap: Map<string, CommentThread> | null = null;
+    if (opts?.includeComments) {
+      const all = this.listComments(pageId, { status: "all", includeCrops: opts?.includeCrops });
+      commentMap = new Map(all.map((c) => [c.id, c]));
+    }
+
+    return rows.map((row) => {
+      const base = this.mapRound(row);
+      if (!commentMap) return base;
+      const resolved = base.commentIds
+        .map((id) => commentMap!.get(id))
+        .filter((c): c is CommentThread => Boolean(c));
+      return { ...base, comments: resolved };
+    });
+  }
+
+  getRound(
+    roundId: string,
+    opts?: { includeComments?: boolean; includeCrops?: boolean }
+  ): RevisionRound | null {
+    const row = this.db.prepare(`SELECT * FROM revision_rounds WHERE id = ?`).get(roundId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const base = this.mapRound(row);
+    if (!opts?.includeComments) return base;
+    return {
+      ...base,
+      comments: this.resolveFrozenComments(base.pageId, base.commentIds, {
+        includeCrops: opts.includeCrops,
+      }),
+    };
+  }
+
+  reconcileActiveRoundsForPage(pageId: string): boolean {
+    const activeRows = this.db
+      .prepare(
+        `SELECT * FROM revision_rounds
+         WHERE page_id = ? AND status IN ('submitted', 'claimed')`
+      )
+      .all(pageId) as Record<string, unknown>[];
+    if (!activeRows.length) return false;
+
+    const openRows = this.db
+      .prepare(`SELECT id FROM comments WHERE page_id = ? AND status = 'open'`)
+      .all(pageId) as Array<{ id: string }>;
+    const openIds = new Set(openRows.map((r) => String(r.id)));
+
+    const ts = nowIso();
+    let changed = false;
+    for (const row of activeRows) {
+      const round = this.mapRound(row);
+      const hasRemainingOpen = round.commentIds.some((id) => openIds.has(id));
+      if (!hasRemainingOpen) {
+        this.db
+          .prepare(
+            `UPDATE revision_rounds
+             SET status = 'completed', completed_at = COALESCE(completed_at, ?)
+             WHERE id = ? AND status IN ('submitted', 'claimed')`
+          )
+          .run(ts, round.id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  createRound(
+    pageId: string,
+    opts?: { commentIds?: string[]; actor?: string; actorType?: ActorType }
+  ): RevisionRound {
+    const page = this.getPageById(pageId);
+    if (!page) throw new Error(`Page not found: ${pageId}`);
+
+    const actor = opts?.actor || "You";
+    const actorType: ActorType = opts?.actorType || "human";
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.reconcileActiveRoundsForPage(pageId);
+
+      const openRows = this.db
+        .prepare(`SELECT id FROM comments WHERE page_id = ? AND status = 'open' ORDER BY number ASC`)
+        .all(pageId) as Array<{ id: string }>;
+      const openIdList = openRows.map((r) => String(r.id));
+      const openIdSet = new Set(openIdList);
+
+      const activeRounds = this.db
+        .prepare(
+          `SELECT comment_ids_json FROM revision_rounds
+           WHERE page_id = ? AND status IN ('submitted', 'claimed')`
+        )
+        .all(pageId) as Array<{ comment_ids_json: string }>;
+      const alreadyFrozen = new Set<string>();
+      for (const r of activeRounds) {
+        try {
+          const parsed = JSON.parse(String(r.comment_ids_json || "[]"));
+          if (Array.isArray(parsed)) {
+            for (const id of parsed) alreadyFrozen.add(String(id));
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      let frozenIds: string[];
+      if (opts?.commentIds && opts.commentIds.length > 0) {
+        const deduped = Array.from(new Set(opts.commentIds.map((id) => String(id))));
+        const invalid = deduped.filter((id) => !openIdSet.has(id));
+        if (invalid.length > 0) {
+          throw new Error(`Comments are not open on this page: ${invalid.join(", ")}`);
+        }
+        frozenIds = deduped;
+      } else {
+        frozenIds = openIdList.filter((id) => !alreadyFrozen.has(id));
+      }
+
+      if (frozenIds.length === 0) {
+        throw new Error(
+          openIdList.length > 0
+            ? "All open comments on this page are already in an active revision round"
+            : "No open comments on this page to submit"
+        );
+      }
+
+      const maxRow = this.db
+        .prepare(`SELECT COALESCE(MAX(number), 0) AS m FROM revision_rounds WHERE page_id = ?`)
+        .get(pageId) as { m: number };
+      const number = Number(maxRow?.m ?? 0) + 1;
+      const id = makeId("rnd");
+      const ts = nowIso();
+
+      this.db
+        .prepare(
+          `INSERT INTO revision_rounds
+           (id, page_id, number, status, comment_ids_json, submitted_by, submitted_at)
+           VALUES (?, ?, ?, 'submitted', ?, ?, ?)`
+        )
+        .run(id, pageId, number, JSON.stringify(frozenIds), actor, ts);
+
+      this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, pageId);
+      this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+      this.recordHistory({
+        projectId: page.projectId,
+        pageId,
+        entityType: "round",
+        entityId: id,
+        action: "submitted",
+        actor,
+        actorType,
+        summary: `Submitted revision round #${number} (${frozenIds.length} ${
+          frozenIds.length === 1 ? "comment" : "comments"
+        })`,
+        payload: { number, commentIds: frozenIds },
+      });
+
+      this.db.exec("COMMIT");
+      return this.getRound(id, { includeComments: true })!;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  claimNextPendingRound(
+    pageId: string,
+    opts?: { actor?: string; includeCrops?: boolean }
+  ): RevisionRound | null {
+    const actor = opts?.actor || "AI Agent";
+    let claimedId: string | null = null;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.reconcileActiveRoundsForPage(pageId);
+
+      const candidate = this.db
+        .prepare(
+          `SELECT * FROM revision_rounds
+           WHERE page_id = ? AND status = 'submitted'
+           ORDER BY number ASC
+           LIMIT 1`
+        )
+        .get(pageId) as Record<string, unknown> | undefined;
+
+      if (candidate) {
+        const ts = nowIso();
+        claimedId = String(candidate.id);
+        this.db
+          .prepare(
+            `UPDATE revision_rounds
+             SET status = 'claimed', claimed_by = ?, claimed_at = ?
+             WHERE id = ? AND status = 'submitted'`
+          )
+          .run(actor, ts, claimedId);
+      }
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    if (!claimedId) return null;
+    return this.getRound(claimedId, {
+      includeComments: true,
+      includeCrops: opts?.includeCrops ?? true,
+    });
+  }
+
+  cancelRound(
+    roundId: string,
+    opts?: { actor?: string; actorType?: ActorType }
+  ): RevisionRound | null {
+    const existing = this.getRound(roundId);
+    if (!existing) return null;
+    if (existing.status !== "submitted" && existing.status !== "claimed") {
+      return existing;
+    }
+    const page = this.getPageById(existing.pageId);
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE revision_rounds
+         SET status = 'cancelled', completed_at = ?
+         WHERE id = ?`
+      )
+      .run(ts, existing.id);
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "round",
+      entityId: existing.id,
+      action: "cancelled",
+      actor: opts?.actor || "You",
+      actorType: opts?.actorType || "human",
+      summary: `Cancelled revision round #${existing.number}`,
+      payload: { number: existing.number, commentIds: existing.commentIds },
+    });
+
+    return this.getRound(existing.id);
+  }
+
+  completeRound(
+    roundId: string,
+    opts?: { actor?: string; actorType?: ActorType }
+  ): RevisionRound | null {
+    const existing = this.getRound(roundId);
+    if (!existing) return null;
+    if (existing.status === "completed") return existing;
+    const page = this.getPageById(existing.pageId);
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE revision_rounds
+         SET status = 'completed', completed_at = ?
+         WHERE id = ?`
+      )
+      .run(ts, existing.id);
+
+    this.recordHistory({
+      projectId: page?.projectId ?? null,
+      pageId: existing.pageId,
+      entityType: "round",
+      entityId: existing.id,
+      action: "completed",
+      actor: opts?.actor || "AI Agent",
+      actorType: opts?.actorType || "ai",
+      summary: `Completed revision round #${existing.number}`,
+      payload: { number: existing.number, commentIds: existing.commentIds },
+    });
+
+    return this.getRound(existing.id);
+  }
+
   // ---------- Full Page Detail ----------
 
   getPageDetail(pageId: string): PageDetail | null {
@@ -2124,6 +2486,8 @@ export class PinboardDB {
       sections: this.listSections(page.id),
       items: this.listItems(page.id),
       comments: this.listComments(page.id),
+      rounds: this.listRounds(page.id),
+      watchers: [],
     };
   }
 }

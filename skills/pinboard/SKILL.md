@@ -127,6 +127,21 @@ EOF
 
 Always return the exact deep-link URL printed by `pinboard` (`http://localhost:4789/p/<project>/<page>`) as a clickable link plus a 1-line summary.
 
+### Default Live Review Loop (`pinboard comments watch`)
+In harnesses that wake you when a background shell command finishes (**Claude Code** and **Antigravity**), **start a watcher in the background by default** right after uploading visuals — and resume it after uploading each new revision — unless the user explicitly asks not to watch (opt-out):
+
+```bash
+pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Code)" --json
+```
+
+- While `watch` is connected and the page has open comments, Pinboard displays a floating **Send N comments** pill at the bottom of the canvas (next to the navigator).
+- When the user clicks **Send**, Pinboard freezes the current batch of open comments into a unique revision round ID (`rnd_...`), wakes **at most one** listening watcher with the frozen payload (including coordinates and `cropFilePath` close-ups), and switches the pill to a live **working…** indicator.
+- If the user adds more comments while you are working and clicks **Send N more**, Pinboard queues them as the next round (`status: "submitted"`) and surfaces `pendingRounds` in the output of `pinboard upload`, `pinboard comments reply`, and `pinboard comments resolve`. Always check for `pendingRounds` (or run `pinboard comments watch --page <slug> --json` again) so follow-up comments are folded smoothly into the ongoing revision before stopping.
+- When you upload the next revision (`--slot`), the pill morphs into **Revision ready · Refresh** (alongside the top banner). Resolving all comments in the round auto-completes it.
+- Check `"status"` in the JSON output of `watch`: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error).
+- For safe retries on an already-claimed round without re-waiting, run `pinboard comments list --round <roundId> --json`.
+- If your harness does not wake on background command exit (e.g. **Codex**) or the user opted out of watching, skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.
+
 ---
 
 ## Workflow 2: Read Feedback Directly, Apply Fixes & Reply
@@ -167,7 +182,7 @@ When the user says they left comments on Pinboard:
      --author "AI (Antigravity)" \
      --resolve
    ```
-5. **Share the updated link**: the user's open browser tab receives a non-blocking **Refresh** banner via SSE so any in-progress comments aren't disturbed.
+5. **Resume watching & share the updated link**: the user's open browser tab receives a non-blocking **Revision ready · Refresh** prompt via SSE so any in-progress comments aren't disturbed. In harnesses that support background-command wakeup (Claude Code, Antigravity), start `pinboard comments watch --page <page-slug> --timeout 30m --author "AI (...)" --json` in the background again by default (unless the user opted out) so follow-up rounds wake you automatically.
 
 ---
 
@@ -183,7 +198,9 @@ When the user says they left comments on Pinboard:
 | Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t> --slot <k>` |
 | Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
-| Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url>] --status open --json` |
+| Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url> \| --round <id>] --status open --json` |
+| Watch for submitted revision round | `pinboard comments watch [--page <slug> \| --url <url>] [--timeout 30m] --author "AI (...)" --json` |
+| List / submit / cancel / complete rounds | `pinboard rounds list\|submit --page <slug>` / `pinboard rounds cancel\|complete <roundId>` |
 | Add pin or area comment | `pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] --body "..."` |
 | Reply (+ attach / resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] [--commit <sha>] --author "AI (...)" [--resolve]` |
 | Resolve / Reopen | `pinboard comments resolve <id> [--commit <sha>]` / `pinboard comments reopen <id>` |

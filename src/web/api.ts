@@ -7,6 +7,7 @@ import type {
   Page,
   PageDetail,
   Project,
+  RevisionRound,
   Section,
   WorkspaceTree,
 } from "../shared/types.js";
@@ -221,6 +222,22 @@ export const api = {
     req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, {
       method: "DELETE",
       headers: humanActorHeaders(),
+    }),
+
+  submitRound: (pageId: string, commentIds?: string[]) =>
+    req<{ round: RevisionRound }>(`/api/pages/${encodeURIComponent(pageId)}/rounds`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(commentIds ? { commentIds } : {}),
+        actor: getHumanActor(),
+        actorType: "human",
+      }),
+    }),
+
+  cancelRound: (roundId: string) =>
+    req<{ round: RevisionRound }>(`/api/rounds/${encodeURIComponent(roundId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
     }),
 
   getHistory: (opts: { pageId?: string; projectId?: string; limit?: number }) => {
