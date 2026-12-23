@@ -4,7 +4,7 @@
 
 <img src="docs/images/demo.webp" width="720" alt="Pinboard loop: drop numbered pins and area highlight boxes, click Send 2 comments to wake your coding agent, watch live working status turn into Revision ready, and click Refresh to compare Before and After side-by-side" />
 
-Built for the single developer ↔ AI agent iteration loop: compare multiple screens, viewports, and design directions on one local canvas, click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local with no account or script tags — it works on **anything your agent can screenshot** (web apps, mobile simulators, desktop apps, emails, mockups, or GIFs).
+Built for the single developer ↔ AI agent iteration loop: compare multiple screens, viewports, and design directions on one local canvas, click to drop pins or drag to highlight regions, and let your coding agent (**Antigravity**, **Codex**, **Claude Code**, or any CLI agent) fix the code and push `v2` side-by-side. 100% local with no account or script tags — it works on **anything your agent can capture** (web apps, mobile simulators, desktop apps, emails, mockups, GIFs, or native `MP4`/`WebM` UI recordings).
 
 ## Quick Start
 
@@ -45,9 +45,9 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 ## Key Features
 
 - **Multi-screen canvas & revision history:** Compare multiple directions, desktop + mobile viewports, and light/dark states together. Stack `v1 → v2 → v3` onto the same card (`--slot`) with auto-recorded git commit SHAs, anchored pins per revision, and side-by-side compare (`Shift+C`).
-- **Pins, highlight boxes & auto-cropped close-ups:** Click to drop a pin or drag to draw a highlight rectangle. Every comment generates a local cropped PNG (`cropFilePath`) alongside exact `(x%, y%)` and pixel bounds so agents see fine detail even on tall full-page screenshots.
+- **Pins, highlight boxes & auto-cropped close-ups:** Click to drop a pin or drag to draw a highlight rectangle (on videos, new pins automatically start with the `[M:SS]` playback timestamp). Every image comment generates a local cropped PNG (`cropFilePath`) alongside exact `(x%, y%)` and pixel bounds so agents see fine detail even on tall full-page screenshots.
 - **Multi-repo & git worktree safe:** One local hub (`http://localhost:4789`) organized by **Repo → Pages**. Git worktrees group under their canonical repo (`--git-common-dir`) and bind invisibly to their own page so parallel agent threads never mix comments.
-- **Built for solo UI developers:** Frozen **revision rounds** with `pinboard comments watch` (auto-wakes Claude Code & Antigravity without window-switching), one-click **Copy fix prompt**, custom canvas right-click menu (**Tidy layout**, download, upload revision), pending draft pins, image attachments, drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`), and offline **HTML snapshot export**.
+- **Built for solo UI developers:** Frozen **revision rounds** with `pinboard comments watch` (auto-wakes Claude Code & Antigravity without window-switching), one-click **Copy fix prompt**, custom canvas right-click menu (**Tidy layout**, download, upload revision), pending draft pins, image attachments, drag-and-drop uploads (`PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `SVG`, `MP4`, `WebM` — prefer native `MP4`/`WebM` over animated WebP for hardware-accelerated 60fps playback with viewport-aware auto-pause and scrubbing), and offline **HTML snapshot export**.
 - **Light & dark mode:** Follows your OS color scheme by default, with a `System` / `Light` / `Dark` toggle in the sidebar header.
 - **Zero runtime dependencies:** Uses Node 24+'s built-in `node:sqlite` (WAL mode) and pure-JS PNG cropping — no native compilation or external database required.
 
@@ -65,7 +65,7 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 | **Live-DOM overlays** ([Agentation](https://github.com/benjitaylor/agentation), [Redline](https://redlinejs.com), Cursor Design Mode) | Clicking a single live web element with CSS selectors / component paths | One live page at a time; "Before" vanishes on hot-reload; web-only |
 | **Hosted client tools + MCP** ([Pinthread](https://pinthread.dev), [Layerdock](https://layerdock.io), [Pincushion](https://pincushion.io), [Pastel](https://usepastel.com), [Huddlekit](https://huddlekit.com)) | External clients or teams commenting on staging URLs | Cloud-hosted accounts/workspaces; built around live-site links |
 | **[Figma + MCP](https://developers.figma.com/docs/figma-mcp-server/rate-limits-access/)** | Cloud vector design systems and team multiplayer | Heavyweight; requires cloud accounts, paid seats, and MCP rate limits |
-| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & screenshot-based (no live DOM selectors or cloud multiplayer); works across any agent (or combination of agents) on **anything your agent can screenshot** with persistent Before/After history |
+| **Pinboard** | Solo UI developers reviewing multi-screen AI iterations locally | Single-player & capture-based (no live DOM selectors or cloud multiplayer); works across any agent (or combination of agents) on **anything your agent can capture** (screenshots & `MP4`/`WebM` recordings) with persistent Before/After history |
 
 ---
 

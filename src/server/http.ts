@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { ActorType } from "../shared/types.js";
+import { isVideoMimeType, parseByteRange } from "../shared/utils.js";
 import type { PinboardDB } from "./db.js";
 import { parseImageMetadata } from "./image-meta.js";
 
@@ -18,6 +19,8 @@ export const STATIC_MIME: Record<string, string> = {
   ".gif": "image/gif",
   ".webp": "image/webp",
   ".avif": "image/avif",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
 };
@@ -79,12 +82,17 @@ export function isWithinDir(rootDir: string, candidatePath: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+export { parseByteRange };
+
 export function streamFile(
   res: ServerResponse,
   filePath: string,
   headers: Record<string, string | number>
 ): void {
   const stream = fs.createReadStream(filePath);
+  res.on("close", () => {
+    if (!stream.destroyed) stream.destroy();
+  });
   stream.on("error", () => {
     if (!res.headersSent) {
       sendJson(res, 500, { error: "Failed to read file" });
@@ -94,6 +102,73 @@ export function streamFile(
   });
   res.writeHead(200, headers);
   stream.pipe(res);
+}
+
+export function streamMediaFile(
+  req: IncomingMessage,
+  res: ServerResponse,
+  filePath: string,
+  totalSize: number,
+  baseHeaders: Record<string, string | number>
+): void {
+  const isHead = (req.method || "GET").toUpperCase() === "HEAD";
+  const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+
+  if (rangeHeader) {
+    const parsed = parseByteRange(rangeHeader, totalSize);
+    if (parsed.kind === "unsatisfiable") {
+      res.writeHead(416, {
+        ...baseHeaders,
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes */${totalSize}`,
+        "Content-Length": 0,
+      });
+      res.end();
+      return;
+    }
+
+    const { start, end } = parsed;
+    const chunkSize = end - start + 1;
+    const rangeHeaders: Record<string, string | number> = {
+      ...baseHeaders,
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+      "Content-Length": chunkSize,
+    };
+
+    if (isHead) {
+      res.writeHead(206, rangeHeaders);
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(filePath, { start, end });
+    res.on("close", () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: "Failed to read file" });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
+    res.writeHead(206, rangeHeaders);
+    stream.pipe(res);
+    return;
+  }
+
+  const fullHeaders: Record<string, string | number> = {
+    ...baseHeaders,
+    "Accept-Ranges": "bytes",
+    "Content-Length": totalSize,
+  };
+  if (isHead) {
+    res.writeHead(200, fullHeaders);
+    res.end();
+    return;
+  }
+  streamFile(res, filePath, fullHeaders);
 }
 
 export function assertFiniteOptional(value: unknown, field: string): void {
@@ -153,6 +228,12 @@ export function parseAndSaveAttachments(
       throw new HttpError(
         400,
         err instanceof Error ? err.message : `Attachment #${i + 1} is not a supported image`
+      );
+    }
+    if (isVideoMimeType(meta.mimeType)) {
+      throw new HttpError(
+        400,
+        `Attachment #${i + 1} is a video; comment attachments only support images (PNG, JPEG, GIF, WebP, AVIF, SVG)`
       );
     }
     const originalName = entry.filename?.trim()

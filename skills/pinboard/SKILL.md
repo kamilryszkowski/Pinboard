@@ -1,6 +1,6 @@
 ---
 name: pinboard
-description: Use Pinboard — the local Figma-like infinite canvas for visual reviews and pinned comment threads between humans and local AI agents (Antigravity, Codex, Claude Code). Use whenever uploading screenshots, UI mockups, before/after comparisons, GIFs, or visual assets for human review, or when the user says they left comments on Pinboard and asks you to read, reply to, or act on them.
+description: Use Pinboard — the local Figma-like infinite canvas for visual reviews and pinned comment threads between humans and local AI agents (Antigravity, Codex, Claude Code). Use whenever uploading screenshots, UI mockups, before/after comparisons, MP4/WebM recordings, GIFs, or visual assets for human review, or when the user says they left comments on Pinboard and asks you to read, reply to, or act on them.
 ---
 
 # Pinboard Visual Review Skill
@@ -32,7 +32,8 @@ Multiple AI threads often run in parallel across different repos and git worktre
   - Whenever visuals are directly related (e.g. Before/After, two views of the same screen, light/dark variants, empty/loaded states), put them **side-by-side horizontally** on the same row using `--group <key>` (or `"group": "<key>"` in `batch`, or `--before` / `beforeFile`+`afterFile`).
 - **Sections**: Group related visuals on the canvas into titled sections (`--section "Billing Flow"`, `--section "Settings"`, `--section "Before vs After"`).
 - **Review Brief**: Add a short sticky note (`pinboard note add` or `notes` in `batch`) summarizing what changed and any specific feedback questions.
-- **Metadata**: Include human-readable `--title`, repo-relative `--source-path`, and `--badge` (`BEFORE`, `AFTER`, `DESKTOP`, `MOBILE`, `EMPTY`, `ERROR`, `GIF`).
+- **Metadata**: Include human-readable `--title`, repo-relative `--source-path`, and `--badge` (`BEFORE`, `AFTER`, `DESKTOP`, `MOBILE`, `EMPTY`, `ERROR`, `VIDEO`, `GIF`).
+- **Motion & UI Recordings (`.mp4` / `.webm`)**: Prefer native **`.mp4`** or **`.webm`** recordings over animated `.webp` or `.gif` for UI animations and flows — Pinboard validates MP4/WebM headers natively, streams byte ranges (`206 Partial Content`), renders GPU-decoded `<video>` players with viewport-aware auto-play/pause and scrubbing for smooth 60fps multi-video boards, and supports pins, area highlight boxes, revisions (`--slot`), and side-by-side compare (`Shift+C`). Starting a pinned comment on a video automatically prefills `[M:SS] ` with the video timestamp when the user clicked (and still provides exact `(x%, y%)` and pixel coordinates, while `cropFilePath` is `null`).
 - **Before / After & Revisions (`--slot`)**: **ALWAYS** pass a stable `--slot` key (e.g. `team-access-desktop`) on every visual upload. Initial before/after redesigns (`--before old.png new.png` or `beforeFile` + `afterFile` in `batch`) create **one card** with `v1` (Before) and `v2` (After/Latest). When fixing feedback in later rounds, **always re-upload using that exact same `--slot`** (and `--revision-label "Fixed padding"`) so `v2`/`v3` stacks onto the existing card rather than creating a duplicate card below the old screenshot — Pinboard notifies the user with a non-blocking **Refresh** banner whose click opens side-by-side compare and frames both Before and After in view, while initial opens show Latest and a global **Side by side** toggle (`Shift+C`) flips compare on/off.
 - **Author Attribution**: Always pass `--author "AI (Antigravity)"`, `--author "AI (Codex)"`, or `--author "AI (Claude Code)"`.
 

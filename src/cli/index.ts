@@ -47,7 +47,7 @@ function validateImageFilesUpFront(filePaths: string[]): void {
       const buf = fs.readFileSync(abs);
       parseImageMetadata(buf, path.basename(abs));
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : `Invalid image file: ${abs}`);
+      errors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
     }
   }
   if (errors.length > 0) {
@@ -401,7 +401,7 @@ Uploading Visuals & Notes (auto-starts server):
     --title <label>           Display title for the visual
     --caption <text>          Caption shown below the image
     --source-path <rel>       Repo-relative file path for reference
-    --badge <tag>             Badge pill (e.g. DESKTOP, MOBILE, EMPTY, ERROR, GIF)
+    --badge <tag>             Badge pill (e.g. DESKTOP, MOBILE, EMPTY, ERROR, VIDEO, GIF)
     --before <file>           Upload a consolidated Before (v1) + After (v2) card (pass After as positional file)
     --before-label <text>     Custom revision label for the --before image (default: "Before")
     --group <key>             Place related visuals side-by-side horizontally on the same row

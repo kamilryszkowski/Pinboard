@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { CanvasItem, CommentThread, ItemRevision, PageDetail } from "../shared/types.js";
+import { isVideoMimeType } from "../shared/utils.js";
+
+const MAX_SNAPSHOT_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB cap for base64-embedded video snapshots
 
 function escapeHtml(text: string): string {
   return text
@@ -18,19 +21,43 @@ function isWithinDir(parentDir: string, targetPath: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-function readAssetDataUri(assetsDir: string, assetFilename: string, mimeType: string): string | null {
-  if (!assetFilename || assetFilename.includes("/") || assetFilename.includes("\\")) return null;
+type AssetDataUriResult =
+  | { status: "ok"; uri: string }
+  | { status: "too-large"; byteSize: number }
+  | { status: "missing" };
+
+function readAssetDataUriResult(
+  assetsDir: string,
+  assetFilename: string,
+  mimeType: string,
+  maxBytes?: number
+): AssetDataUriResult {
+  if (!assetFilename || assetFilename.includes("/") || assetFilename.includes("\\")) {
+    return { status: "missing" };
+  }
   const fullPath = path.resolve(assetsDir, assetFilename);
-  if (!isWithinDir(assetsDir, fullPath) || !fs.existsSync(fullPath)) return null;
+  if (!isWithinDir(assetsDir, fullPath) || !fs.existsSync(fullPath)) {
+    return { status: "missing" };
+  }
   try {
+    const stat = fs.statSync(fullPath);
+    if (!stat.isFile()) return { status: "missing" };
+    if (maxBytes !== undefined && stat.size > maxBytes) {
+      return { status: "too-large", byteSize: stat.size };
+    }
     const buf = fs.readFileSync(fullPath);
     const safeMime = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(mimeType)
       ? mimeType
       : "application/octet-stream";
-    return `data:${safeMime};base64,${buf.toString("base64")}`;
+    return { status: "ok", uri: `data:${safeMime};base64,${buf.toString("base64")}` };
   } catch {
-    return null;
+    return { status: "missing" };
   }
+}
+
+function readAssetDataUri(assetsDir: string, assetFilename: string, mimeType: string): string | null {
+  const res = readAssetDataUriResult(assetsDir, assetFilename, mimeType);
+  return res.status === "ok" ? res.uri : null;
 }
 
 function renderPinsHtml(comments: CommentThread[]): string {
@@ -103,8 +130,23 @@ function renderRevisionPane(
   paneComments: CommentThread[],
   assetsDir: string
 ): string {
-  const uri = readAssetDataUri(assetsDir, rev.assetFilename, rev.mimeType);
+  const isVideo = isVideoMimeType(rev.mimeType);
+  const asset = readAssetDataUriResult(
+    assetsDir,
+    rev.assetFilename,
+    rev.mimeType,
+    isVideo ? MAX_SNAPSHOT_VIDEO_BYTES : undefined
+  );
   const sub = rev.label ? `v${rev.version} · ${rev.label}` : `v${rev.version}`;
+  let mediaEl = `<div class="missing">Asset missing</div>`;
+  if (asset.status === "too-large") {
+    const mb = (asset.byteSize / (1024 * 1024)).toFixed(1);
+    mediaEl = `<div class="missing">Video omitted from offline snapshot (${mb} MB &gt; 20 MB limit · ${rev.naturalWidth}×${rev.naturalHeight})</div>`;
+  } else if (asset.status === "ok") {
+    mediaEl = isVideo
+      ? `<video src="${asset.uri}" controls muted loop playsinline preload="metadata"></video>`
+      : `<img src="${asset.uri}" alt="${escapeHtml(sub)}" />`;
+  }
   return `<div class="pane">
     <div class="pane-head">
       <span class="badge ${badgeClass}">${escapeHtml(label)}</span>
@@ -113,7 +155,7 @@ function renderRevisionPane(
       <span class="dims">${rev.naturalWidth}×${rev.naturalHeight}</span>
     </div>
     <div class="img-wrap">
-      ${uri ? `<img src="${uri}" alt="${escapeHtml(sub)}" />` : `<div class="missing">Asset missing</div>`}
+      ${mediaEl}
       ${renderPinsHtml(paneComments)}
     </div>
   </div>`;
@@ -255,7 +297,7 @@ export function buildPageSnapshotHtml(detail: PageDetail, assetsDir: string): st
   .pane-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
   .dims { margin-left: auto; font-size: 11px; }
   .img-wrap { position: relative; display: inline-block; max-width: 100%; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); background: var(--subtle); }
-  .img-wrap img { display: block; max-width: 100%; height: auto; }
+  .img-wrap img, .img-wrap video { display: block; max-width: 100%; height: auto; }
   .pin { position: absolute; transform: translate(0, -100%); width: 24px; height: 24px; border-radius: 50% 50% 50% 4px; background: var(--pin); color: #fff; font-size: 11px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid #fff; box-shadow: 0 3px 10px rgba(0,0,0,.35); }
   .pin.ai { background: var(--pin-ai); }
   .pin.resolved { background: var(--pin-res); }

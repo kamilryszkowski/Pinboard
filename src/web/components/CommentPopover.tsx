@@ -21,7 +21,18 @@ export interface DraftPin {
   screenX: number;
   screenY: number;
   body: string;
+  initialBody?: string;
   attachments: PendingAttachment[];
+}
+
+export function hasDraftContent(
+  d: Pick<DraftPin, "body" | "initialBody" | "attachments">
+): boolean {
+  if (d.attachments.length > 0) return true;
+  const trimmed = d.body.trim();
+  if (trimmed.length === 0) return false;
+  if (d.initialBody && trimmed === d.initialBody.trim()) return false;
+  return true;
 }
 
 interface CommentPopoverProps {
@@ -253,7 +264,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   if (draftPin) {
     const targetItem = draftPin.itemId ? items.find((i) => i.id === draftPin.itemId) : null;
     const draftBody = draftPin.body;
-    const hasContent = draftBody.trim().length > 0 || draftPin.attachments.length > 0;
+    const hasContent = hasDraftContent(draftPin);
     const submit = async () => {
       if (!hasContent || busy) return;
       setBusy(true);

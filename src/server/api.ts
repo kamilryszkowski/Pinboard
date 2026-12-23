@@ -18,6 +18,7 @@ import {
   sendJson,
   STATIC_MIME,
   streamFile,
+  streamMediaFile,
 } from "./http.js";
 import { inferMimeAndExt, parseImageMetadata } from "./image-meta.js";
 import { autoLayoutPage, computeNextPlacement, fitSectionBounds, type LayoutMode } from "./layout.js";
@@ -160,8 +161,9 @@ async function handleRequest(
     if (isAllowedOrigin(origin, config)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Pinboard-Actor, X-Pinboard-Actor-Type");
+      res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Range, X-Pinboard-Actor, X-Pinboard-Actor-Type");
+      res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length");
     } else if (pathname.startsWith("/api/") || pathname.startsWith("/media/") || method === "OPTIONS") {
       throw new HttpError(403, "Cross-origin requests from this origin are forbidden");
     }
@@ -424,7 +426,7 @@ async function handleRequest(
       "Content-Disposition": `attachment; filename="${safeName}"`,
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline';",
+      "Content-Security-Policy": "default-src 'none'; img-src data:; media-src data:; style-src 'unsafe-inline';",
     });
     res.end(html);
     return;
@@ -1211,7 +1213,7 @@ async function handleRequest(
   }
 
   // ---------- Uploaded Media Assets ----------
-  if (method === "GET" && pathname.startsWith("/media/")) {
+  if ((method === "GET" || method === "HEAD") && pathname.startsWith("/media/")) {
     const rawName = safeDecode(pathname.slice("/media/".length));
     const filename = path.basename(rawName);
     if (!filename || filename === "." || filename === "..") {
@@ -1228,7 +1230,6 @@ async function handleRequest(
     const { mimeType } = inferMimeAndExt(filename);
     const headers: Record<string, string | number> = {
       "Content-Type": mimeType,
-      "Content-Length": stat.size,
       "Cache-Control": "public, max-age=31536000, immutable",
       "X-Content-Type-Options": "nosniff",
       "Cross-Origin-Resource-Policy": "same-origin",
@@ -1236,7 +1237,7 @@ async function handleRequest(
     if (mimeType === "image/svg+xml") {
       headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     }
-    streamFile(res, filePath, headers);
+    streamMediaFile(req, res, filePath, stat.size, headers);
     return;
   }
 

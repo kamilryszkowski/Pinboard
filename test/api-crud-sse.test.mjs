@@ -610,4 +610,222 @@ describe("Pinboard API CRUD, cascades, SSE events, layout resize, and HTML snaps
     assert.ok(snapHtml.includes("pin-box"));
     assert.ok(snapHtml.includes(sha2));
   });
+
+  it("supports MP4 & WebM uploads, revision stacking, HTTP Range streaming (206/416), video pins, and offline HTML snapshots", async () => {
+    const makeIsoBox = (type, body) => {
+      const buf = Buffer.alloc(8 + body.length);
+      buf.writeUInt32BE(buf.length, 0);
+      buf.write(type, 4, "ascii");
+      body.copy(buf, 8);
+      return buf;
+    };
+    const makeFixtureMp4 = (width, height) => {
+      const ftypBody = Buffer.alloc(16);
+      ftypBody.write("isom", 0, "ascii");
+      ftypBody.writeUInt32BE(0x200, 4);
+      ftypBody.write("isom", 8, "ascii");
+      ftypBody.write("mp41", 12, "ascii");
+      const tkhdBody = Buffer.alloc(84);
+      tkhdBody.writeInt32BE(0x00010000, 40);
+      tkhdBody.writeInt32BE(0x00010000, 56);
+      tkhdBody.writeInt32BE(0x40000000, 72);
+      tkhdBody.writeUInt32BE(width * 65536, 76);
+      tkhdBody.writeUInt32BE(height * 65536, 80);
+      const hdlrBody = Buffer.alloc(24);
+      hdlrBody.write("vide", 8, "ascii");
+      const trak = makeIsoBox(
+        "trak",
+        Buffer.concat([makeIsoBox("tkhd", tkhdBody), makeIsoBox("mdia", makeIsoBox("hdlr", hdlrBody))])
+      );
+      return Buffer.concat([
+        makeIsoBox("ftyp", ftypBody),
+        makeIsoBox("moov", trak),
+        makeIsoBox("mdat", Buffer.from("0123456789abcdef-mp4-stream-payload")),
+      ]);
+    };
+    const makeEbmlEl = (id, body) =>
+      Buffer.concat([Buffer.from(id), Buffer.from([0x80 | body.length]), body]);
+    const makeFixtureWebm = (width, height) => {
+      const wBuf = Buffer.alloc(2);
+      wBuf.writeUInt16BE(width, 0);
+      const hBuf = Buffer.alloc(2);
+      hBuf.writeUInt16BE(height, 0);
+      const ebml = makeEbmlEl(
+        [0x1a, 0x45, 0xdf, 0xa3],
+        makeEbmlEl([0x42, 0x82], Buffer.from("webm", "ascii"))
+      );
+      const video = makeEbmlEl([0xe0], Buffer.concat([makeEbmlEl([0xb0], wBuf), makeEbmlEl([0xba], hBuf)]));
+      const trackEntry = makeEbmlEl(
+        [0xae],
+        Buffer.concat([makeEbmlEl([0x83], Buffer.from([1])), video])
+      );
+      const tracks = makeEbmlEl([0x16, 0x54, 0xae, 0x6b], trackEntry);
+      const seg = makeEbmlEl([0x18, 0x53, 0x80, 0x67], tracks);
+      return Buffer.concat([ebml, seg]);
+    };
+
+    const mp4Path = path.join(tmpDir, "anim-v1.mp4");
+    const webmPath = path.join(tmpDir, "anim-v2.webm");
+    const corruptMp4Path = path.join(tmpDir, "corrupt.mp4");
+    const mp4Bytes = makeFixtureMp4(1280, 720);
+    const webmBytes = makeFixtureWebm(960, 540);
+    fs.writeFileSync(mp4Path, mp4Bytes);
+    fs.writeFileSync(webmPath, webmBytes);
+    fs.writeFileSync(corruptMp4Path, makeIsoBox("ftyp", Buffer.from("isom\x00\x00\x02\x00isommp41", "latin1")));
+
+    // 1. Corrupt MP4 is rejected cleanly before mutating Pinboard
+    assert.throws(() =>
+      runCli(["upload", corruptMp4Path, "--project", "VideoApp", "--page", "motion", "--json"])
+    );
+    const wsAfterReject = await (await fetch(`${baseUrl}/api/workspace`)).json();
+    assert.ok(!wsAfterReject.projects.some((p) => p.name === "VideoApp"));
+
+    // 2. Upload MP4 v1 and stack WebM v2 onto the same --slot
+    const up1 = runCli(
+      [
+        "upload",
+        mp4Path,
+        "--project",
+        "VideoApp",
+        "--page",
+        "motion",
+        "--title",
+        "Drawer Animation",
+        "--badge",
+        "VIDEO",
+        "--slot",
+        "drawer-anim",
+        "--json",
+      ],
+      { json: true }
+    );
+    const pageId = up1.page.id;
+    const itemV1 = up1.items[0];
+    assert.equal(itemV1.revisions.length, 1);
+    assert.equal(itemV1.revisions[0].mimeType, "video/mp4");
+    assert.equal(itemV1.revisions[0].naturalWidth, 1280);
+    assert.equal(itemV1.revisions[0].naturalHeight, 720);
+
+    const up2 = runCli(
+      [
+        "upload",
+        webmPath,
+        "--project",
+        "VideoApp",
+        "--page",
+        "motion",
+        "--slot",
+        "drawer-anim",
+        "--revision-label",
+        "Smoother easing",
+        "--json",
+      ],
+      { json: true }
+    );
+    const itemV2 = up2.items[0];
+    assert.equal(itemV2.id, itemV1.id);
+    assert.equal(itemV2.revisions.length, 2);
+    assert.equal(itemV2.revisions[1].mimeType, "video/webm");
+    assert.equal(itemV2.revisions[1].naturalWidth, 960);
+    assert.equal(itemV2.revisions[1].naturalHeight, 540);
+
+    // 3. HTTP Range streaming on /media/*.mp4 and /media/*.webm
+    const mp4Url = `${baseUrl}${itemV2.revisions[0].assetUrl}`;
+    const webmUrl = `${baseUrl}${itemV2.revisions[1].assetUrl}`;
+
+    const fullMp4Res = await fetch(mp4Url);
+    assert.equal(fullMp4Res.status, 200);
+    assert.equal(fullMp4Res.headers.get("content-type"), "video/mp4");
+    assert.equal(fullMp4Res.headers.get("accept-ranges"), "bytes");
+    assert.equal(fullMp4Res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(fullMp4Res.headers.get("cross-origin-resource-policy"), "same-origin");
+    const fullMp4Buf = Buffer.from(await fullMp4Res.arrayBuffer());
+    assert.deepEqual(fullMp4Buf, mp4Bytes);
+
+    const headWebmRes = await fetch(webmUrl, { method: "HEAD" });
+    assert.equal(headWebmRes.status, 200);
+    assert.equal(headWebmRes.headers.get("content-type"), "video/webm");
+    assert.equal(headWebmRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(headWebmRes.headers.get("content-length"), String(webmBytes.length));
+
+    const rangeRes = await fetch(mp4Url, { headers: { Range: "bytes=0-15" } });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(rangeRes.headers.get("content-range"), `bytes 0-15/${mp4Bytes.length}`);
+    assert.equal(rangeRes.headers.get("content-length"), "16");
+    assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), mp4Bytes.subarray(0, 16));
+
+    const suffixRes = await fetch(webmUrl, { headers: { Range: "bytes=-10" } });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(
+      suffixRes.headers.get("content-range"),
+      `bytes ${webmBytes.length - 10}-${webmBytes.length - 1}/${webmBytes.length}`
+    );
+    assert.deepEqual(Buffer.from(await suffixRes.arrayBuffer()), webmBytes.subarray(webmBytes.length - 10));
+
+    const badRangeRes = await fetch(mp4Url, { headers: { Range: "bytes=999999-" } });
+    assert.equal(badRangeRes.status, 416);
+    assert.equal(badRangeRes.headers.get("content-range"), `bytes */${mp4Bytes.length}`);
+
+    const invertedRangeRes = await fetch(mp4Url, { headers: { Range: "bytes=20-10" } });
+    assert.equal(invertedRangeRes.status, 416);
+
+    // 4. Pin an area comment on the WebM revision -> pixel coords accurate, cropFilePath gracefully null
+    const pinRes = runCli(
+      [
+        "comments",
+        "add",
+        "--page",
+        "motion",
+        "--project",
+        "VideoApp",
+        "--item",
+        itemV2.id,
+        "--x",
+        "25",
+        "--y",
+        "50",
+        "--width",
+        "50",
+        "--height",
+        "25",
+        "--body",
+        "Ease-out feels abrupt here",
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(pinRes.comment.pixelX, 240); // 25% of 960
+    assert.equal(pinRes.comment.pixelY, 270); // 50% of 540
+    assert.equal(pinRes.comment.pixelWidth, 480); // 50% of 960
+    assert.equal(pinRes.comment.pixelHeight, 135); // 25% of 540
+    assert.equal(pinRes.comment.cropFilePath, null);
+    assert.equal(pinRes.comment.cropBounds, null);
+
+    // Confirm video comment attachments are rejected cleanly
+    const badAttRes = await fetch(`${baseUrl}/api/pages/${pageId}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        itemId: itemV2.id,
+        x: 10,
+        y: 10,
+        body: "Video attach attempt",
+        attachments: [{ filename: "clip.mp4", dataBase64: mp4Bytes.toString("base64") }],
+      }),
+    });
+    assert.equal(badAttRes.status, 400);
+
+    // 5. Offline HTML snapshot exports <video> elements and allows media-src data: in CSP
+    const snapRes = await fetch(`${baseUrl}/api/pages/${pageId}/snapshot`);
+    assert.equal(snapRes.status, 200);
+    const snapCsp = snapRes.headers.get("content-security-policy") || "";
+    assert.ok(snapCsp.includes("default-src 'none'"));
+    assert.ok(snapCsp.includes("img-src data:"));
+    assert.ok(snapCsp.includes("media-src data:"));
+    const snapHtml = await snapRes.text();
+    assert.ok(snapHtml.includes("<video src=\"data:video/mp4;base64,"), "Snapshot should embed MP4 <video>");
+    assert.ok(snapHtml.includes("<video src=\"data:video/webm;base64,"), "Snapshot should embed WebM <video>");
+    assert.ok(snapHtml.includes("controls muted loop playsinline"), "Snapshot video should have playback attributes");
+  });
 });

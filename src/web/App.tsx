@@ -30,15 +30,17 @@ import type {
 import { buildPagePath, computeDisplaySize } from "../shared/utils.js";
 import { api } from "./api.js";
 import {
-  isSupportedImageFile,
+  isSupportedMediaFile,
+  isVideoFile,
   readFileAsDataUrl,
-  SUPPORTED_IMAGE_ACCEPT,
+  SUPPORTED_MEDIA_ACCEPT,
   safeStorageGet,
   safeStorageSet,
 } from "./utils.js";
 import {
   CommentPopover,
   type DraftPin,
+  hasDraftContent,
   type PendingAttachment,
 } from "./components/CommentPopover.js";
 import { EmptyPageCard, EmptyWorkspaceCard } from "./components/EmptyCanvasState.js";
@@ -52,7 +54,37 @@ import { Sidebar } from "./components/Sidebar.js";
 import { type ConfirmModalState, WorkspaceModals } from "./components/WorkspaceModals.js";
 import { useTheme } from "./hooks/useTheme.js";
 
-function getNaturalImageSize(dataUrl: string): Promise<{ width: number; height: number } | null> {
+function getNaturalMediaSize(
+  dataUrl: string,
+  file: File
+): Promise<{ width: number; height: number } | null> {
+  if (isVideoFile(file)) {
+    return new Promise((resolve) => {
+      const video = document.createElement("video");
+      let settled = false;
+      const done = (dims: { width: number; height: number } | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.removeAttribute("src");
+        video.load();
+        resolve(dims);
+      };
+      const timer = window.setTimeout(() => done(null), 3000);
+      video.preload = "metadata";
+      video.muted = true;
+      video.onloadedmetadata = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          done({ width: video.videoWidth, height: video.videoHeight });
+        } else {
+          done(null);
+        }
+      };
+      video.onerror = () => done(null);
+      video.src = dataUrl;
+    });
+  }
+
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
@@ -148,10 +180,6 @@ function formatPendingAiUpdate(u: PendingAiUpdate): string {
   return u.isCurrentPage
     ? `${total} new updates available`
     : `${total} new updates on ${target}`;
-}
-
-function hasDraftContent(d: DraftPin): boolean {
-  return d.body.trim().length > 0 || d.attachments.length > 0;
 }
 
 export const App: React.FC = () => {
@@ -255,7 +283,7 @@ export const App: React.FC = () => {
   }, []);
   const [draftPins, setDraftPins] = useState<DraftPin[]>([]);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; caption: string; mimeType?: string } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const dismissActiveDraft = useCallback(() => {
@@ -270,7 +298,8 @@ export const App: React.FC = () => {
 
   const startNewDraft = useCallback((pos: Omit<DraftPin, "id" | "body" | "attachments">) => {
     const id = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const created: DraftPin = { ...pos, id, body: "", attachments: [] };
+    const initialBody = pos.initialBody ?? "";
+    const created: DraftPin = { ...pos, id, body: initialBody, attachments: [] };
     setDraftPins((prev) => [...prev.filter(hasDraftContent), created]);
     setActiveCommentId(null);
     setPopoverAnchor({ x: pos.screenX, y: pos.screenY });
@@ -903,10 +932,10 @@ export const App: React.FC = () => {
     const targetPageId = activePageId;
     if (isNavigating || !targetPageId || selectedPageIdRef.current !== targetPageId || files.length === 0) return;
 
-    const supported = files.filter(isSupportedImageFile);
+    const supported = files.filter(isSupportedMediaFile);
     const skippedCount = files.length - supported.length;
     if (supported.length === 0) {
-      toast("Unsupported file type. Drop PNG, JPEG, GIF, WebP, AVIF, or SVG images.");
+      toast("Unsupported file type. Drop PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, or WebM files.");
       return;
     }
 
@@ -925,12 +954,12 @@ export const App: React.FC = () => {
         let y: number | undefined;
 
         if (cursorX !== undefined && baseY !== undefined && !opts?.replaceItem) {
-          const nat = await getNaturalImageSize(dataBase64);
+          const nat = await getNaturalMediaSize(dataBase64, file);
           const display = nat
             ? computeDisplaySize(nat.width, nat.height)
             : { width: 420, height: 320 };
           if (i === 0) {
-            // Center the dropped image right under the user's cursor!
+            // Center the dropped visual right under the user's cursor!
             x = Math.round(cursorX - display.width / 2);
             y = Math.round(baseY - display.height / 2);
             cursorX = x + display.width + 44;
@@ -967,12 +996,12 @@ export const App: React.FC = () => {
         toast(`Uploaded new revision for "${opts.replaceItem.title}"`);
       } else if (totalRejected > 0) {
         toast(
-          `Uploaded ${uploadedCount} image(s); ${totalRejected} rejected${
+          `Uploaded ${uploadedCount} visual(s); ${totalRejected} rejected${
             firstError ? ` (${firstError})` : ""
           }`
         );
       } else {
-        toast(`Uploaded ${uploadedCount} image${uploadedCount === 1 ? "" : "s"}`);
+        toast(`Uploaded ${uploadedCount} visual${uploadedCount === 1 ? "" : "s"}`);
       }
     } else if (firstError) {
       toast(firstError);
@@ -987,7 +1016,7 @@ export const App: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept={SUPPORTED_IMAGE_ACCEPT}
+        accept={SUPPORTED_MEDIA_ACCEPT}
         multiple
         style={{ display: "none" }}
         onChange={(e) => {
@@ -1115,7 +1144,7 @@ export const App: React.FC = () => {
                       }}
                     >
                       <Upload size={14} />
-                      <span>Upload screenshots</span>
+                      <span>Upload images & videos</span>
                     </button>
                     <button
                       type="button"
@@ -1484,7 +1513,7 @@ export const App: React.FC = () => {
                   }
                 }}
                 onDropFiles={(files, worldPos) => void handleUploadFiles(files, { worldPos })}
-                onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
+                onOpenLightbox={(src, caption, mimeType) => setLightbox({ src, caption, mimeType })}
                 onAnchorChange={handleAnchorChange}
               />
 
