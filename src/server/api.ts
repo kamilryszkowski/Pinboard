@@ -186,6 +186,14 @@ async function handleRequest(
   }
 
   if (method === "GET" && pathname === "/api/events") {
+    const watchPage = url.searchParams.get("watchPage")?.trim() || null;
+    const watcherActor = url.searchParams.get("watcher")?.trim() || null;
+    if (watchPage) {
+      const page = db.getPageById(watchPage);
+      if (!page) throw new HttpError(404, `Page not found: ${watchPage}`);
+      events.subscribe(res, { watchPageId: page.id, watcherActor });
+      return;
+    }
     events.subscribe(res);
     return;
   }
@@ -211,14 +219,14 @@ async function handleRequest(
         return;
       }
       const detail = db.getPageDetail(pages[0].id);
-      sendJson(res, 200, detail);
+      sendJson(res, 200, detail ? { ...detail, watchers: events.getPageWatchers(detail.page.id) } : detail);
       return;
     }
 
     const resolved = db.resolvePage(projectParam, pageParam);
     if (!resolved) throw new HttpError(404, `Page not found: ${projectParam}/${pageParam}`);
     const detail = db.getPageDetail(resolved.page.id);
-    sendJson(res, 200, detail);
+    sendJson(res, 200, detail ? { ...detail, watchers: events.getPageWatchers(detail.page.id) } : detail);
     return;
   }
 
@@ -371,7 +379,7 @@ async function handleRequest(
     if (method === "GET") {
       const detail = db.getPageDetail(pageId);
       if (!detail) throw new HttpError(404, "Page not found");
-      sendJson(res, 200, detail);
+      sendJson(res, 200, { ...detail, watchers: events.getPageWatchers(detail.page.id) });
       return;
     }
     if (method === "PATCH") {
@@ -435,7 +443,122 @@ async function handleRequest(
       pageId: page.id,
       actorType: body.actorType || "human",
     });
-    sendJson(res, 200, db.getPageDetail(pageId));
+    const detail = db.getPageDetail(pageId);
+    sendJson(res, 200, detail ? { ...detail, watchers: events.getPageWatchers(detail.page.id) } : detail);
+    return;
+  }
+
+  // ---------- Revision Rounds ----------
+  const pageRoundsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/rounds$/);
+  if (pageRoundsMatch) {
+    const pageId = safeDecode(pageRoundsMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+
+    if (method === "GET") {
+      const includeComments = url.searchParams.get("includeComments") === "1";
+      const activeOnly = url.searchParams.get("activeOnly") === "1";
+      const rounds = db.listRounds(pageId, {
+        includeComments,
+        includeCrops: includeComments,
+        activeOnly,
+      });
+      sendJson(res, 200, {
+        page,
+        rounds,
+        watchers: events.getPageWatchers(pageId),
+      });
+      return;
+    }
+
+    if (method === "POST") {
+      const body = await readJsonBody<{
+        commentIds?: string[];
+        actor?: string;
+        actorType?: ActorType;
+      }>(req);
+      let round: ReturnType<PinboardDB["createRound"]>;
+      try {
+        round = db.createRound(pageId, {
+          commentIds: Array.isArray(body.commentIds) ? body.commentIds : undefined,
+          actor: body.actor,
+          actorType: body.actorType,
+        });
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : "Could not submit revision round");
+      }
+      events.broadcast({
+        type: "round:submitted",
+        projectId: page.projectId,
+        pageId,
+        roundId: round.id,
+        roundNumber: round.number,
+        actorType: body.actorType || "human",
+        reason: "round",
+      });
+      sendJson(res, 201, { round });
+      return;
+    }
+  }
+
+  const pageRoundsClaimMatch = pathname.match(/^\/api\/pages\/([^/]+)\/rounds\/claim$/);
+  if (pageRoundsClaimMatch && method === "POST") {
+    const pageId = safeDecode(pageRoundsClaimMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const project = db.getProject(page.projectId);
+    const body = await readJsonBody<{ actor?: string }>(req);
+    const round = db.claimNextPendingRound(pageId, {
+      actor: body.actor,
+      includeCrops: true,
+    });
+    if (round) {
+      events.broadcast({
+        type: "round:changed",
+        projectId: page.projectId,
+        pageId,
+        roundId: round.id,
+        roundNumber: round.number,
+        actorType: "ai",
+        reason: "round",
+      });
+    }
+    sendJson(res, 200, { project, page, round });
+    return;
+  }
+
+  const roundMatch = pathname.match(/^\/api\/rounds\/([^/]+)$/);
+  if (roundMatch && method === "GET") {
+    const roundId = safeDecode(roundMatch[1]);
+    const round = db.getRound(roundId, { includeComments: true, includeCrops: true });
+    if (!round) throw new HttpError(404, "Revision round not found");
+    const page = db.getPageById(round.pageId);
+    const project = page ? db.getProject(page.projectId) : null;
+    sendJson(res, 200, { project, page, round });
+    return;
+  }
+
+  const roundActionMatch = pathname.match(/^\/api\/rounds\/([^/]+)\/(cancel|complete)$/);
+  if (roundActionMatch && method === "POST") {
+    const roundId = safeDecode(roundActionMatch[1]);
+    const action = roundActionMatch[2];
+    const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
+    const round =
+      action === "cancel"
+        ? db.cancelRound(roundId, { actor: body.actor, actorType: body.actorType })
+        : db.completeRound(roundId, { actor: body.actor, actorType: body.actorType });
+    if (!round) throw new HttpError(404, "Revision round not found");
+    const page = db.getPageById(round.pageId);
+    events.broadcast({
+      type: "round:changed",
+      projectId: page?.projectId,
+      pageId: round.pageId,
+      roundId: round.id,
+      roundNumber: round.number,
+      actorType: body.actorType || (action === "complete" ? "ai" : "human"),
+      reason: "round",
+    });
+    sendJson(res, 200, { round });
     return;
   }
 

@@ -1,7 +1,13 @@
 import type React from "react";
 import { useState } from "react";
-import { Check, Copy, History, MessageSquare, RotateCcw } from "lucide-react";
-import type { CanvasItem, CommentThread, HistoryEvent } from "../../shared/types.js";
+import { Check, Copy, History, MessageSquare, RotateCcw, Send, X } from "lucide-react";
+import type {
+  CanvasItem,
+  CommentThread,
+  HistoryEvent,
+  PageWatcherInfo,
+  RevisionRound,
+} from "../../shared/types.js";
 
 export type CommentFilter = "open" | "resolved" | "all";
 
@@ -9,12 +15,17 @@ interface RightPanelProps {
   comments: CommentThread[];
   items: CanvasItem[];
   history: HistoryEvent[];
+  rounds: RevisionRound[];
+  watchers: PageWatcherInfo[];
+  submittingRound: boolean;
   activeCommentId: string | null;
   filter: CommentFilter;
   onFilterChange: (filter: CommentFilter) => void;
   onSelectComment: (comment: CommentThread) => void;
   onToggleResolve: (comment: CommentThread) => void;
   onCopyFixPrompt: (comment?: CommentThread) => void;
+  onSubmitRound: () => void;
+  onCancelRound: (roundId: string) => void;
 }
 
 function relativeTime(iso: string): string {
@@ -29,12 +40,17 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   comments,
   items,
   history,
+  rounds,
+  watchers,
+  submittingRound,
   activeCommentId,
   filter,
   onFilterChange,
   onSelectComment,
   onToggleResolve,
   onCopyFixPrompt,
+  onSubmitRound,
+  onCancelRound,
 }) => {
   const [tab, setTab] = useState<"comments" | "history">("comments");
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -46,9 +62,29 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     window.setTimeout(() => setCopiedId((cur) => (cur === key ? null : cur)), 1600);
   };
 
-  const openCount = comments.filter((c) => c.status === "open").length;
+  const openComments = comments.filter((c) => c.status === "open");
+  const openCount = openComments.length;
   const resolvedCount = comments.filter((c) => c.status === "resolved").length;
   const filtered = comments.filter((c) => filter === "all" || c.status === filter);
+
+  const activeRounds = rounds
+    .filter((r) => r.status === "submitted" || r.status === "claimed")
+    .sort((a, b) => a.number - b.number);
+  const commentToActiveRound = new Map<string, RevisionRound>();
+  for (const r of activeRounds) {
+    for (const cid of r.commentIds) {
+      commentToActiveRound.set(cid, r);
+    }
+  }
+  const unsubmittedOpenCount = openComments.filter((c) => !commentToActiveRound.has(c.id)).length;
+  const watcherCount = watchers.length;
+  const watcherLabel =
+    watcherCount === 1
+      ? `Agent listening · ${watchers[0].actor}`
+      : watcherCount > 1
+        ? `${watcherCount} agents listening`
+        : "";
+  const showAgentBar = openCount > 0 || activeRounds.length > 0 || watcherCount > 0;
 
   return (
     <aside className="rightbar">
@@ -100,21 +136,130 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </button>
           </div>
 
-          {openCount > 0 && (
+          {showAgentBar && (
             <div className="panel-agent-bar">
-              <button
-                type="button"
-                className="btn agent-prompt-btn"
-                title="Copy a ready-to-paste prompt for your coding agent"
-                onClick={() => triggerCopy("all")}
-              >
-                {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
-                <span>
-                  {copiedId === "all"
-                    ? "Copied fix prompt"
-                    : `Copy fix prompt (${openCount} open)`}
-                </span>
-              </button>
+              {watcherCount > 0 && (
+                <div className="watcher-status-row" title="An agent is running `pinboard comments watch` on this page">
+                  <span className="watcher-dot" />
+                  <span className="watcher-status-text">{watcherLabel}</span>
+                </div>
+              )}
+
+              {unsubmittedOpenCount > 0 ? (
+                <div className="panel-agent-actions">
+                  {watcherCount > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn agent-send-btn"
+                        disabled={submittingRound}
+                        title={`Freeze ${unsubmittedOpenCount} open ${
+                          unsubmittedOpenCount === 1 ? "comment" : "comments"
+                        } and wake the listening agent`}
+                        onClick={onSubmitRound}
+                      >
+                        <Send size={13} />
+                        <span>
+                          {submittingRound
+                            ? "Sending..."
+                            : `Send to agent (${unsubmittedOpenCount})`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn agent-icon-action"
+                        title="Copy fix prompt"
+                        aria-label="Copy fix prompt"
+                        onClick={() => triggerCopy("all")}
+                      >
+                        {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn agent-prompt-btn"
+                        title="Copy a ready-to-paste prompt for your coding agent"
+                        onClick={() => triggerCopy("all")}
+                      >
+                        {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
+                        <span>
+                          {copiedId === "all"
+                            ? "Copied fix prompt"
+                            : `Copy fix prompt (${openCount} open)`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn agent-round-btn"
+                        disabled={submittingRound}
+                        title="Freeze these open comments as a revision round for `pinboard comments watch`"
+                        aria-label={`Mark revision round done (${unsubmittedOpenCount})`}
+                        onClick={onSubmitRound}
+                      >
+                        <Send size={12} />
+                        <span>{submittingRound ? "…" : "Done"}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : (
+                openCount > 0 && (
+                  <div className="panel-agent-actions">
+                    <button
+                      type="button"
+                      className="btn agent-prompt-btn"
+                      title="Copy a ready-to-paste prompt for your coding agent"
+                      onClick={() => triggerCopy("all")}
+                    >
+                      {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
+                      <span>
+                        {copiedId === "all"
+                          ? "Copied fix prompt"
+                          : `Copy fix prompt (${openCount} open)`}
+                      </span>
+                    </button>
+                  </div>
+                )
+              )}
+
+              {activeRounds.length > 0 && (
+                <div className="active-rounds-list">
+                  {activeRounds.map((round) => {
+                    const count = round.commentIds.length;
+                    const isClaimed = round.status === "claimed";
+                    return (
+                      <div
+                        key={round.id}
+                        className={`active-round-chip ${isClaimed ? "claimed" : "submitted"}`}
+                      >
+                        <span className={`round-dot ${isClaimed ? "claimed" : "submitted"}`} />
+                        <span className="active-round-text">
+                          <strong>R{round.number}</strong>{" "}
+                          {isClaimed
+                            ? `sent${round.claimedBy ? ` to ${round.claimedBy}` : ""}`
+                            : "queued"}{" "}
+                          · {count} {count === 1 ? "pin" : "pins"}
+                        </span>
+                        <button
+                          type="button"
+                          className="mini-icon-btn"
+                          title={
+                            isClaimed
+                              ? `Reset round #${round.number} so its open pins can be resent`
+                              : `Cancel queued round #${round.number}`
+                          }
+                          aria-label={`Cancel revision round #${round.number}`}
+                          onClick={() => onCancelRound(round.id)}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -173,6 +318,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         }`}
                       >
                         {c.itemBadge}
+                      </span>
+                    )}
+                    {c.status === "open" && commentToActiveRound.has(c.id) && (
+                      <span
+                        className="round-chip"
+                        title={`Included in revision round #${commentToActiveRound.get(c.id)!.number}`}
+                      >
+                        R{commentToActiveRound.get(c.id)!.number}
                       </span>
                     )}
                     <button

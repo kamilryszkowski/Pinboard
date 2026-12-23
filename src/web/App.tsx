@@ -309,6 +309,7 @@ export const App: React.FC = () => {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [modalBusy, setModalBusy] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
+  const [submittingRound, setSubmittingRound] = useState(false);
 
   // Form states
   const [formName, setFormName] = useState("");
@@ -403,7 +404,14 @@ export const App: React.FC = () => {
       }
       if (opts?.commentsOnly) {
         setPageDetail((prev) =>
-          prev && prev.page.id === detail.page.id ? { ...prev, comments: detail.comments } : detail
+          prev && prev.page.id === detail.page.id
+            ? {
+                ...prev,
+                comments: detail.comments,
+                rounds: detail.rounds,
+                watchers: detail.watchers,
+              }
+            : detail
         );
       } else {
         setPageDetail(detail);
@@ -629,6 +637,13 @@ export const App: React.FC = () => {
       es.addEventListener("update", (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as ServerEvent;
+          if (data.type === "watchers:changed" && data.pageId) {
+            const nextWatchers = data.watchers || [];
+            setPageDetail((prev) =>
+              prev && prev.page.id === data.pageId ? { ...prev, watchers: nextWatchers } : prev
+            );
+            return;
+          }
           void loadWorkspace().catch(() => {
             // ignore transient network errors
           });
@@ -687,7 +702,11 @@ export const App: React.FC = () => {
             pendingAiUpdateRef.current.pageId === curPage &&
             (!data.pageId || data.pageId === curPage)
           ) {
-            if (data.type === "comment:changed" && data.actorType !== "ai") {
+            if (
+              (data.type === "comment:changed" && data.actorType !== "ai") ||
+              data.type === "round:submitted" ||
+              data.type === "round:changed"
+            ) {
               void refreshPageIfActive(curPage, { commentsOnly: true }).catch(() => {});
             }
             return;
@@ -1574,11 +1593,50 @@ export const App: React.FC = () => {
             />
             <RightPanel
               comments={pageDetail.comments}
-            items={pageDetail.items}
-            history={history}
-            activeCommentId={activeCommentId}
-            filter={commentFilter}
-            onFilterChange={setCommentFilter}
+              items={pageDetail.items}
+              history={history}
+              rounds={pageDetail.rounds}
+              watchers={pageDetail.watchers}
+              submittingRound={submittingRound}
+              activeCommentId={activeCommentId}
+              filter={commentFilter}
+              onFilterChange={setCommentFilter}
+              onSubmitRound={async () => {
+                const targetPageId = pageDetail.page.id;
+                if (submittingRound || isNavigating || selectedPageIdRef.current !== targetPageId) {
+                  return;
+                }
+                if (draftPins.some(hasDraftContent)) {
+                  toast("Post or discard your draft comment before sending the round");
+                  return;
+                }
+                setSubmittingRound(true);
+                try {
+                  const { round } = await api.submitRound(targetPageId);
+                  await refreshCommentsIfPending(targetPageId);
+                  const listening = pageDetail.watchers.length > 0;
+                  toast(
+                    listening
+                      ? `Sent revision round #${round.number} to agent`
+                      : `Queued revision round #${round.number} for pinboard comments watch`
+                  );
+                } catch (err) {
+                  toast(err instanceof Error ? err.message : "Failed to submit revision round");
+                } finally {
+                  setSubmittingRound(false);
+                }
+              }}
+              onCancelRound={async (roundId) => {
+                const targetPageId = pageDetail.page.id;
+                if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
+                try {
+                  const { round } = await api.cancelRound(roundId);
+                  await refreshCommentsIfPending(targetPageId);
+                  toast(`Cancelled revision round #${round.number}`);
+                } catch (err) {
+                  toast(err instanceof Error ? err.message : "Failed to cancel revision round");
+                }
+              }}
             onSelectComment={(c) => {
               dismissActiveDraft();
               if (c.itemId) {

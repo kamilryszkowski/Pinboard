@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +14,9 @@ import type {
   Page,
   PageDetail,
   Project,
+  RevisionRound,
   Section,
+  ServerEvent,
   WorkspaceTree,
 } from "../shared/types.js";
 import { buildPagePath, slugify } from "../shared/utils.js";
@@ -416,13 +419,20 @@ Uploading Visuals & Notes (auto-starts server):
   pinboard note add --page <path> --title <t> --body <text> [--project <p>] [--section <s>] [--slot <k>] [--color <#hex>]
 
 Comments & Feedback Loop:
-  pinboard comments list [--page <slug> | --url <url>] [--project <p>] [--all] [--status open|resolved|all] [--json]
+  pinboard comments list [--page <slug> | --url <url>] [--round <roundId>] [--project <p>] [--all] [--status open|resolved|all] [--json]
+  pinboard comments watch [--page <slug> | --url <url>] [--project <p>] [--timeout 30m] [--author <name>] [--json]
   pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] [--body <text>] [--attach <img...>] [--author <name>]
   pinboard comments reply <commentId> [--body <text>] [--attach <img...>] [--commit <sha>] [--author <name>] [--resolve]
   pinboard comments resolve <commentId> [--commit <sha>] [--author <name>]
   pinboard comments reopen <commentId> [--author <name>]
   pinboard comments edit <commentId> --body <text> [--author <name>]
   pinboard comments delete <commentId> [--author <name>]
+
+Revision Rounds:
+  pinboard rounds list [--page <slug> | --url <url>] [--active] [--json]
+  pinboard rounds submit [--page <slug> | --url <url>] [--author <name>] [--json]
+  pinboard rounds complete <roundId> [--author <name>] [--json]
+  pinboard rounds cancel <roundId> [--author <name>] [--json]
 
 History, Export & Skills:
   pinboard history [--project <p>] [--page <pg>] [--limit 50] [--json]
@@ -644,6 +654,192 @@ async function uploadSingleFile(
       }),
     }
   );
+}
+
+export function parseDurationMs(raw?: string, defaultMs = 30 * 60 * 1000): number {
+  if (raw === undefined || raw === "") return defaultMs;
+  const trimmed = raw.trim();
+  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/i.exec(trimmed);
+  if (!match) {
+    throw new Error(`Invalid duration "${raw}". Use values like 30s, 15m, 1h, 500ms, or 0.`);
+  }
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`Invalid duration "${raw}".`);
+  }
+  const unit = (match[2] || "s").toLowerCase();
+  if (unit === "ms") return Math.round(value);
+  if (unit === "s") return Math.round(value * 1000);
+  if (unit === "m") return Math.round(value * 60 * 1000);
+  return Math.round(value * 60 * 60 * 1000);
+}
+
+type WatchRoundOutcome =
+  | { status: "round"; round: RevisionRound }
+  | { status: "timeout" }
+  | { status: "interrupted"; signal: NodeJS.Signals };
+
+async function watchPageForRound(
+  config: PinboardConfig,
+  page: Page,
+  actor: string,
+  timeoutMs: number
+): Promise<WatchRoundOutcome> {
+  await ensureServerRunning(config);
+  const sseUrl = new URL(`${getBaseUrl(config)}/api/events`);
+  sseUrl.searchParams.set("watchPage", page.id);
+  sseUrl.searchParams.set("watcher", actor);
+
+  return new Promise<WatchRoundOutcome>((resolve, reject) => {
+    let settled = false;
+    let claiming = false;
+    let claimAgain = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let req: http.ClientRequest | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+    };
+
+    const finish = (outcome: WatchRoundOutcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onSigInt = () => finish({ status: "interrupted", signal: "SIGINT" });
+    const onSigTerm = () => finish({ status: "interrupted", signal: "SIGTERM" });
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finish({ status: "timeout" });
+      }, timeoutMs);
+    }
+
+    const tryClaim = async () => {
+      if (settled) return;
+      if (claiming) {
+        claimAgain = true;
+        return;
+      }
+      claiming = true;
+      try {
+        do {
+          claimAgain = false;
+          const res = await apiRequest<{ round: RevisionRound | null }>(
+            config,
+            `/api/pages/${encodeURIComponent(page.id)}/rounds/claim`,
+            {
+              method: "POST",
+              body: JSON.stringify({ actor }),
+            }
+          );
+          if (settled) return;
+          if (res.round) {
+            finish({ status: "round", round: res.round });
+            return;
+          }
+        } while (claimAgain && !settled);
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      } finally {
+        claiming = false;
+      }
+    };
+
+    req = http.request(
+      sseUrl,
+      {
+        method: "GET",
+        headers: { Accept: "text/event-stream" },
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          let errBody = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            errBody += chunk;
+          });
+          res.on("end", () => {
+            let msg = `Failed to connect watcher (HTTP ${res.statusCode})`;
+            try {
+              const parsed = JSON.parse(errBody) as { error?: string };
+              if (parsed.error) msg = parsed.error;
+            } catch {
+              // ignore
+            }
+            fail(new Error(msg));
+          });
+          return;
+        }
+
+        res.setEncoding("utf8");
+        let buf = "";
+        res.on("data", (chunk: string) => {
+          buf += chunk;
+          const frames = buf.split(/\r?\n\r?\n/);
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            const lines = frame.split(/\r?\n/);
+            const eventLine = lines.find((l) => l.startsWith("event:"));
+            const dataLines = lines
+              .filter((l) => l.startsWith("data:"))
+              .map((l) => l.slice(5).trim());
+            if (!eventLine || dataLines.length === 0) continue;
+            const eventName = eventLine.slice(6).trim();
+            if (eventName === "connected") {
+              void tryClaim();
+              continue;
+            }
+            if (eventName === "update") {
+              try {
+                const payload = JSON.parse(dataLines.join("\n")) as ServerEvent;
+                if (payload.type === "round:submitted" && payload.pageId === page.id) {
+                  void tryClaim();
+                }
+              } catch {
+                // ignore malformed frame
+              }
+            }
+          }
+        });
+
+        res.on("end", () => {
+          if (!settled) {
+            fail(new Error("Lost connection to Pinboard server while watching for revision rounds."));
+          }
+        });
+
+        res.on("error", (err) => {
+          if (!settled) fail(err);
+        });
+      }
+    );
+
+    req.setTimeout(0);
+    req.on("error", (err) => {
+      if (!settled) fail(err);
+    });
+    req.end();
+  });
 }
 
 export async function main(argv: string[]): Promise<void> {
@@ -1171,7 +1367,72 @@ export async function main(argv: string[]): Promise<void> {
 
     // ---------- Comments CRUD ----------
     if (cmd === "comments" || cmd === "comment") {
+      if (sub === "watch") {
+        const { project, page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+        const { actor } = getActor(flags);
+        const timeoutMs = parseDurationMs(getStr(flags, "timeout"), 30 * 60 * 1000);
+        const url = buildPageUrl(config, project, page!);
+        const outcome = await watchPageForRound(config, page!, actor, timeoutMs);
+
+        if (outcome.status === "interrupted") {
+          process.exitCode = outcome.signal === "SIGINT" ? 130 : 143;
+          return;
+        }
+
+        if (outcome.status === "timeout") {
+          output(
+            asJson,
+            { status: "timeout", project, page: page!, url },
+            `Timed out waiting for a revision round on ${project.name} / ${page!.title} (${url}).`
+          );
+          process.exitCode = 124;
+          return;
+        }
+
+        const round = outcome.round;
+        const comments = round.comments || [];
+        const lines = [
+          `Revision round #${round.number} (${round.id}) on ${project.name} / ${page!.title} — ${comments.length} ${
+            comments.length === 1 ? "comment" : "comments"
+          }`,
+          `URL: ${url}`,
+          "",
+          ...formatCommentLines(comments),
+        ];
+        output(
+          asJson,
+          { status: "round", round, project, page: page!, url, comments },
+          lines.join("\n").trimEnd()
+        );
+        return;
+      }
+
       if (sub === "list" || !sub) {
+        const roundId = getStr(flags, "round");
+        if (roundId) {
+          const res = await apiRequest<{
+            project: Project | null;
+            page: Page | null;
+            round: RevisionRound;
+          }>(config, `/api/rounds/${encodeURIComponent(roundId)}`);
+          const comments = res.round.comments || [];
+          const url = res.project && res.page ? buildPageUrl(config, res.project, res.page) : undefined;
+          const lines = [
+            `Revision round #${res.round.number} (${res.round.id}, ${res.round.status}) — ${comments.length} ${
+              comments.length === 1 ? "comment" : "comments"
+            }`,
+            ...(url ? [`URL: ${url}`] : []),
+            "",
+            ...formatCommentLines(comments),
+          ];
+          output(
+            asJson,
+            { round: res.round, project: res.project, page: res.page, url, comments },
+            lines.join("\n").trimEnd()
+          );
+          return;
+        }
+
         const status = getStr(flags, "status") || "open";
         const urlFlag = getStr(flags, "url");
         const urlParsed = urlFlag ? parsePinboardUrl(urlFlag) : {};
@@ -1533,6 +1794,70 @@ export async function main(argv: string[]): Promise<void> {
       }
 
       throw new Error(`Unknown comments subcommand: ${sub}`);
+    }
+
+    // ---------- Revision Rounds ----------
+    if (cmd === "rounds" || cmd === "round") {
+      if (sub === "list" || !sub) {
+        const { project, page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+        const activeOnly = getBool(flags, "active");
+        const q = new URLSearchParams();
+        if (activeOnly) q.set("activeOnly", "1");
+        const res = await apiRequest<{
+          page: Page;
+          rounds: RevisionRound[];
+          watchers: Array<{ id: string; actor: string; connectedAt: string }>;
+        }>(config, `/api/pages/${encodeURIComponent(page!.id)}/rounds?${q.toString()}`);
+        const lines = res.rounds.length
+          ? res.rounds.map(
+              (r) =>
+                `#${r.number} [${r.status.toUpperCase()}] (${r.id}) — ${r.commentIds.length} comment(s) · submitted by ${r.submittedBy} at ${r.submittedAt}`
+            )
+          : ["No revision rounds yet."];
+        output(asJson, { project, ...res }, lines.join("\n"));
+        return;
+      }
+
+      if (sub === "submit") {
+        const { project, page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ round: RevisionRound }>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/rounds`,
+          {
+            method: "POST",
+            body: JSON.stringify({ actor, actorType }),
+          }
+        );
+        output(
+          asJson,
+          { project, page: page!, round: res.round },
+          `Submitted revision round #${res.round.number} (${res.round.id}) with ${res.round.commentIds.length} comment(s)`
+        );
+        return;
+      }
+
+      if (sub === "complete" || sub === "cancel") {
+        const roundId = positionals[2] || getStr(flags, "id");
+        if (!roundId) throw new Error(`Provide round ID: \`pinboard rounds ${sub} <roundId>\``);
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ round: RevisionRound }>(
+          config,
+          `/api/rounds/${encodeURIComponent(roundId)}/${sub}`,
+          {
+            method: "POST",
+            body: JSON.stringify({ actor, actorType }),
+          }
+        );
+        output(
+          asJson,
+          res,
+          `${sub === "complete" ? "Completed" : "Cancelled"} revision round #${res.round.number} (${res.round.id})`
+        );
+        return;
+      }
+
+      throw new Error(`Unknown rounds subcommand: ${sub}`);
     }
 
     // ---------- History ----------

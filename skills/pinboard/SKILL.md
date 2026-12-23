@@ -127,6 +127,19 @@ EOF
 
 Always return the exact deep-link URL printed by `pinboard` (`http://localhost:4789/p/<project>/<page>`) as a clickable link plus a 1-line summary.
 
+### Optional Zero-Window-Switching Loop (`pinboard comments watch`)
+If your harness wakes you when a background shell command finishes (**Claude Code** and **Antigravity** do), you can start a watcher right after uploading so the user never has to switch back to your window after finishing their pins:
+
+```bash
+pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Code)" --json
+```
+
+- While `watch` is connected, Pinboard's Comments panel shows **Agent listening** and switches the primary action to **Send to agent (N)**.
+- When the user clicks **Send to agent**, Pinboard freezes the current batch of open comments into a unique revision round ID (`rnd_...`), wakes **at most one** listening watcher with the frozen payload (including coordinates and `cropFilePath` close-ups), and keeps any later comments cleanly separated for the next round.
+- Check `"status"` in the JSON output: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error).
+- For safe retries on an already-claimed round without re-waiting, run `pinboard comments list --round <roundId> --json`.
+- If your harness does not wake on background command exit (e.g. **Codex**), skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.
+
 ---
 
 ## Workflow 2: Read Feedback Directly, Apply Fixes & Reply
@@ -183,7 +196,9 @@ When the user says they left comments on Pinboard:
 | Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t> --slot <k>` |
 | Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
-| Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url>] --status open --json` |
+| Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url> \| --round <id>] --status open --json` |
+| Watch for submitted revision round | `pinboard comments watch [--page <slug> \| --url <url>] [--timeout 30m] --author "AI (...)" --json` |
+| List / submit / cancel / complete rounds | `pinboard rounds list\|submit --page <slug>` / `pinboard rounds cancel\|complete <roundId>` |
 | Add pin or area comment | `pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] --body "..."` |
 | Reply (+ attach / resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] [--commit <sha>] --author "AI (...)" [--resolve]` |
 | Resolve / Reopen | `pinboard comments resolve <id> [--commit <sha>]` / `pinboard comments reopen <id>` |

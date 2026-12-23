@@ -26,7 +26,7 @@ When a user asks you to install and use Pinboard from this repository:
 - `src/web/` — React + TypeScript + Vite infinite canvas UI (`App.tsx`, `canvas/layout.ts`, `hooks/useTheme.ts`, `components/`, `utils.ts`, `styles.css`) with click-to-pin & drag-to-highlight area comments, dark/light/system theming in the sidebar header, custom right-click context menu, non-blocking AI update banner, aspect-adaptive minimap, and live SSE sync.
 - `bin/pinboard.mjs` — CLI entrypoint with a Node `>= 24` runtime guard.
 - `skills/pinboard/SKILL.md` — Agent skill linked into Antigravity (`~/.agents/skills/pinboard`), Codex (`~/.codex/skills/pinboard`), and Claude Code (`~/.claude/skills/pinboard` if present).
-- `test/` — Fast unit tests (`unit.test.mjs`) and isolated API/SSE/CLI integration tests (`api-crud-sse.test.mjs`, `pinboard.test.mjs`).
+- `test/` — Fast unit tests (`unit.test.mjs`) and isolated API/SSE/CLI integration tests (`api-crud-sse.test.mjs`, `pinboard.test.mjs`, `revision-rounds.test.mjs`).
 
 ## Development Commands
 
