@@ -701,7 +701,11 @@ async function fetchClaimedRoundsBestEffort(
       `${getBaseUrl(config)}/api/pages/${encodeURIComponent(pageId)}/rounds?activeOnly=1`,
       { signal: controller.signal }
     );
-    if (!res.ok) return fallback;
+    if (!res.ok) {
+      controller.abort();
+      await res.body?.cancel().catch(() => {});
+      return fallback;
+    }
     const data = (await res.json()) as { rounds?: RevisionRound[] };
     if (!Array.isArray(data.rounds)) return fallback;
     return data.rounds
@@ -760,6 +764,7 @@ async function watchPageForRound(
     let latestClaimedRounds: RevisionRound[] = [];
     let timer: ReturnType<typeof setTimeout> | null = null;
     let interruptTimer: ReturnType<typeof setTimeout> | null = null;
+    let claimController: AbortController | null = null;
     let req: http.ClientRequest | null = null;
 
     const cleanup = () => {
@@ -770,6 +775,10 @@ async function watchPageForRound(
       if (interruptTimer) {
         clearTimeout(interruptTimer);
         interruptTimer = null;
+      }
+      if (claimController) {
+        claimController.abort();
+        claimController = null;
       }
       process.off("SIGINT", onSigInt);
       process.off("SIGTERM", onSigTerm);
@@ -838,6 +847,8 @@ async function watchPageForRound(
       try {
         do {
           claimAgain = false;
+          const controller = new AbortController();
+          claimController = controller;
           const res = await apiRequest<{
             round: RevisionRound | null;
             claimedRounds?: RevisionRound[];
@@ -847,8 +858,12 @@ async function watchPageForRound(
             {
               method: "POST",
               body: JSON.stringify({ actor }),
+              signal: controller.signal,
             }
           );
+          if (claimController === controller) {
+            claimController = null;
+          }
           if (settled) return;
           latestClaimedRounds = Array.isArray(res.claimedRounds) ? res.claimedRounds : [];
           if (res.round) {
@@ -866,6 +881,7 @@ async function watchPageForRound(
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
       } finally {
+        claimController = null;
         claiming = false;
       }
       if (!settled) {

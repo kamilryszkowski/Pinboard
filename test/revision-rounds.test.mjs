@@ -775,12 +775,13 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
 
     let claimMode = "deliver"; // "deliver" | "empty"
     let closeSseDuringClaim = false;
-    let stallRoundsList = false;
+    let roundsListMode = "ok"; // "ok" | "stall" | "slow-503"
     let stubClaimedRounds = [];
     let claimDelayMs = 220;
     let claimCount = 0;
     let onClaimReceived = null;
     let sseStreamRes = null;
+    const pendingTimers = [];
     const stalledResponses = [];
 
     const stubServer = http.createServer((req, res) => {
@@ -838,7 +839,8 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
             }
           }, 20);
         }
-        setTimeout(() => {
+        const t = setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
@@ -849,11 +851,24 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
             })
           );
         }, claimDelayMs);
+        pendingTimers.push(t);
         return;
       }
       if (req.method === "GET" && url.pathname === `/api/pages/${page.id}/rounds`) {
-        if (stallRoundsList) {
+        if (roundsListMode === "stall") {
           stalledResponses.push(res);
+          return;
+        }
+        if (roundsListMode === "slow-503") {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.flushHeaders();
+          stalledResponses.push(res);
+          const t = setTimeout(() => {
+            if (!res.destroyed && !res.writableEnded) {
+              res.end("service unavailable");
+            }
+          }, 2500);
+          pendingTimers.push(t);
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -900,7 +915,7 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       // 1. Timeout fires while claim is in flight, server claims & returns round -> CLI MUST deliver it (exit 0)
       claimMode = "deliver";
       closeSseDuringClaim = false;
-      stallRoundsList = false;
+      roundsListMode = "ok";
       stubClaimedRounds = [];
       claimDelayMs = 220;
       claimCount = 0;
@@ -1041,7 +1056,7 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       // 7. Stalled GET /rounds?activeOnly=1 on timeout -> bounded refresh aborts promptly and falls back to cached claimedRounds
       claimMode = "empty";
       closeSseDuringClaim = false;
-      stallRoundsList = true;
+      roundsListMode = "stall";
       claimDelayMs = 10;
       stubClaimedRounds = [
         {
@@ -1067,15 +1082,96 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
       ]);
       const stallElapsed = Date.now() - stallStart;
       assert.equal(stalledRes.code, 124, `Expected exit 124, got ${JSON.stringify(stalledRes)}`);
-      assert.ok(stallElapsed < 2500, `Expected prompt bounded timeout exit, took ${stallElapsed}ms`);
+      assert.ok(stallElapsed < 2000, `Expected prompt bounded timeout exit, took ${stallElapsed}ms`);
       const stalledJson = JSON.parse(stalledRes.stdout);
       assert.equal(stalledJson.status, "timeout");
       assert.deepEqual(
         stalledJson.claimedRounds?.map((r) => r.id),
         ["rnd_cached_claimed"]
       );
+
+      // 8. Non-2xx (503) GET /rounds with delayed body -> cancels body immediately and exits 124 without waiting for body
+      roundsListMode = "slow-503";
+      const slow503Start = Date.now();
+      const slow503Res = await runStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "100ms",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      const slow503Elapsed = Date.now() - slow503Start;
+      assert.equal(slow503Res.code, 124, `Expected exit 124, got ${JSON.stringify(slow503Res)}`);
+      assert.ok(slow503Elapsed < 1200, `Expected immediate exit after 503 headers, took ${slow503Elapsed}ms`);
+      assert.deepEqual(
+        JSON.parse(slow503Res.stdout).claimedRounds?.map((r) => r.id),
+        ["rnd_cached_claimed"]
+      );
+
+      // 9. Second SIGTERM during a long-stalled claim aborts the in-flight request and exits 143 immediately
+      claimMode = "deliver";
+      roundsListMode = "ok";
+      stubClaimedRounds = [];
+      claimDelayMs = 4000;
+      const doubleSigStart = Date.now();
+      const doubleSig = spawnStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "5s",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      onClaimReceived = () => {
+        onClaimReceived = null;
+        setTimeout(() => doubleSig.child.kill("SIGTERM"), 20);
+        setTimeout(() => doubleSig.child.kill("SIGTERM"), 70);
+      };
+      const doubleSigRes = await doubleSig.done;
+      const doubleSigElapsed = Date.now() - doubleSigStart;
+      assert.equal(doubleSigRes.code, 143, `Expected exit 143, got ${JSON.stringify(doubleSigRes)}`);
+      assert.ok(doubleSigElapsed < 1500, `Expected immediate exit on 2nd SIGTERM, took ${doubleSigElapsed}ms`);
+
+      // 10. Single SIGTERM during a 4s-stalled claim aborts the request at the 2s grace cap and exits 143 promptly
+      const graceCapStart = Date.now();
+      const graceCap = spawnStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "5s",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      onClaimReceived = () => {
+        onClaimReceived = null;
+        setTimeout(() => graceCap.child.kill("SIGTERM"), 20);
+      };
+      const graceCapRes = await graceCap.done;
+      const graceCapElapsed = Date.now() - graceCapStart;
+      assert.equal(graceCapRes.code, 143, `Expected exit 143, got ${JSON.stringify(graceCapRes)}`);
+      assert.ok(
+        graceCapElapsed < 3200,
+        `Expected exit bounded by 2s grace cap (not 4s claim delay), took ${graceCapElapsed}ms`
+      );
     } finally {
       onClaimReceived = null;
+      for (const t of pendingTimers) clearTimeout(t);
       if (sseStreamRes && !sseStreamRes.writableEnded) sseStreamRes.end();
       for (const r of stalledResponses) {
         if (!r.writableEnded) r.destroy();
