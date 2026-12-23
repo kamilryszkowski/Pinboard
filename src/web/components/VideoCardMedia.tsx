@@ -1,6 +1,7 @@
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import { Pause, Play, Volume2, VolumeX } from "lucide-react";
+import { formatVideoTime } from "../../shared/utils.js";
 
 interface VideoCardMediaProps {
   src: string;
@@ -8,14 +9,6 @@ interface VideoCardMediaProps {
   naturalHeight: number;
   title: string;
   stageEl: HTMLElement | null;
-}
-
-function formatTime(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-  const whole = Math.floor(seconds);
-  const mins = Math.floor(whole / 60);
-  const secs = whole % 60;
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
 export const VideoCardMedia: React.FC<VideoCardMediaProps> = ({
@@ -184,7 +177,7 @@ export const VideoCardMedia: React.FC<VideoCardMediaProps> = ({
         />
 
         <span className="video-time" aria-hidden="true">
-          {formatTime(currentTime)} / {formatTime(duration)}
+          {formatVideoTime(currentTime)} / {formatVideoTime(duration)}
         </span>
 
         <button

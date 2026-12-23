@@ -12,6 +12,7 @@ export type CanvasContextMenuState =
       revision: ItemRevision;
       pinX: number;
       pinY: number;
+      initialBody?: string;
     }
   | {
       kind: "note";
@@ -109,6 +110,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
                 y: menu.pinY,
                 screenX: menu.screenX,
                 screenY: menu.screenY,
+                initialBody: menu.initialBody,
               });
             }}
           >

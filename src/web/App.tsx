@@ -40,6 +40,7 @@ import {
 import {
   CommentPopover,
   type DraftPin,
+  hasDraftContent,
   type PendingAttachment,
 } from "./components/CommentPopover.js";
 import { EmptyPageCard, EmptyWorkspaceCard } from "./components/EmptyCanvasState.js";
@@ -181,10 +182,6 @@ function formatPendingAiUpdate(u: PendingAiUpdate): string {
     : `${total} new updates on ${target}`;
 }
 
-function hasDraftContent(d: DraftPin): boolean {
-  return d.body.trim().length > 0 || d.attachments.length > 0;
-}
-
 export const App: React.FC = () => {
   const canvasRef = useRef<InfiniteCanvasHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -301,7 +298,8 @@ export const App: React.FC = () => {
 
   const startNewDraft = useCallback((pos: Omit<DraftPin, "id" | "body" | "attachments">) => {
     const id = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const created: DraftPin = { ...pos, id, body: "", attachments: [] };
+    const initialBody = pos.initialBody ?? "";
+    const created: DraftPin = { ...pos, id, body: initialBody, attachments: [] };
     setDraftPins((prev) => [...prev.filter(hasDraftContent), created]);
     setActiveCommentId(null);
     setPopoverAnchor({ x: pos.screenX, y: pos.screenY });

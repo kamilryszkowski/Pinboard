@@ -4,7 +4,14 @@ import zlib from "node:zlib";
 import { getActor, getBool, getStr, getStrList, parseArgs } from "../src/cli/args.ts";
 import { computePinCropBounds, cropPngBuffer, ensureCommentCropFile } from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
-import { buildPagePath, computeDisplaySize, parseByteRange, slugify } from "../src/shared/utils.ts";
+import {
+  buildPagePath,
+  computeDisplaySize,
+  formatVideoTime,
+  formatVideoTimestampPrefix,
+  parseByteRange,
+  slugify,
+} from "../src/shared/utils.ts";
 import {
   computeDisplayLayout,
   formatRevisionOption,
@@ -655,5 +662,16 @@ describe("Shared utilities & image metadata unit tests", () => {
       formatRevisionOption(item.revisions[1], item),
       "Latest · v2 · Fixed padding (a1b2c3d)"
     );
+  });
+
+  it("formatVideoTime and formatVideoTimestampPrefix format minutes and seconds cleanly", () => {
+    assert.equal(formatVideoTime(0), "0:00");
+    assert.equal(formatVideoTime(7.9), "0:07");
+    assert.equal(formatVideoTime(65.2), "1:05");
+    assert.equal(formatVideoTime(600), "10:00");
+    assert.equal(formatVideoTime(-5), "0:00");
+    assert.equal(formatVideoTime(Number.NaN), "0:00");
+    assert.equal(formatVideoTimestampPrefix(14.8), "[0:14] ");
+    assert.equal(formatVideoTimestampPrefix(125.1), "[2:05] ");
   });
 });

@@ -50,6 +50,18 @@ export function isVideoMimeType(mimeType?: string | null): boolean {
   return clean === "video/mp4" || clean === "video/webm" || clean.startsWith("video/");
 }
 
+export function formatVideoTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const whole = Math.floor(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+export function formatVideoTimestampPrefix(seconds: number): string {
+  return `[${formatVideoTime(seconds)}] `;
+}
+
 export function parseByteRange(
   rangeHeader: string,
   totalSize: number
