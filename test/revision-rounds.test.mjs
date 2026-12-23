@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -504,5 +505,427 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
     ]);
     const badRes = await bad.done;
     assert.equal(badRes.code, 1);
+  });
+
+  it("reports unfinished claimed rounds in watch (JSON and human output) without reclaiming them", async () => {
+    const up = runCli(
+      ["upload", pngPath, "--project", "rounds-stale", "--page", "profile", "--slot", "p1", "--json"],
+      { json: true }
+    );
+    const itemId = up.items[0].id;
+
+    const c1 = runCli(
+      [
+        "comments",
+        "add",
+        "--project",
+        "rounds-stale",
+        "--page",
+        "profile",
+        "--item",
+        itemId,
+        "--x",
+        "15",
+        "--y",
+        "25",
+        "--body",
+        "Adjust avatar alignment",
+        "--json",
+      ],
+      { json: true }
+    ).comment;
+
+    const r1 = runCli(
+      ["rounds", "submit", "--project", "rounds-stale", "--page", "profile", "--json"],
+      { json: true }
+    ).round;
+
+    // Session A claims Round #1 and then exits without resolving it
+    const sessionA = runCli(
+      [
+        "comments",
+        "watch",
+        "--project",
+        "rounds-stale",
+        "--page",
+        "profile",
+        "--timeout",
+        "5s",
+        "--author",
+        "AI (Session A)",
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(sessionA.status, "round");
+    assert.equal(sessionA.round.id, r1.id);
+    assert.equal(sessionA.claimedRounds, undefined);
+
+    // Session B watches in --json mode with no new submitted rounds -> times out 124 and reports claimedRounds
+    const jsonTimeout = await spawnCli([
+      "comments",
+      "watch",
+      "--project",
+      "rounds-stale",
+      "--page",
+      "profile",
+      "--timeout",
+      "300ms",
+      "--author",
+      "AI (Session B)",
+      "--json",
+    ]).done;
+    assert.equal(jsonTimeout.code, 124);
+    assert.equal(jsonTimeout.stderr, "");
+    const jsonTimeoutParsed = JSON.parse(jsonTimeout.stdout);
+    assert.equal(jsonTimeoutParsed.status, "timeout");
+    assert.equal(jsonTimeoutParsed.claimedRounds?.length, 1);
+    assert.equal(jsonTimeoutParsed.claimedRounds[0].id, r1.id);
+    assert.equal(jsonTimeoutParsed.claimedRounds[0].claimedBy, "AI (Session A)");
+
+    // Session B watches in human mode -> immediately notifies on stderr and mentions unfinished round on timeout
+    const humanTimeout = await spawnCli([
+      "comments",
+      "watch",
+      "--project",
+      "rounds-stale",
+      "--page",
+      "profile",
+      "--timeout",
+      "300ms",
+      "--author",
+      "AI (Session B)",
+    ]).done;
+    assert.equal(humanTimeout.code, 124);
+    assert.match(humanTimeout.stderr, new RegExp(r1.id));
+    assert.match(humanTimeout.stderr, /AI \(Session A\)/);
+    assert.match(humanTimeout.stdout, new RegExp(r1.id));
+    assert.match(humanTimeout.stdout, /pinboard comments list --round/);
+    assert.match(humanTimeout.stdout, /pinboard rounds cancel/);
+
+    // Submit Round #2 while Round #1 is still claimed -> next watch claims Round #2 AND reports Round #1 in claimedRounds
+    const c2 = runCli(
+      [
+        "comments",
+        "add",
+        "--project",
+        "rounds-stale",
+        "--page",
+        "profile",
+        "--item",
+        itemId,
+        "--x",
+        "70",
+        "--y",
+        "80",
+        "--body",
+        "Tighten bio line height",
+        "--json",
+      ],
+      { json: true }
+    ).comment;
+    const r2 = runCli(
+      ["rounds", "submit", "--project", "rounds-stale", "--page", "profile", "--json"],
+      { json: true }
+    ).round;
+
+    const claimR2 = runCli(
+      [
+        "comments",
+        "watch",
+        "--project",
+        "rounds-stale",
+        "--page",
+        "profile",
+        "--timeout",
+        "5s",
+        "--author",
+        "AI (Session B)",
+        "--json",
+      ],
+      { json: true }
+    );
+    assert.equal(claimR2.status, "round");
+    assert.equal(claimR2.round.id, r2.id);
+    assert.deepEqual(
+      claimR2.claimedRounds?.map((r) => r.id),
+      [r1.id]
+    );
+
+    // Human mode when claiming Round #3 while Round #1 is still claimed mentions the earlier claimed round
+    runCli(["comments", "resolve", c2.id]);
+    const c3 = runCli(
+      [
+        "comments",
+        "add",
+        "--project",
+        "rounds-stale",
+        "--page",
+        "profile",
+        "--item",
+        itemId,
+        "--x",
+        "45",
+        "--y",
+        "45",
+        "--body",
+        "Check focus ring",
+        "--json",
+      ],
+      { json: true }
+    ).comment;
+    runCli(["rounds", "submit", "--project", "rounds-stale", "--page", "profile", "--json"], {
+      json: true,
+    });
+    const humanClaimR3 = await spawnCli([
+      "comments",
+      "watch",
+      "--project",
+      "rounds-stale",
+      "--page",
+      "profile",
+      "--timeout",
+      "5s",
+      "--author",
+      "AI (Session C)",
+    ]).done;
+    assert.equal(humanClaimR3.code, 0);
+    assert.match(humanClaimR3.stdout, /Revision round #3/);
+    assert.match(humanClaimR3.stdout, new RegExp(r1.id));
+
+    // Once all claimed rounds are resolved/cancelled, watch timeout omits claimedRounds
+    runCli(["comments", "resolve", c1.id]);
+    runCli(["comments", "resolve", c3.id]);
+    const cleanTimeout = await spawnCli([
+      "comments",
+      "watch",
+      "--project",
+      "rounds-stale",
+      "--page",
+      "profile",
+      "--timeout",
+      "200ms",
+      "--json",
+    ]).done;
+    assert.equal(cleanTimeout.code, 124);
+    assert.equal(JSON.parse(cleanTimeout.stdout).claimedRounds, undefined);
+  });
+
+  it("holds --timeout back while an in-flight claim request is pending so claimed rounds are never stranded", async () => {
+    const stubHome = path.join(tmpDir, "stub-home");
+    fs.mkdirSync(stubHome, { recursive: true });
+
+    const project = {
+      id: "proj_stub",
+      slug: "stub-proj",
+      name: "Stub Proj",
+      repoPath: null,
+      description: null,
+      createdAt: "2026-12-23T00:00:00.000Z",
+      updatedAt: "2026-12-23T00:00:00.000Z",
+    };
+    const page = {
+      id: "page_stub",
+      projectId: project.id,
+      parentId: null,
+      slug: "stub-page",
+      path: "stub-page",
+      title: "Stub Page",
+      description: null,
+      sortOrder: 0,
+      createdAt: "2026-12-23T00:00:00.000Z",
+      updatedAt: "2026-12-23T00:00:00.000Z",
+    };
+    const stubRound = {
+      id: "rnd_inflight1",
+      pageId: page.id,
+      number: 1,
+      status: "claimed",
+      commentIds: ["cmt_1"],
+      submittedBy: "Kamil",
+      submittedAt: "2026-12-23T00:00:00.000Z",
+      claimedBy: "AI (Tester)",
+      claimedAt: "2026-12-23T00:00:01.000Z",
+      completedAt: null,
+      comments: [
+        {
+          id: "cmt_1",
+          pageId: page.id,
+          itemId: null,
+          revisionId: null,
+          number: 1,
+          x: 10,
+          y: 20,
+          width: null,
+          height: null,
+          author: "Kamil",
+          authorType: "human",
+          body: "Check timeout race",
+          attachments: [],
+          status: "open",
+          resolvedBy: null,
+          resolvedAt: null,
+          resolvedCommitSha: null,
+          createdAt: "2026-12-23T00:00:00.000Z",
+          updatedAt: "2026-12-23T00:00:00.000Z",
+          replies: [],
+        },
+      ],
+    };
+
+    let claimMode = "deliver"; // "deliver" | "empty"
+    let claimCount = 0;
+    let sseStreamRes = null;
+
+    const stubServer = http.createServer((req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      const port = stubServer.address().port;
+      if (req.method === "GET" && url.pathname === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            name: "pinboard",
+            version: "0.0.0-test",
+            pid: process.pid,
+            port,
+            homeDir: stubHome,
+          })
+        );
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/workspace") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ projects: [{ ...project, pages: [page] }] }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        sseStreamRes = res;
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === `/api/pages/${page.id}/rounds/claim`) {
+        claimCount += 1;
+        // Delay longer than the CLI's --timeout (80ms) so the timer fires while claiming === true
+        if (claimMode === "empty" && sseStreamRes && !sseStreamRes.writableEnded) {
+          // Emit another round:submitted event mid-claim to verify no second claim starts after timeout
+          setTimeout(() => {
+            if (sseStreamRes && !sseStreamRes.writableEnded) {
+              sseStreamRes.write(
+                `event: update\ndata: ${JSON.stringify({
+                  type: "round:submitted",
+                  pageId: page.id,
+                  timestamp: new Date().toISOString(),
+                })}\n\n`
+              );
+            }
+          }, 20);
+        }
+        setTimeout(() => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              project,
+              page,
+              round: claimMode === "deliver" ? stubRound : null,
+              claimedRounds: [],
+            })
+          );
+        }, 220);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === `/api/pages/${page.id}/rounds`) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ page, rounds: [], watchers: [] }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+    });
+
+    await new Promise((resolve) => stubServer.listen(0, "127.0.0.1", resolve));
+    const stubPort = stubServer.address().port;
+    const stubEnv = {
+      ...baseEnv,
+      PINBOARD_HOME: stubHome,
+      PINBOARD_PORT: String(stubPort),
+    };
+
+    const runStubWatch = (args) => {
+      const child = spawn(process.execPath, [cliPath, ...args], {
+        cwd: tmpDir,
+        env: stubEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d) => {
+        stdout += d;
+      });
+      child.stderr.on("data", (d) => {
+        stderr += d;
+      });
+      return new Promise((resolve) => {
+        child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+      });
+    };
+
+    try {
+      // 1. Timeout fires while claim is in flight, server claims & returns round -> CLI MUST deliver it (exit 0)
+      claimMode = "deliver";
+      claimCount = 0;
+      const delivered = await runStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "80ms",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      assert.equal(delivered.code, 0, `Expected exit 0, got ${JSON.stringify(delivered)}`);
+      const deliveredJson = JSON.parse(delivered.stdout);
+      assert.equal(deliveredJson.status, "round");
+      assert.equal(deliveredJson.round.id, stubRound.id);
+      assert.equal(claimCount, 1);
+
+      // 2. Timeout fires while claim is in flight, claim returns null -> CLI exits 124 without firing a 2nd claim
+      claimMode = "empty";
+      claimCount = 0;
+      const timedOut = await runStubWatch([
+        "comments",
+        "watch",
+        "--project",
+        project.slug,
+        "--page",
+        page.slug,
+        "--timeout",
+        "80ms",
+        "--author",
+        "AI (Tester)",
+        "--json",
+      ]);
+      assert.equal(timedOut.code, 124, `Expected exit 124, got ${JSON.stringify(timedOut)}`);
+      const timedOutJson = JSON.parse(timedOut.stdout);
+      assert.equal(timedOutJson.status, "timeout");
+      assert.equal(claimCount, 1, "Should not start another claim request after timeout elapsed");
+    } finally {
+      if (sseStreamRes && !sseStreamRes.writableEnded) sseStreamRes.end();
+      await new Promise((resolve) => {
+        stubServer.close(() => resolve());
+        stubServer.closeAllConnections?.();
+      });
+    }
   });
 });
