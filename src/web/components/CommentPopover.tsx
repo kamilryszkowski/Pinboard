@@ -173,17 +173,19 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   const minLeft = (stageRect ? stageRect.left : 0) + 14;
   const maxRight = (stageRect ? stageRect.right : window.innerWidth) - 14;
   const minTop = (stageRect ? stageRect.top : 54) + 12;
-  const maxBottom = (stageRect ? stageRect.bottom : window.innerHeight) - 14;
 
   const popW = Math.min(350, Math.max(260, maxRight - minLeft));
-  const popH = draftPin ? (draftPin.attachments.length > 0 ? 275 : 210) : 400;
   let left = anchor.x + 36;
-  let top = anchor.y - 24;
   if (left + popW > maxRight) left = anchor.x - popW - 22;
   if (left + popW > maxRight) left = maxRight - popW;
   if (left < minLeft) left = minLeft;
-  if (top + popH > maxBottom) top = maxBottom - popH;
-  if (top < minTop) top = minTop;
+  const top = Math.max(minTop, anchor.y - 24);
+  const popoverStyle = {
+    left,
+    top,
+    // Shift up only when the popover's actual height exceeds the space below the pin.
+    transform: `translateY(min(0px, calc(100vh - ${top + 14}px - 100%)))`,
+  };
 
   const addFilesToDraft = async (files: File[]) => {
     if (!draftPin || files.length === 0) return;
@@ -280,7 +282,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     return (
       <div
         className={`comment-popover ${dropActive ? "drop-active" : ""}`}
-        style={{ left, top }}
+        style={popoverStyle}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onDragOver={(e) => {
@@ -425,7 +427,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   return (
     <div
       className={`comment-popover ${dropActive ? "drop-active" : ""}`}
-      style={{ left, top }}
+      style={popoverStyle}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onDragOver={(e) => {
