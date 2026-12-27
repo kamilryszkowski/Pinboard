@@ -1300,6 +1300,18 @@ export class PinboardDB {
           const nextBadge = input.badge !== undefined ? input.badge : existing.badge;
           const nextPairGroup = input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup;
           const nextSectionId = input.sectionId !== undefined ? input.sectionId : existing.sectionId;
+          const dedupWidth =
+            input.width !== undefined
+              ? input.width
+              : input.height !== undefined && input.naturalHeight > 0
+                ? Math.max(1, Math.round(input.height * (input.naturalWidth / input.naturalHeight)))
+                : null;
+          const dedupHeight =
+            input.height !== undefined
+              ? input.height
+              : input.width !== undefined && input.naturalWidth > 0
+                ? Math.max(1, Math.round(input.width * (input.naturalHeight / input.naturalWidth)))
+                : null;
           this.db
             .prepare(
               `UPDATE items
@@ -1321,8 +1333,8 @@ export class PinboardDB {
               nextSectionId,
               input.x ?? null,
               input.y ?? null,
-              input.width ?? null,
-              input.height ?? null,
+              dedupWidth,
+              dedupHeight,
               ts,
               existing.id
             );

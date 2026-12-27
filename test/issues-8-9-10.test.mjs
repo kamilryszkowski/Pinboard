@@ -3069,4 +3069,123 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(uPrev2.summary.unchanged, 1);
     assert.equal(uPrev2.summary.revised, 0);
   });
+
+  it("Round 11 review regressions: /pages/<B-id> + --page <A-id> conflict, deduped single-axis resize aspect ratio, clearing pair group in preview", () => {
+    // 1. Critical: --url /pages/<B-id> --page <A-id> (where B's slug equals slugify(A.id)) must fail
+    const r11A = path.join(tmpRoot, "r11-pg-a.json");
+    fs.writeFileSync(
+      r11A,
+      JSON.stringify({
+        project: "r11-id-conflict",
+        page: "page-a",
+        notes: [{ slotKey: "a-slot", title: "A", body: "On A" }],
+      })
+    );
+    const res11A = runJson(["batch", "--manifest", r11A]);
+    const page11AId = res11A.page.id;
+    const page11ASlug = page11AId.replace(/_/g, "-");
+
+    const r11B = path.join(tmpRoot, "r11-pg-b.json");
+    fs.writeFileSync(
+      r11B,
+      JSON.stringify({
+        project: "r11-id-conflict",
+        page: page11ASlug,
+        notes: [{ slotKey: "b-slot", title: "B", body: "On B" }],
+      })
+    );
+    const res11B = runJson(["batch", "--manifest", r11B]);
+    const urlPageB = `${baseUrl}/pages/${res11B.page.id}`;
+
+    const r11Attack = path.join(tmpRoot, "r11-attack.json");
+    fs.writeFileSync(
+      r11Attack,
+      JSON.stringify({
+        archiveOmitted: true,
+        notes: [{ slotKey: "x", title: "X", body: "Should fail" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r11Attack, "--url", urlPageB, "--page", page11AId, "--dry-run", "--json"]),
+      /Conflicting targets/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r11Attack, "--url", urlPageB, "--page", page11AId, "--json"]),
+      /Conflicting targets/i
+    );
+    const pgBAfter = runJson(["export", "--project", "r11-id-conflict", "--page", res11B.page.id, "--format", "json"]);
+    assert.equal(pgBAfter.items.some((i) => i.slotKey === "b-slot"), true);
+
+    // 2. Major: Resizing unchanged 400x800 image bytes with width: 400 derives height 800 (not 400x300)
+    const img400x800 = path.join(tmpRoot, "r11-400x800.png");
+    fs.writeFileSync(img400x800, makeSolidPng(400, 800, () => [50, 150, 210]));
+    const resizeInit = path.join(tmpRoot, "r11-resize-init.json");
+    fs.writeFileSync(
+      resizeInit,
+      JSON.stringify({
+        page: "r11-dedup-resize",
+        autoLayout: false,
+        sections: [{ title: "RBox" }],
+        items: [{ file: img400x800, section: "RBox", slotKey: "res-1", title: "Card", width: 150 }],
+      })
+    );
+    const resizeRes1 = runJson(["batch", "--manifest", resizeInit]);
+    assert.equal(resizeRes1.items[0].width, 150);
+    assert.equal(resizeRes1.items[0].height, 300);
+
+    const resizeGrow = path.join(tmpRoot, "r11-resize-grow.json");
+    fs.writeFileSync(
+      resizeGrow,
+      JSON.stringify({
+        page: "r11-dedup-resize",
+        autoLayout: false,
+        items: [{ file: img400x800, section: "RBox", slotKey: "res-1", title: "Card", width: 400 }],
+      })
+    );
+    const growPrev = runJson(["batch", "--manifest", resizeGrow, "--dry-run"]);
+    const growPub = runJson(["batch", "--manifest", resizeGrow]);
+    assert.equal(growPub.items[0].width, 400);
+    assert.equal(growPub.items[0].height, 800, "Deduped width-only resize must derive height 800, not retain 300");
+    assert.ok(growPrev.sectionOverflows?.length > 0);
+    assert.ok(growPub.sectionOverflows?.length > 0);
+    assert.equal(
+      growPrev.sectionOverflows[0].requiredBounds.height,
+      growPub.sectionOverflows[0].requiredBounds.height
+    );
+
+    // 3. Moderate: Clearing pair group with group: null in preview stacks new card in old group below it
+    const grpInit = path.join(tmpRoot, "r11-grp-clear-init.json");
+    fs.writeFileSync(
+      grpInit,
+      JSON.stringify({
+        page: "r11-grp-clear",
+        autoLayout: false,
+        sections: [{ title: "GBox" }],
+        items: [{ file: img400x800, section: "GBox", group: "pair-x", slotKey: "g-1", title: "G1", width: 150 }],
+      })
+    );
+    runJson(["batch", "--manifest", grpInit]);
+
+    const grpClear = path.join(tmpRoot, "r11-grp-clear-run.json");
+    fs.writeFileSync(
+      grpClear,
+      JSON.stringify({
+        page: "r11-grp-clear",
+        autoLayout: false,
+        items: [
+          { file: img400x800, section: "GBox", group: null, slotKey: "g-1", title: "G1", width: 150 },
+          { file: img400x800, section: "GBox", group: "pair-x", slotKey: "g-2", title: "G2", width: 150 },
+        ],
+      })
+    );
+    const gcPrev = runJson(["batch", "--manifest", grpClear, "--dry-run"]);
+    const gcPub = runJson(["batch", "--manifest", grpClear]);
+    assert.equal(gcPrev.slots.revised[0].pairGroup, null);
+    assert.ok(gcPrev.sectionOverflows?.length > 0, "Preview must predict overflow when group: null ungroups g-1");
+    assert.ok(gcPub.sectionOverflows?.length > 0, "Publish must report overflow when g-2 stacks below ungrouped g-1");
+    assert.equal(
+      gcPrev.sectionOverflows[0].requiredBounds.height,
+      gcPub.sectionOverflows[0].requiredBounds.height
+    );
+  });
 });

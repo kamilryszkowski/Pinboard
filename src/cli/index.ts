@@ -157,8 +157,9 @@ async function validateUrlPageIdConflicts(
 
   if (!flagProject && !flagPage && !flagParent && !flagRepoPath) return;
 
+  const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+
   if (flagProject || flagRepoPath) {
-    const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
     if (flagProject) {
       const explicitSlug = slugify(flagProject);
       const matched =
@@ -192,6 +193,15 @@ async function validateUrlPageIdConflicts(
 
   if (flagPage || flagParent) {
     const target = parseCanonicalPageTarget(flagPage || "", flagParent);
+    const projInTree = ws.projects.find((p) => p.id === detail.project.id);
+    if (projInTree) {
+      const resolvedByFlag = findMatchingPageInProject(projInTree.pages, target, { strictPath: true });
+      if (resolvedByFlag && resolvedByFlag.id !== detail.page.id) {
+        throw new Error(
+          `Conflicting targets: --page "${flagParent ? `${flagParent}/${flagPage || ""}` : flagPage}" (${resolvedByFlag.id}) does not match --url page "${detail.page.path}" (${detail.page.id})`
+        );
+      }
+    }
     const pageMatches =
       (target.parentPath === null && target.cleaned === detail.page.id) ||
       target.canonicalPath === detail.page.path ||
@@ -2652,6 +2662,7 @@ export async function main(argv: string[]): Promise<void> {
             if (changed) revisedSlots.push(info);
             else unchangedSlots.push(info);
 
+            const nextRefPairGroup = entry.group !== undefined ? entry.group : (existing.pairGroup ?? null);
             const curPos =
               entry.x !== undefined || entry.y !== undefined
                 ? { x: entry.x ?? existing.x, y: entry.y ?? existing.y }
@@ -2661,7 +2672,7 @@ export async function main(argv: string[]): Promise<void> {
                       targetSecId,
                       refW,
                       refH,
-                      entry.group ?? existing.pairGroup ?? null,
+                      nextRefPairGroup,
                       "column"
                     )
                   : { x: existing.x, y: existing.y };
@@ -2671,7 +2682,7 @@ export async function main(argv: string[]): Promise<void> {
               title: entry.title,
               kind: "reference",
               sectionId: targetSecId,
-              pairGroup: entry.group ?? existing.pairGroup ?? null,
+              pairGroup: nextRefPairGroup,
               x: curPos.x,
               y: curPos.y,
               width: refW,
@@ -2752,13 +2763,14 @@ export async function main(argv: string[]): Promise<void> {
             (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group) ||
             (entry.section !== undefined && targetSecId !== (existing.sectionId ?? null));
 
+          const nextImgPairGroup = entry.group !== undefined ? entry.group : (existing.pairGroup ?? null);
           const info = {
             kind: "image",
             itemId: existing.id,
             slotKey: entry.slotKey ?? null,
             title: entry.title,
             section: entry.section !== undefined ? entry.section : existingSecTitle,
-            pairGroup: entry.group ?? existing.pairGroup ?? null,
+            pairGroup: nextImgPairGroup,
             currentVersion: activeRev?.version ?? existing.revisions.length,
             nextVersion: sameContent ? (activeRev?.version ?? existing.revisions.length) : existing.revisions.length + 1,
             previousDimensions: activeRev
@@ -2785,7 +2797,7 @@ export async function main(argv: string[]): Promise<void> {
                     targetSecId,
                     projectedW,
                     projectedH,
-                    entry.group ?? existing.pairGroup ?? null,
+                    nextImgPairGroup,
                     "column"
                   )
                 : { x: existing.x, y: existing.y };
@@ -2795,7 +2807,7 @@ export async function main(argv: string[]): Promise<void> {
             title: entry.title || existing.title,
             kind: "image",
             sectionId: targetSecId,
-            pairGroup: entry.group ?? existing.pairGroup ?? null,
+            pairGroup: nextImgPairGroup,
             x: curPos.x,
             y: curPos.y,
             width: projectedW,
