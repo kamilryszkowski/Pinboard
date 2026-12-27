@@ -270,9 +270,12 @@ export function pushOverlappingSections(
         .filter(
           (other) =>
             other.id !== cur.id &&
+            other.x >= cur.x &&
             other.y < curBottom &&
             other.y + other.height > cur.y &&
-            (step.axis === "both" ? other.x >= step.prevRight - 1 || other.y < step.prevBottom : other.x >= cur.x)
+            (step.axis === "both"
+              ? other.x >= step.prevRight - 1 || (other.x > cur.x && other.y < step.prevBottom)
+              : true)
         )
         .sort((a, b) => a.x - b.x);
 
@@ -592,9 +595,18 @@ export function findCollisionFreePlacement(
     bh: number
   ) => ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
 
+  const sections = db.listSections(item.pageId);
+
   if (item.sectionId) {
-    const siblings = allActive.filter((other) => other.sectionId === item.sectionId);
-    const overlapsSibling = siblings.some((other) =>
+    const ownSec = sections.find((s) => s.id === item.sectionId);
+    const outOfOwnSection = Boolean(
+      ownSec &&
+        (item.x < ownSec.x ||
+          item.y < ownSec.y ||
+          item.x >= ownSec.x + ownSec.width ||
+          item.y >= ownSec.y + ownSec.height)
+    );
+    const overlapsAnyItem = allActive.some((other) =>
       rectsOverlap(
         item.x,
         item.y,
@@ -606,7 +618,21 @@ export function findCollisionFreePlacement(
         other.height + getCardChromeHeight(other)
       )
     );
-    if (!overlapsSibling) {
+    const overlapsOtherSection = sections.some(
+      (otherSec) =>
+        otherSec.id !== item.sectionId &&
+        rectsOverlap(
+          item.x,
+          item.y,
+          item.width,
+          item.height + itemChrome,
+          otherSec.x,
+          otherSec.y,
+          otherSec.width,
+          otherSec.height
+        )
+    );
+    if (!outOfOwnSection && !overlapsAnyItem && !overlapsOtherSection) {
       return { x: item.x, y: item.y, repositioned: false };
     }
     const next = computeNextPlacement(
@@ -622,7 +648,6 @@ export function findCollisionFreePlacement(
   }
 
   // Unsectioned item: check collisions against ALL active items AND ALL sections on the page
-  const sections = db.listSections(item.pageId);
   const collidesOnCanvas = (cx: number, cy: number): boolean => {
     for (const other of allActive) {
       if (

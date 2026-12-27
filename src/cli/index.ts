@@ -2107,8 +2107,15 @@ export async function main(argv: string[]): Promise<void> {
         const chrome = existing.kind === "image" ? 76 : 24;
         const others = Array.from(projectedById.values()).filter((p) => p.id !== existing.id);
         if (targetSecId) {
-          const siblings = others.filter((p) => p.sectionId === targetSecId);
-          const overlapsSibling = siblings.some((other) =>
+          const ownSec = projectedSectionById.get(targetSecId);
+          const outOfOwnSection = Boolean(
+            ownSec &&
+              (existing.x < ownSec.x ||
+                existing.y < ownSec.y ||
+                existing.x >= ownSec.x + ownSec.width ||
+                existing.y >= ownSec.y + ownSec.height)
+          );
+          const overlapsAnyItem = others.some((other) =>
             rectsOverlap(
               existing.x,
               existing.y,
@@ -2120,7 +2127,21 @@ export async function main(argv: string[]): Promise<void> {
               other.height + (other.kind === "image" ? 76 : 24)
             )
           );
-          if (!overlapsSibling) {
+          const overlapsOtherSection = projectedSections.some(
+            (otherSec) =>
+              otherSec.id !== targetSecId &&
+              rectsOverlap(
+                existing.x,
+                existing.y,
+                width,
+                height + chrome,
+                otherSec.x,
+                otherSec.y,
+                otherSec.width,
+                otherSec.height
+              )
+          );
+          if (!outOfOwnSection && !overlapsAnyItem && !overlapsOtherSection) {
             return { x: existing.x, y: existing.y };
           }
           return projectNextPos(targetSecId, pairGroup, "column");
@@ -2231,7 +2252,13 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      for (const entry of manifest.items || []) {
+      // Match publish's exact two-pass placement schedule: Pass 1 = images, Pass 2 = references
+      const previewItemsOrdered = [
+        ...(manifest.items || []).filter((entry) => !(entry.refSlotKey || entry.refSection)),
+        ...(manifest.items || []).filter((entry) => Boolean(entry.refSlotKey || entry.refSection)),
+      ];
+
+      for (const entry of previewItemsOrdered) {
         const existing = entry.slotKey ? existingBySlot.get(entry.slotKey) : undefined;
         const isRef = Boolean(entry.refSlotKey || entry.refSection);
         const targetSecId =
@@ -2280,9 +2307,15 @@ export async function main(argv: string[]): Promise<void> {
             const targetSecChanged =
               (!nextRefSlotKey && nextRefSectionSlug !== existingRefSectionSlug) ||
               (entry.refSection !== undefined && nextRefSectionSlug !== existingRefSectionSlug);
+            const geomChanged =
+              (entry.x !== undefined && entry.x !== existing.x) ||
+              (entry.y !== undefined && entry.y !== existing.y) ||
+              (entry.width !== undefined && entry.width !== existing.width) ||
+              (entry.height !== undefined && entry.height !== existing.height);
             const changed =
               wasArchived ||
               sectionChanged ||
+              geomChanged ||
               existing.title !== entry.title ||
               targetSlotChanged ||
               targetSecChanged ||
@@ -2334,10 +2367,18 @@ export async function main(argv: string[]): Promise<void> {
         const primaryFile = path.resolve(baseDir, entry.afterFile || entry.file!);
         const fileInfo = fileInfoByPath.get(primaryFile)!;
         const nextDisplay = computeDisplaySize(fileInfo.width, fileInfo.height);
-        const nextW = entry.width ?? nextDisplay.width;
-        const nextH = entry.width
-          ? Math.max(1, Math.round(nextW * (fileInfo.height / Math.max(1, fileInfo.width))))
-          : nextDisplay.height;
+        const explicitW =
+          entry.width ??
+          (entry.height !== undefined && fileInfo.height > 0
+            ? Math.max(1, Math.round(entry.height * (fileInfo.width / fileInfo.height)))
+            : undefined);
+        const explicitH =
+          entry.height ??
+          (entry.width !== undefined && fileInfo.width > 0
+            ? Math.max(1, Math.round(entry.width * (fileInfo.height / fileInfo.width)))
+            : undefined);
+        const nextW = explicitW ?? nextDisplay.width;
+        const nextH = explicitH ?? nextDisplay.height;
 
         if (!existing) {
           newSlots.push({
@@ -2374,7 +2415,15 @@ export async function main(argv: string[]): Promise<void> {
           const existingSecTitle = existing.sectionId
             ? existingSectionById.get(existing.sectionId)?.title ?? null
             : null;
+          const projectedW = sameContent ? (explicitW ?? existing.width) : nextW;
+          const projectedH = sameContent ? (explicitH ?? existing.height) : nextH;
+          const geomChanged =
+            (entry.x !== undefined && entry.x !== existing.x) ||
+            (entry.y !== undefined && entry.y !== existing.y) ||
+            projectedW !== existing.width ||
+            projectedH !== existing.height;
           const metadataChanged =
+            geomChanged ||
             (entry.title && entry.title !== existing.title) ||
             (entry.caption !== undefined && entry.caption !== existing.caption) ||
             (entry.badge !== undefined && entry.badge !== existing.badge) ||
@@ -2412,8 +2461,8 @@ export async function main(argv: string[]): Promise<void> {
                 ? projectRestoredPos(
                     existing,
                     targetSecId,
-                    sameContent ? existing.width : nextW,
-                    sameContent ? existing.height : nextH,
+                    projectedW,
+                    projectedH,
                     entry.group ?? existing.pairGroup ?? null,
                     "column"
                   )
@@ -2427,8 +2476,8 @@ export async function main(argv: string[]): Promise<void> {
             pairGroup: entry.group ?? existing.pairGroup ?? null,
             x: curPos.x,
             y: curPos.y,
-            width: sameContent ? existing.width : nextW,
-            height: sameContent ? existing.height : nextH,
+            width: projectedW,
+            height: projectedH,
           });
         }
       }

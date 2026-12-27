@@ -459,10 +459,11 @@ export class PinboardDB {
       }
     }
 
-    const baseSlug = slugify(input.slug || input.name);
+    const rawKey = (input.slug || input.name).trim();
+    const baseSlug = slugify(rawKey);
     let slug = baseSlug;
     let displayName = input.name.trim();
-    const existing = this.getProject(baseSlug);
+    const existing = this.getProject(rawKey) || this.getProject(baseSlug);
 
     if (existing) {
       // Reuse existing project if no repoPath conflict exists
@@ -978,7 +979,21 @@ export class PinboardDB {
   deleteSection(sectionId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getSection(sectionId);
     if (!existing) return false;
+    const activeReferrers = this.listItems(existing.pageId).filter(
+      (other) =>
+        other.kind === "reference" &&
+        other.refSectionId === existing.id &&
+        !other.refItemId &&
+        !other.refSlotKey
+    );
+    if (activeReferrers.length > 0) {
+      const labels = activeReferrers.map((r) => r.slotKey || r.title).join(", ");
+      throw new Error(
+        `Cannot delete section "${existing.title}" because active reference(s) still target it: ${labels}. Delete, archive, or retarget those references first.`
+      );
+    }
     const page = this.getPageById(existing.pageId);
+    this.db.prepare(`UPDATE items SET ref_section_id = NULL WHERE ref_section_id = ?`).run(existing.id);
     this.db.prepare(`DELETE FROM sections WHERE id = ?`).run(existing.id);
     this.recordHistory({
       projectId: page?.projectId ?? null,
@@ -1206,6 +1221,8 @@ export class PinboardDB {
                SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
                    badge = COALESCE(?, badge), pair_group = COALESCE(?, pair_group),
                    section_id = COALESCE(?, section_id),
+                   x = COALESCE(?, x), y = COALESCE(?, y),
+                   width = COALESCE(?, width), height = COALESCE(?, height),
                    archived_at = NULL, archived_by = NULL, archived_reason = NULL,
                    updated_at = ?
                WHERE id = ?`
@@ -1217,6 +1234,10 @@ export class PinboardDB {
               input.badge ?? null,
               input.pairGroup ?? null,
               input.sectionId ?? null,
+              input.x ?? null,
+              input.y ?? null,
+              input.width ?? null,
+              input.height ?? null,
               ts,
               existing.id
             );
@@ -1267,11 +1288,17 @@ export class PinboardDB {
         );
 
       const display = computeDisplaySize(input.naturalWidth, input.naturalHeight);
-      const newWidth = input.width ?? display.width;
       const aspect = input.naturalHeight / Math.max(1, input.naturalWidth);
-      const newHeight = input.width
-        ? Math.max(1, Math.round(newWidth * aspect))
-        : display.height;
+      const newWidth =
+        input.width ??
+        (input.height !== undefined && input.naturalHeight > 0
+          ? Math.max(1, Math.round(input.height * (input.naturalWidth / input.naturalHeight)))
+          : display.width);
+      const newHeight =
+        input.height ??
+        (input.width !== undefined && input.naturalWidth > 0
+          ? Math.max(1, Math.round(newWidth * aspect))
+          : display.height);
 
       this.db
         .prepare(
@@ -1279,6 +1306,7 @@ export class PinboardDB {
            SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
                badge = COALESCE(?, badge), pair_group = COALESCE(?, pair_group),
                section_id = COALESCE(?, section_id),
+               x = COALESCE(?, x), y = COALESCE(?, y),
                width = ?, height = ?, current_revision_id = ?,
                archived_at = NULL, archived_by = NULL, archived_reason = NULL,
                updated_at = ?
@@ -1291,6 +1319,8 @@ export class PinboardDB {
           input.badge ?? null,
           input.pairGroup ?? null,
           input.sectionId ?? null,
+          input.x ?? null,
+          input.y ?? null,
           newWidth,
           newHeight,
           revId,
@@ -1325,8 +1355,16 @@ export class PinboardDB {
 
     // Create new item + v1 revision
     const display = computeDisplaySize(input.naturalWidth, input.naturalHeight);
-    const width = input.width ?? display.width;
-    const height = input.height ?? display.height;
+    const width =
+      input.width ??
+      (input.height !== undefined && input.naturalHeight > 0
+        ? Math.max(1, Math.round(input.height * (input.naturalWidth / input.naturalHeight)))
+        : display.width);
+    const height =
+      input.height ??
+      (input.width !== undefined && input.naturalWidth > 0
+        ? Math.max(1, Math.round(width * (input.naturalHeight / input.naturalWidth)))
+        : display.height);
 
     const itemId = makeId("item");
     const revId = makeId("rev");
@@ -1618,6 +1656,10 @@ export class PinboardDB {
         badge: input.badge !== undefined ? input.badge : existing.badge,
         pairGroup: input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup,
         sectionId: input.sectionId !== undefined ? input.sectionId : existing.sectionId,
+        x: input.x,
+        y: input.y,
+        width: input.width,
+        height: input.height,
         refItemId,
         refSlotKey,
         refSectionId,

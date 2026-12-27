@@ -10,6 +10,7 @@ import {
   computePinCropBounds,
   cropJpegBuffer,
   cropPngBuffer,
+  decodeJpegFrameDetailed,
   ensureCommentCropFile,
   resolveCommentCrop,
 } from "../src/server/image-crop.ts";
@@ -924,8 +925,9 @@ describe("Shared utilities & image metadata unit tests", () => {
       assert.ok(largeTruncRes.cropBounds);
       assert.ok(largeTruncRes.cropUnavailableReason?.includes("truncated"));
 
-      // Large valid 4:2:0 JPEG exceeding built-in coefficient budget (2000x5600) with odd-width crop (301x320):
-      // when ffmpeg is installed, `exact=1` must produce exact 301x320 PNG instead of rounding to 300x320.
+      // Large valid 4:2:0 JPEG exceeding built-in 32M coefficient budget (2000x11000 = 33M coeffs)
+      // with odd-width crop (301x320): prove pure-JS returns `unsupported` and ffmpeg `exact=1`
+      // produces exact 301x320 PNG instead of rounding to 300x320.
       const hasFfmpeg =
         spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
       if (hasFfmpeg) {
@@ -939,7 +941,7 @@ describe("Shared utilities & image metadata unit tests", () => {
             "-f",
             "lavfi",
             "-i",
-            "color=c=0x1e64c8:s=2000x5600",
+            "color=c=0x1e64c8:s=2000x11000",
             "-frames:v",
             "1",
             "-pix_fmt",
@@ -949,17 +951,23 @@ describe("Shared utilities & image metadata unit tests", () => {
           { stdio: "ignore" }
         );
         if (gen.status === 0 && fs.existsSync(bigValidPath)) {
+          const decodedCheck = decodeJpegFrameDetailed(fs.readFileSync(bigValidPath));
+          assert.equal(
+            decodedCheck.status,
+            "unsupported",
+            "2000x11000 4:2:0 JPEG must exceed built-in coefficient budget so external fallback is exercised"
+          );
           const oddCropRes = resolveCommentCrop({
             assetsDir,
             cropsDir,
             assetFilename: "big-valid-420.jpg",
             mimeType: "image/jpeg",
             naturalWidth: 2000,
-            naturalHeight: 5600,
+            naturalHeight: 11000,
             x: 10,
             y: 10,
             width: 15.05, // 2000 * 0.1505 = 301 (odd width!)
-            height: 5.72, // ~320
+            height: 2.91, // ~320
             disableExternalDecoders: false,
           });
           assert.ok(oddCropRes.cropFilePath && fs.existsSync(oddCropRes.cropFilePath), "Expected exact odd-width ffmpeg crop to succeed");

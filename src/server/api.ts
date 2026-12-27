@@ -762,7 +762,12 @@ async function handleRequest(
     if (method === "DELETE") {
       const existing = db.getSection(sectionId);
       const { actor, actorType } = extractActorFromHeaders(req);
-      const ok = db.deleteSection(sectionId, actor, actorType);
+      let ok: boolean;
+      try {
+        ok = db.deleteSection(sectionId, actor, actorType);
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : "Cannot delete section");
+      }
       if (!ok) throw new HttpError(404, "Section not found");
       events.broadcast({ type: "page:changed", pageId: existing?.pageId });
       sendJson(res, 200, { ok: true });
@@ -848,8 +853,18 @@ async function handleRequest(
     }
 
     const displaySize = computeDisplaySize(meta.width, meta.height);
-    const width = body.width ?? displaySize.width;
-    const height = body.height ?? displaySize.height;
+    const explicitWidth =
+      body.width ??
+      (body.height !== undefined && meta.height > 0
+        ? Math.max(1, Math.round(body.height * (meta.width / meta.height)))
+        : undefined);
+    const explicitHeight =
+      body.height ??
+      (body.width !== undefined && meta.width > 0
+        ? Math.max(1, Math.round(body.width * (meta.height / meta.width)))
+        : undefined);
+    const width = explicitWidth ?? displaySize.width;
+    const height = explicitHeight ?? displaySize.height;
 
     const existingForSlot =
       body.replaceItemId
@@ -888,8 +903,8 @@ async function handleRequest(
         pairGroup,
         x,
         y,
-        width,
-        height,
+        width: explicitWidth,
+        height: explicitHeight,
         assetFilename,
         contentHash,
         mimeType: meta.mimeType,

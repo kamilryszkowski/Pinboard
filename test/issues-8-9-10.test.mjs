@@ -1774,4 +1774,204 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(switchPrev.summary.revised, 1);
     assert.equal(switchPrev.summary.unchanged, 0);
   });
+
+  it("Round 5 review regressions: project ID targeting, column-swap restore, right-section both-axis push, ref-before-image preview, manual sizing & ref geom, section delete ref guard", async () => {
+    const boxesOverlap = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+
+    // 1. Critical: Passing an existing proj_... ID previews and publishes to the EXACT same project
+    const idProjInit = path.join(tmpRoot, "r5-proj-id-init.json");
+    fs.writeFileSync(
+      idProjInit,
+      JSON.stringify({
+        project: "r5-id-target",
+        page: "board",
+        notes: [{ slotKey: "id-keep", title: "Old Card", body: "Initial" }],
+      })
+    );
+    const idInitRes = runJson(["batch", "--manifest", idProjInit]);
+    const projId = idInitRes.project.id;
+    assert.ok(projId.startsWith("proj_"));
+
+    const idProjNext = path.join(tmpRoot, "r5-proj-id-next.json");
+    fs.writeFileSync(
+      idProjNext,
+      JSON.stringify({
+        project: projId,
+        page: "board",
+        archiveOmitted: true,
+        notes: [{ slotKey: "id-new", title: "New Card", body: "Replacement" }],
+      })
+    );
+    const idPrev = runJson(["batch", "--manifest", idProjNext, "--dry-run"]);
+    assert.equal(idPrev.project.id, projId);
+    assert.equal(idPrev.summary.toArchive, 1);
+    const idPub = runJson(["batch", "--manifest", idProjNext]);
+    assert.equal(idPub.project.id, projId);
+    assert.equal(idPub.archived.length, 1);
+    assert.equal(idPub.archived[0].slotKey, "id-keep");
+
+    // 2. Major: Restoring an archived card after swapping columns places it inside its relocated section without overlap
+    const swapInit = path.join(tmpRoot, "r5-swap-init.json");
+    fs.writeFileSync(
+      swapInit,
+      JSON.stringify({
+        page: "r5-col-swap",
+        columns: [["Sec A"], ["Sec B"]],
+        notes: [
+          { slotKey: "card-a", section: "Sec A", title: "Card A", body: "In A" },
+          { slotKey: "card-b", section: "Sec B", title: "Card B", body: "In B" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", swapInit]);
+    runJson(["item", "archive", "--page", "r5-col-swap", "--slot", "card-a"]);
+    // Swap columns B <-> A
+    const swapCols = path.join(tmpRoot, "r5-swap-cols.json");
+    fs.writeFileSync(
+      swapCols,
+      JSON.stringify({
+        page: "r5-col-swap",
+        columns: [["Sec B"], ["Sec A"]],
+        notes: [{ slotKey: "card-b", section: "Sec B", title: "Card B", body: "In B" }],
+      })
+    );
+    runJson(["batch", "--manifest", swapCols]);
+    runJson(["item", "unarchive", "--page", "r5-col-swap", "--slot", "card-a"]);
+
+    const swapExport = runJson(["export", "--page", "r5-col-swap", "--format", "json"]);
+    const secA = swapExport.sections.find((s) => s.title === "Sec A");
+    const secB = swapExport.sections.find((s) => s.title === "Sec B");
+    const cardA = swapExport.items.find((i) => i.slotKey === "card-a");
+    const cardB = swapExport.items.find((i) => i.slotKey === "card-b");
+    assert.equal(boxesOverlap(secA, secB), false, "Swapped sections must not overlap after restore");
+    assert.equal(
+      boxesOverlap(
+        { x: cardA.x, y: cardA.y, width: cardA.width, height: cardA.height + 24 },
+        { x: cardB.x, y: cardB.y, width: cardB.width, height: cardB.height + 24 }
+      ),
+      false,
+      "Restored card A must not overlap card B"
+    );
+    assert.ok(cardA.x >= secA.x && cardA.x + cardA.width <= secA.x + secA.width, "Restored card A must sit inside relocated Sec A");
+
+    // 3. Major: Growing right-hand section B in both width & height must NOT move left-hand section A past B
+    const squareImg = path.join(tmpRoot, "r5-square-900.png");
+    fs.writeFileSync(squareImg, makeSolidPng(900, 900, () => [30, 140, 210]));
+    const rightGrowInit = path.join(tmpRoot, "r5-right-grow-init.json");
+    fs.writeFileSync(
+      rightGrowInit,
+      JSON.stringify({
+        page: "r5-right-grow",
+        columns: [["Col Left"], ["Col Right"]],
+        notes: [
+          { slotKey: "left-n", section: "Col Left", title: "Left Note", body: "Stays left" },
+          { slotKey: "right-n", section: "Col Right", title: "Right Note", body: "Right" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", rightGrowInit]);
+    const beforeGrow = runJson(["export", "--page", "r5-right-grow", "--format", "json"]);
+    const leftXBefore = beforeGrow.sections.find((s) => s.title === "Col Left").x;
+
+    // Add a large square image to Col Right with fitSections to expand Col Right in both width and height
+    const rightGrowAdd = path.join(tmpRoot, "r5-right-grow-add.json");
+    fs.writeFileSync(
+      rightGrowAdd,
+      JSON.stringify({
+        page: "r5-right-grow",
+        autoLayout: false,
+        fitSections: true,
+        items: [{ file: squareImg, section: "Col Right", slotKey: "right-sq", title: "Big Square" }],
+      })
+    );
+    runJson(["batch", "--manifest", rightGrowAdd]);
+    const afterGrow = runJson(["export", "--page", "r5-right-grow", "--format", "json"]);
+    const colLeftAfter = afterGrow.sections.find((s) => s.title === "Col Left");
+    const colRightAfter = afterGrow.sections.find((s) => s.title === "Col Right");
+    assert.equal(colLeftAfter.x, leftXBefore, "Left-hand section must stay in place when right-hand section grows");
+    assert.ok(colLeftAfter.x < colRightAfter.x, "Left column must remain left of Right column");
+
+    // 4. Major: Reference preceding a manually positioned image in manifest.items produces matching overflow in preview & publish
+    const refBeforeImg = path.join(tmpRoot, "r5-ref-before-img.json");
+    fs.writeFileSync(
+      refBeforeImg,
+      JSON.stringify({
+        page: "r5-ref-order-ovf",
+        autoLayout: false,
+        sections: [{ title: "Mixed" }],
+        items: [
+          { refSlotKey: "man-img", section: "Mixed", slotKey: "early-ref", title: "Early Ref" },
+          { file: squareImg, section: "Mixed", slotKey: "man-img", title: "Manual Img", x: 128, y: 168, width: 320, height: 320 },
+        ],
+      })
+    );
+    const rbiPrev = runJson(["batch", "--manifest", refBeforeImg, "--dry-run"]);
+    const rbiPub = runJson(["batch", "--manifest", refBeforeImg]);
+    assert.ok(rbiPrev.sectionOverflows?.length > 0, "Preview must predict overflow when ref precedes manual image");
+    assert.ok(rbiPub.sectionOverflows?.length > 0, "Publish must report overflow when ref precedes manual image");
+    assert.equal(
+      rbiPrev.sectionOverflows[0].requiredBounds.height,
+      rbiPub.sectionOverflows[0].requiredBounds.height
+    );
+
+    // 5. Major: Manual width-only image preserves aspect ratio (200x200, not 200x720) & existing ref geometry updates work
+    const sizingManifest = path.join(tmpRoot, "r5-sizing.json");
+    fs.writeFileSync(
+      sizingManifest,
+      JSON.stringify({
+        page: "r5-sizing",
+        autoLayout: false,
+        items: [
+          { file: squareImg, slotKey: "sq-200", title: "Square 200", width: 200 },
+          { refSlotKey: "sq-200", slotKey: "ref-geom", title: "Geom Ref", x: 500, y: 100, width: 300, height: 140 },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", sizingManifest]);
+    const sizingExport1 = runJson(["export", "--page", "r5-sizing", "--format", "json"]);
+    const sq200 = sizingExport1.items.find((i) => i.slotKey === "sq-200");
+    assert.equal(sq200.width, 200);
+    assert.equal(sq200.height, 200, "900x900 image with width: 200 must publish as 200x200, not 200x720");
+
+    // Now update existing reference geometry
+    const refGeomUpdate = path.join(tmpRoot, "r5-ref-geom-upd.json");
+    fs.writeFileSync(
+      refGeomUpdate,
+      JSON.stringify({
+        page: "r5-sizing",
+        autoLayout: false,
+        items: [{ refSlotKey: "sq-200", slotKey: "ref-geom", title: "Geom Ref", x: 640, y: 260, width: 420, height: 180 }],
+      })
+    );
+    const refGeomPrev = runJson(["batch", "--manifest", refGeomUpdate, "--dry-run"]);
+    assert.equal(refGeomPrev.summary.revised, 1, "Reference geometry update must be classified as revised");
+    runJson(["batch", "--manifest", refGeomUpdate]);
+    const sizingExport2 = runJson(["export", "--page", "r5-sizing", "--format", "json"]);
+    const refGeomAfter = sizingExport2.items.find((i) => i.slotKey === "ref-geom");
+    assert.equal(refGeomAfter.x, 640);
+    assert.equal(refGeomAfter.y, 260);
+    assert.equal(refGeomAfter.width, 420);
+    assert.equal(refGeomAfter.height, 180);
+
+    // 6. Major: Deleting a referenced section returns HTTP 400 and preserves the section
+    const secRefInit = path.join(tmpRoot, "r5-sec-del-guard.json");
+    fs.writeFileSync(
+      secRefInit,
+      JSON.stringify({
+        page: "r5-sec-del-guard",
+        sections: [{ title: "Protected Sec" }],
+        items: [{ refSection: "Protected Sec", slotKey: "sec-ptr", title: "Section Pointer" }],
+      })
+    );
+    runJson(["batch", "--manifest", secRefInit]);
+    const secGuardExport = runJson(["export", "--page", "r5-sec-del-guard", "--format", "json"]);
+    const protectedSecId = secGuardExport.sections.find((s) => s.title === "Protected Sec").id;
+    const delSecRes = await fetch(`http://127.0.0.1:${port}/api/sections/${encodeURIComponent(protectedSecId)}`, {
+      method: "DELETE",
+    });
+    assert.equal(delSecRes.status, 400, "Deleting a section targeted by an active reference must return 400");
+    const secGuardAfter = runJson(["export", "--page", "r5-sec-del-guard", "--format", "json"]);
+    assert.equal(secGuardAfter.sections.some((s) => s.id === protectedSecId), true);
+  });
 });
