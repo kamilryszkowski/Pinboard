@@ -225,9 +225,11 @@ export function fitSectionBounds(
 }
 
 /**
- * When a section grows rightward and/or downward (e.g. after restoring a card or pair),
- * shifts any overlapping neighboring sections (along with their child items) right and/or
- * down so sections and their contents never overlap.
+ * When a section grows in any direction (left, up, right, or down — e.g. after fitting
+ * an overflow or restoring a card/pair), resolves overlaps against neighboring sections:
+ * - Leftward/upward growth that collides with a left/upper neighbor shifts the expanded
+ *   section (and its children) right/down clear of that neighbor, then propagates right/down.
+ * - Rightward/downward growth shifts overlapping neighbors (and their children) right/down.
  */
 export function pushOverlappingSections(
   db: PinboardDB,
@@ -238,13 +240,73 @@ export function pushOverlappingSections(
 ): void {
   const expanded = db.getSection(expandedSectionId);
   if (!expanded) return;
-  const grewRight = expanded.x + expanded.width > prevBounds.x + prevBounds.width;
-  const grewDown = expanded.y + expanded.height > prevBounds.y + prevBounds.height;
-  if (!grewRight && !grewDown) return;
+  const grewLeft = expanded.x < prevBounds.x;
+  const grewUp = expanded.y < prevBounds.y;
+  let grewRight = expanded.x + expanded.width > prevBounds.x + prevBounds.width;
+  let grewDown = expanded.y + expanded.height > prevBounds.y + prevBounds.height;
+  if (!grewLeft && !grewUp && !grewRight && !grewDown) return;
 
   const sections = db.listSections(expanded.pageId);
   if (sections.length < 2) return;
   const byId = new Map(sections.map((s) => [s.id, { ...s }]));
+  const curExpanded = byId.get(expandedSectionId)!;
+
+  // If the section expanded leftward into an existing left-hand neighbor, shift the expanded
+  // section (and its children) rightward clear of that neighbor instead of pushing neighbors negative.
+  if (grewLeft) {
+    const leftBlockers = Array.from(byId.values()).filter(
+      (other) =>
+        other.id !== curExpanded.id &&
+        other.x + other.width <= prevBounds.x + 1 &&
+        other.y < curExpanded.y + curExpanded.height &&
+        other.y + other.height > curExpanded.y &&
+        other.x + other.width + SECTION_GAP_X > curExpanded.x
+    );
+    if (leftBlockers.length > 0) {
+      const minX = Math.max(...leftBlockers.map((b) => b.x + b.width)) + SECTION_GAP_X;
+      const dx = minX - curExpanded.x;
+      if (dx > 0) {
+        db.updateSection(curExpanded.id, {
+          x: minX,
+          moveChildrenBy: { dx, dy: 0 },
+          actor,
+          actorType,
+          silentHistory: true,
+        });
+        curExpanded.x = minX;
+        grewRight = true;
+      }
+    }
+  }
+
+  // Similarly, if the section expanded upward into an existing upper neighbor, shift it downward clear.
+  if (grewUp) {
+    const topBlockers = Array.from(byId.values()).filter(
+      (other) =>
+        other.id !== curExpanded.id &&
+        other.y + other.height <= prevBounds.y + 1 &&
+        other.x < curExpanded.x + curExpanded.width &&
+        other.x + other.width > curExpanded.x &&
+        other.y + other.height + SECTION_GAP_Y > curExpanded.y
+    );
+    if (topBlockers.length > 0) {
+      const minY = Math.max(...topBlockers.map((b) => b.y + b.height)) + SECTION_GAP_Y;
+      const dy = minY - curExpanded.y;
+      if (dy > 0) {
+        db.updateSection(curExpanded.id, {
+          y: minY,
+          moveChildrenBy: { dx: 0, dy },
+          actor,
+          actorType,
+          silentHistory: true,
+        });
+        curExpanded.y = minY;
+        grewDown = true;
+      }
+    }
+  }
+
+  if (!grewRight && !grewDown) return;
 
   interface PushStep {
     id: string;

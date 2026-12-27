@@ -128,7 +128,115 @@ function findMatchingPageInProject(
     pages.find((p) => p.path === target.canonicalPath) ||
     pages.find((p) => p.parentId === null && p.slug === target.leafSlug);
   if (exact || opts?.strictPath) return exact;
-  return pages.find((p) => p.slug === target.cleaned) || pages.find((p) => p.slug === target.leafSlug);
+  const fallbackMatches = pages.filter((p) => p.slug === target.cleaned || p.slug === target.leafSlug);
+  if (fallbackMatches.length > 1) {
+    throw new Error(
+      `Ambiguous --page "${target.cleaned}": matches multiple nested pages (${fallbackMatches.map((p) => p.path).join(", ")}). Pass the full path or --parent.`
+    );
+  }
+  return fallbackMatches[0];
+}
+
+async function validateUrlPageIdConflicts(
+  config: PinboardConfig,
+  detail: PageDetail,
+  flags: ParsedArgs["flags"]
+): Promise<void> {
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
+
+  if (!flagProject && !flagPage && !flagParent && !flagRepoPath) return;
+
+  if (flagProject || flagRepoPath) {
+    const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+    if (flagProject) {
+      const explicitSlug = slugify(flagProject);
+      const matched =
+        ws.projects.find((p) => p.id === flagProject) ||
+        ws.projects.find((p) => p.slug === flagProject) ||
+        ws.projects.find((p) => p.slug === explicitSlug);
+      if (
+        (matched && matched.id !== detail.project.id) ||
+        (!matched && flagProject !== detail.project.id && flagProject !== detail.project.slug && explicitSlug !== detail.project.slug)
+      ) {
+        throw new Error(
+          `Conflicting targets: --project "${flagProject}" does not match --url project "${detail.project.slug}" (${detail.project.id})`
+        );
+      }
+    }
+    if (flagRepoPath) {
+      const resolvedRepo = path.resolve(flagRepoPath);
+      if (detail.project.repoPath && path.resolve(detail.project.repoPath) !== resolvedRepo) {
+        throw new Error(
+          `Conflicting targets: --repo-path "${resolvedRepo}" does not match --url project repo "${detail.project.repoPath}"`
+        );
+      }
+      const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo);
+      if (byRepo && byRepo.id !== detail.project.id) {
+        throw new Error(
+          `Conflicting targets: --repo-path "${resolvedRepo}" belongs to project "${byRepo.slug}" (${byRepo.id}), not --url project "${detail.project.slug}" (${detail.project.id})`
+        );
+      }
+    }
+  }
+
+  if (flagPage || flagParent) {
+    const target = parseCanonicalPageTarget(flagPage || "", flagParent);
+    const pageMatches =
+      target.cleaned === detail.page.id ||
+      target.canonicalPath === detail.page.path ||
+      (target.parentPath === null && detail.page.parentId === null && target.leafSlug === detail.page.slug);
+    if (!pageMatches) {
+      throw new Error(
+        `Conflicting targets: --page "${flagParent ? `${flagParent}/${flagPage || ""}` : flagPage}" does not match --url page "${detail.page.path}" (${detail.page.id})`
+      );
+    }
+  }
+}
+
+function validateUrlProjectConflict(
+  ws: WorkspaceTree,
+  flagProject: string | undefined,
+  urlProject: string | undefined
+): void {
+  if (!flagProject || !urlProject) return;
+  const fTrim = flagProject.trim();
+  const uTrim = urlProject.trim();
+  const fSlug = slugify(fTrim);
+  const uSlug = slugify(uTrim);
+  const byFlag =
+    ws.projects.find((p) => p.id === fTrim) ||
+    ws.projects.find((p) => p.slug === fTrim) ||
+    ws.projects.find((p) => p.slug === fSlug);
+  const byUrl =
+    ws.projects.find((p) => p.id === uTrim) ||
+    ws.projects.find((p) => p.slug === uTrim) ||
+    ws.projects.find((p) => p.slug === uSlug);
+  if (byFlag && byUrl) {
+    if (byFlag.id !== byUrl.id) {
+      throw new Error(
+        `Conflicting targets: --project "${fTrim}" (${byFlag.id}) does not match --url project "${uTrim}" (${byUrl.id})`
+      );
+    }
+    return;
+  }
+  if (byFlag && !byUrl) {
+    if (byFlag.id !== uTrim && byFlag.slug !== uSlug) {
+      throw new Error(`Conflicting targets: --project "${fTrim}" does not match --url project "${uTrim}"`);
+    }
+    return;
+  }
+  if (!byFlag && byUrl) {
+    if (byUrl.id !== fTrim && byUrl.slug !== fSlug) {
+      throw new Error(`Conflicting targets: --project "${fTrim}" does not match --url project "${uTrim}"`);
+    }
+    return;
+  }
+  if (fSlug !== uSlug) {
+    throw new Error(`Conflicting targets: --project "${fTrim}" does not match --url project "${uTrim}"`);
+  }
 }
 
 function validateProjectRepoConflict(
@@ -175,6 +283,7 @@ async function ensureProjectAndPage(
 
   if (urlParsed.pageId) {
     const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    await validateUrlPageIdConflicts(config, detail, flags);
     const matchesCurrent =
       Boolean(detail.project.repoPath) &&
       path.resolve(detail.project.repoPath!) === path.resolve(ctx.repoPath);
@@ -189,16 +298,14 @@ async function ensureProjectAndPage(
   const flagProject = getStr(flags, "project")?.trim() || undefined;
   const flagPage = getStr(flags, "page")?.trim() || undefined;
   const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
-  if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
-    throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
-  }
   if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
     throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
   }
 
   const explicitProject = flagProject || urlParsed.project;
-  if (explicitProject && flagRepoPath) {
+  if ((flagProject && urlParsed.project) || (explicitProject && flagRepoPath)) {
     const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+    validateUrlProjectConflict(ws, flagProject, urlParsed.project);
     validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
   }
 
@@ -300,6 +407,7 @@ async function resolveExistingProjectAndPage(
 
   if (urlParsed.pageId) {
     const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    await validateUrlPageIdConflicts(config, detail, flags);
     return { project: detail.project, page: detail.page };
   }
 
@@ -307,15 +415,13 @@ async function resolveExistingProjectAndPage(
   const flagPage = getStr(flags, "page")?.trim() || undefined;
   const flagParent = getStr(flags, "parent")?.trim() || undefined;
   const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
-  if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
-    throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
-  }
   if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
     throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
   }
 
   const explicitProject = flagProject || urlParsed.project;
   const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+  validateUrlProjectConflict(ws, flagProject, urlParsed.project);
   validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
 
   const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
@@ -758,29 +864,6 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
           errors.push(`sections[${idx}] ("${sec.title || idx}") has a non-string "color".`);
         }
       });
-
-      if (!normalizedColumns && manifest.sections.some((s) => s && typeof s.column === "number")) {
-        const byCol = new Map<number, Array<{ title: string; order: number; idx: number }>>();
-        manifest.sections.forEach((sec, idx) => {
-          if (!sec || typeof sec.title !== "string" || !sec.title.trim()) return;
-          const colIdx = typeof sec.column === "number" ? sec.column : 0;
-          const list = byCol.get(colIdx) || [];
-          list.push({
-            title: sec.title.trim(),
-            order: typeof sec.columnOrder === "number" ? sec.columnOrder : idx,
-            idx,
-          });
-          byCol.set(colIdx, list);
-        });
-        normalizedColumns = Array.from(byCol.keys())
-          .sort((a, b) => a - b)
-          .map((colIdx) =>
-            byCol
-              .get(colIdx)!
-              .sort((a, b) => a.order - b.order || a.idx - b.idx)
-              .map((entry) => entry.title)
-          );
-      }
     }
   }
 
@@ -808,10 +891,14 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         if (note.slotKey !== undefined) {
           if (typeof note.slotKey !== "string" || !note.slotKey.trim()) {
             errors.push(`notes[${idx}] has an invalid "slotKey".`);
-          } else if (seenSlots.has(note.slotKey)) {
-            errors.push(`Duplicate slotKey "${note.slotKey}" in batch manifest.`);
           } else {
-            seenSlots.add(note.slotKey);
+            const trimmedSlot = note.slotKey.trim();
+            note.slotKey = trimmedSlot;
+            if (seenSlots.has(trimmedSlot)) {
+              errors.push(`Duplicate slotKey "${trimmedSlot}" in batch manifest.`);
+            } else {
+              seenSlots.add(trimmedSlot);
+            }
           }
         }
       });
@@ -844,8 +931,12 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         if (entry.afterFile !== undefined && !hasAfter) {
           errors.push(`Batch item ${label} has an empty or non-string "afterFile".`);
         }
-        if (entry.refSlotKey !== undefined && !hasRefSlot) {
-          errors.push(`Batch item ${label} has an empty or non-string "refSlotKey".`);
+        if (entry.refSlotKey !== undefined) {
+          if (!hasRefSlot) {
+            errors.push(`Batch item ${label} has an empty or non-string "refSlotKey".`);
+          } else {
+            entry.refSlotKey = entry.refSlotKey.trim();
+          }
         }
         if (entry.refSection !== undefined && !hasRefSection) {
           errors.push(`Batch item ${label} has an empty or non-string "refSection".`);
@@ -880,10 +971,14 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         if (entry.slotKey !== undefined) {
           if (typeof entry.slotKey !== "string" || !entry.slotKey.trim()) {
             errors.push(`Batch item ${label} has an invalid "slotKey".`);
-          } else if (seenSlots.has(entry.slotKey)) {
-            errors.push(`Duplicate slotKey "${entry.slotKey}" in batch manifest.`);
           } else {
-            seenSlots.add(entry.slotKey);
+            const trimmedSlot = entry.slotKey.trim();
+            entry.slotKey = trimmedSlot;
+            if (seenSlots.has(trimmedSlot)) {
+              errors.push(`Duplicate slotKey "${trimmedSlot}" in batch manifest.`);
+            } else {
+              seenSlots.add(trimmedSlot);
+            }
           }
         }
         if (hasRefSlot && entry.slotKey && entry.refSlotKey === entry.slotKey) {
@@ -1031,13 +1126,13 @@ async function uploadSingleFile(
   filePath: string,
   opts: {
     title?: string;
-    caption?: string;
-    sourcePath?: string;
-    badge?: string;
-    pairGroup?: string;
+    caption?: string | null;
+    sourcePath?: string | null;
+    badge?: string | null;
+    pairGroup?: string | null;
     slotKey?: string;
     replaceItemId?: string;
-    sectionTitle?: string;
+    sectionTitle?: string | null;
     layout?: string;
     revisionLabel?: string;
     commitSha?: string | null;
@@ -1079,13 +1174,13 @@ async function uploadSingleFile(
         dataBase64,
         filename: path.basename(abs),
         title: opts.title ?? (opts.slotKey || opts.replaceItemId ? undefined : path.basename(abs, path.extname(abs))),
-        caption: opts.caption ?? null,
-        sourcePath: opts.sourcePath ?? null,
-        badge: opts.badge ?? null,
-        pairGroup: opts.pairGroup ?? null,
+        ...(opts.caption !== undefined ? { caption: opts.caption } : {}),
+        ...(opts.sourcePath !== undefined ? { sourcePath: opts.sourcePath } : {}),
+        ...(opts.badge !== undefined ? { badge: opts.badge } : {}),
+        ...(opts.pairGroup !== undefined ? { pairGroup: opts.pairGroup } : {}),
         slotKey: opts.slotKey ?? null,
         replaceItemId: opts.replaceItemId ?? null,
-        sectionTitle: opts.sectionTitle ?? null,
+        ...(opts.sectionTitle !== undefined ? { sectionTitle: opts.sectionTitle } : {}),
         layout: opts.layout || "column",
         revisionLabel: opts.revisionLabel ?? null,
         commitSha: opts.commitSha ?? null,
@@ -1684,7 +1779,7 @@ export async function main(argv: string[]): Promise<void> {
         const afterFile = files[0];
         const baseTitle =
           getStr(flags, "title") || path.basename(afterFile, path.extname(afterFile));
-        const slotKey = getStr(flags, "slot");
+        const slotKey = getStr(flags, "slot")?.trim();
 
         const resBefore = await uploadSingleFile(config, page!.id, beforeFile, {
           title: baseTitle,
@@ -2199,7 +2294,42 @@ export async function main(argv: string[]): Promise<void> {
           if (!outOfOwnSection && !overlapsAnyItem && !overlapsOtherSection) {
             return { x: existing.x, y: existing.y };
           }
-          return projectNextPos(targetSecId, pairGroup, "column");
+          const next = projectNextPos(targetSecId, pairGroup, "column");
+          const siblings = others.filter((p) => p.sectionId === targetSecId);
+          const overlappingSiblings = siblings.filter((other) =>
+            rectsOverlap(
+              next.x,
+              next.y,
+              width,
+              height + chrome,
+              other.x,
+              other.y,
+              other.width,
+              other.height + (other.kind === "image" ? 76 : 24)
+            )
+          );
+          if (overlappingSiblings.length > 0) {
+            const overlapsSameOrAbove = overlappingSiblings.some((other) => other.y <= next.y);
+            if (!overlapsSameOrAbove) {
+              const minOverlapY = Math.min(...overlappingSiblings.map((o) => o.y));
+              const requiredTop = next.y + height + chrome + 72;
+              const dy = requiredTop - minOverlapY;
+              if (dy > 0) {
+                for (const sib of siblings) {
+                  if (sib.y >= minOverlapY) {
+                    sib.y += dy;
+                  }
+                }
+              }
+              return next;
+            }
+            const originX = ownSec ? ownSec.x + 48 : 80;
+            const maxBottom = Math.max(
+              ...siblings.map((o) => o.y + o.height + (o.kind === "image" ? 76 : 24))
+            );
+            return { x: originX, y: maxBottom + 72 };
+          }
+          return next;
         }
         const collides = (cx: number, cy: number): boolean => {
           for (const other of others) {
@@ -2815,17 +2945,26 @@ export async function main(argv: string[]): Promise<void> {
       // 1. Sections (manifest.sections + manifest.columns + any section named on items/notes)
       // Ensuring all sections up front guarantees refSection targets exist before Pass 1 & Pass 2!
       const ensuredSectionSlugs = new Set<string>();
-      for (const sec of manifest.sections || []) {
+      for (let secIdx = 0; secIdx < (manifest.sections || []).length; secIdx++) {
+        const sec = manifest.sections![secIdx];
         const sSlug = slugify(sec.title);
         ensuredSectionSlugs.add(sSlug);
         const colMeta = sectionColMeta.get(sSlug);
+        const explicitColumnIndex = sec.column !== undefined ? sec.column : colMeta?.columnIndex;
+        const explicitColumnOrder =
+          sec.columnOrder !== undefined
+            ? sec.columnOrder
+            : sec.column !== undefined
+              ? secIdx
+              : colMeta?.columnOrder;
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
           method: "POST",
           body: JSON.stringify({
             title: sec.title,
             description: sec.description ?? null,
             color: sec.color,
-            ...(colMeta ? { columnIndex: colMeta.columnIndex, columnOrder: colMeta.columnOrder } : {}),
+            ...(explicitColumnIndex !== undefined ? { columnIndex: explicitColumnIndex } : {}),
+            ...(explicitColumnOrder !== undefined ? { columnOrder: explicitColumnOrder } : {}),
             actor,
             actorType,
           }),
@@ -3244,7 +3383,7 @@ export async function main(argv: string[]): Promise<void> {
         const isArchive = sub === "archive";
         let targetId = positionals[2] || getStr(flags, "id");
         let expectedPageId: string | undefined;
-        const slotKey = getStr(flags, "slot");
+        const slotKey = getStr(flags, "slot")?.trim();
         if (!targetId && slotKey) {
           const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
           expectedPageId = page!.id;

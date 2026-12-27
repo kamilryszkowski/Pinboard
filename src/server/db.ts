@@ -1108,9 +1108,11 @@ export class PinboardDB {
   }
 
   getItemBySlot(pageId: string, slotKey: string): CanvasItem | null {
+    const trimmed = slotKey.trim();
+    if (!trimmed) return null;
     const row = this.db
       .prepare(`SELECT id FROM items WHERE page_id = ? AND slot_key = ?`)
-      .get(pageId, slotKey) as { id: string } | undefined;
+      .get(pageId, trimmed) as { id: string } | undefined;
     if (!row) return null;
     return this.getItem(row.id);
   }
@@ -1165,6 +1167,7 @@ export class PinboardDB {
     const commitSha = normalizeCommitSha(input.commitSha);
     const ts = nowIso();
 
+    const normalizedSlotKey = input.slotKey ? input.slotKey.trim() || null : null;
     let existing: CanvasItem | null = null;
     if (input.replaceItemId) {
       const candidate = this.getItem(input.replaceItemId);
@@ -1172,8 +1175,8 @@ export class PinboardDB {
         throw new Error(`Item ${input.replaceItemId} does not belong to page ${input.pageId}`);
       }
       existing = candidate;
-    } else if (input.slotKey) {
-      existing = this.getItemBySlot(input.pageId, input.slotKey);
+    } else if (normalizedSlotKey) {
+      existing = this.getItemBySlot(input.pageId, normalizedSlotKey);
     }
 
     if (existing) {
@@ -1221,12 +1224,17 @@ export class PinboardDB {
           // Still apply any non-null metadata updates (title/caption/sourcePath/badge/pairGroup/sectionId)
           // and unarchive if this slot had been archived previously
           const wasArchived = Boolean(existing.archivedAt);
+          const nextCaption = input.caption !== undefined ? input.caption : existing.caption;
+          const nextSourcePath = input.sourcePath !== undefined ? input.sourcePath : existing.sourcePath;
+          const nextBadge = input.badge !== undefined ? input.badge : existing.badge;
+          const nextPairGroup = input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup;
+          const nextSectionId = input.sectionId !== undefined ? input.sectionId : existing.sectionId;
           this.db
             .prepare(
               `UPDATE items
-               SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
-                   badge = COALESCE(?, badge), pair_group = COALESCE(?, pair_group),
-                   section_id = COALESCE(?, section_id),
+               SET title = ?, caption = ?, source_path = ?,
+                   badge = ?, pair_group = ?,
+                   section_id = ?,
                    x = COALESCE(?, x), y = COALESCE(?, y),
                    width = COALESCE(?, width), height = COALESCE(?, height),
                    archived_at = NULL, archived_by = NULL, archived_reason = NULL,
@@ -1235,11 +1243,11 @@ export class PinboardDB {
             )
             .run(
               input.title || existing.title,
-              input.caption ?? null,
-              input.sourcePath ?? null,
-              input.badge ?? null,
-              input.pairGroup ?? null,
-              input.sectionId ?? null,
+              nextCaption,
+              nextSourcePath,
+              nextBadge,
+              nextPairGroup,
+              nextSectionId,
               input.x ?? null,
               input.y ?? null,
               input.width ?? null,
@@ -1306,12 +1314,18 @@ export class PinboardDB {
           ? Math.max(1, Math.round(newWidth * aspect))
           : display.height);
 
+      const nextCaption = input.caption !== undefined ? input.caption : existing.caption;
+      const nextSourcePath = input.sourcePath !== undefined ? input.sourcePath : existing.sourcePath;
+      const nextBadge = input.badge !== undefined ? input.badge : existing.badge;
+      const nextPairGroup = input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup;
+      const nextSectionId = input.sectionId !== undefined ? input.sectionId : existing.sectionId;
+
       this.db
         .prepare(
           `UPDATE items
-           SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
-               badge = COALESCE(?, badge), pair_group = COALESCE(?, pair_group),
-               section_id = COALESCE(?, section_id),
+           SET title = ?, caption = ?, source_path = ?,
+               badge = ?, pair_group = ?,
+               section_id = ?,
                x = COALESCE(?, x), y = COALESCE(?, y),
                width = ?, height = ?, current_revision_id = ?,
                archived_at = NULL, archived_by = NULL, archived_reason = NULL,
@@ -1320,11 +1334,11 @@ export class PinboardDB {
         )
         .run(
           input.title || existing.title,
-          input.caption ?? null,
-          input.sourcePath ?? null,
-          input.badge ?? null,
-          input.pairGroup ?? null,
-          input.sectionId ?? null,
+          nextCaption,
+          nextSourcePath,
+          nextBadge,
+          nextPairGroup,
+          nextSectionId,
           input.x ?? null,
           input.y ?? null,
           newWidth,
@@ -1386,7 +1400,7 @@ export class PinboardDB {
         itemId,
         input.pageId,
         input.sectionId ?? null,
-        input.slotKey ?? null,
+        normalizedSlotKey,
         input.title.trim(),
         input.caption ?? null,
         input.sourcePath ?? null,
@@ -1472,12 +1486,13 @@ export class PinboardDB {
     }
 
     const ts = nowIso();
-    if (input.slotKey) {
-      const existing = this.getItemBySlot(input.pageId, input.slotKey);
+    const normalizedSlotKey = input.slotKey ? input.slotKey.trim() || null : null;
+    if (normalizedSlotKey) {
+      const existing = this.getItemBySlot(input.pageId, normalizedSlotKey);
       if (existing) {
         if (existing.kind !== "note") {
           throw new Error(
-            `Slot "${input.slotKey}" already exists as kind "${existing.kind}" and cannot be updated as a note`
+            `Slot "${normalizedSlotKey}" already exists as kind "${existing.kind}" and cannot be updated as a note`
           );
         }
         return this.updateItem(existing.id, {
@@ -1503,7 +1518,7 @@ export class PinboardDB {
         id,
         input.pageId,
         input.sectionId ?? null,
-        input.slotKey ?? null,
+        normalizedSlotKey,
         input.title.trim(),
         input.x ?? 80,
         input.y ?? 80,
@@ -1542,9 +1557,11 @@ export class PinboardDB {
     let resolvedSlotKey = refSlotKey;
     let resolvedSectionId = refSectionId;
 
+    const normalizedSelfSlot = selfSlotKey ? selfSlotKey.trim() || null : null;
+    if (resolvedSlotKey) resolvedSlotKey = resolvedSlotKey.trim() || null;
     if (resolvedSlotKey) {
-      if (selfSlotKey && resolvedSlotKey === selfSlotKey) {
-        throw new Error(`Reference slot "${selfSlotKey}" cannot reference itself`);
+      if (normalizedSelfSlot && resolvedSlotKey === normalizedSelfSlot) {
+        throw new Error(`Reference slot "${normalizedSelfSlot}" cannot reference itself`);
       }
       const target = this.getItemBySlot(pageId, resolvedSlotKey);
       if (!target) {
@@ -1636,17 +1653,19 @@ export class PinboardDB {
       }
     }
 
-    const existing = input.slotKey ? this.getItemBySlot(input.pageId, input.slotKey) : null;
+    const normalizedSlotKey = input.slotKey ? input.slotKey.trim() || null : null;
+    const normalizedRefSlotKey = input.refSlotKey ? input.refSlotKey.trim() || null : null;
+    const existing = normalizedSlotKey ? this.getItemBySlot(input.pageId, normalizedSlotKey) : null;
     if (existing && existing.kind !== "reference") {
-      throw new Error(`Slot "${input.slotKey}" already exists as kind "${existing.kind}"`);
+      throw new Error(`Slot "${normalizedSlotKey}" already exists as kind "${existing.kind}"`);
     }
 
     const resolvedRef = this.assertValidReferenceTarget(
       input.pageId,
       existing?.id ?? null,
-      input.slotKey ?? null,
+      normalizedSlotKey,
       input.refItemId ?? null,
-      input.refSlotKey ?? null,
+      normalizedRefSlotKey,
       input.refSectionId ?? null
     );
     const { refItemId, refSlotKey, refSectionId } = resolvedRef;
@@ -1688,7 +1707,7 @@ export class PinboardDB {
         id,
         input.pageId,
         input.sectionId ?? null,
-        input.slotKey ?? null,
+        normalizedSlotKey,
         input.title.trim(),
         input.caption ?? null,
         input.badge ?? null,

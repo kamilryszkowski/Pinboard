@@ -2396,4 +2396,244 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(srcOnlyPrev.summary.revised, 1);
     assert.equal(srcOnlyPrev.summary.unchanged, 0);
   });
+
+  it("Round 8 review regressions: conflicting /pages/<id> URL, ambiguous nested page archive, slotKey trim parity, partial section.column preservation, grouped-restore preview overflow, leftward fit push, nullable sourcePath clearing", async () => {
+    const boxesOverlap = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+
+    // 1. Critical: Conflicting /pages/<id> URL + manifest project/page must fail in BOTH preview and publish
+    const alphaInit = path.join(tmpRoot, "r8-alpha.json");
+    fs.writeFileSync(
+      alphaInit,
+      JSON.stringify({
+        project: "r8-alpha",
+        page: "a",
+        notes: [{ slotKey: "a-card", title: "Alpha Card", body: "Alpha" }],
+      })
+    );
+    runJson(["batch", "--manifest", alphaInit]);
+
+    const betaInit = path.join(tmpRoot, "r8-beta.json");
+    fs.writeFileSync(
+      betaInit,
+      JSON.stringify({
+        project: "r8-beta",
+        page: "b",
+        notes: [{ slotKey: "b-card", title: "Beta Card", body: "Beta" }],
+      })
+    );
+    const betaRes = runJson(["batch", "--manifest", betaInit]);
+    const betaPageUrl = `${baseUrl}/pages/${betaRes.page.id}`;
+
+    const conflictUrlManifest = path.join(tmpRoot, "r8-conflict-url.json");
+    fs.writeFileSync(
+      conflictUrlManifest,
+      JSON.stringify({
+        project: "r8-alpha",
+        page: "a",
+        archiveOmitted: true,
+        notes: [{ slotKey: "bad", title: "Bad", body: "Should fail" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", conflictUrlManifest, "--url", betaPageUrl, "--dry-run", "--json"]),
+      /Conflicting targets/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", conflictUrlManifest, "--url", betaPageUrl, "--json"]),
+      /Conflicting targets/i
+    );
+    const betaAfter = runJson(["export", "--project", "r8-beta", "--page", "b", "--format", "json"]);
+    assert.equal(betaAfter.items.some((i) => i.slotKey === "b-card"), true);
+
+    // 2. Critical: Ambiguous nested page names (one/review + two/review) fail instead of archiving silently
+    const amb1 = path.join(tmpRoot, "r8-amb1.json");
+    fs.writeFileSync(
+      amb1,
+      JSON.stringify({
+        page: "r8-one/r8-review",
+        notes: [{ slotKey: "common", title: "Common One", body: "One" }],
+      })
+    );
+    runJson(["batch", "--manifest", amb1]);
+    const amb2 = path.join(tmpRoot, "r8-amb2.json");
+    fs.writeFileSync(
+      amb2,
+      JSON.stringify({
+        page: "r8-two/r8-review",
+        notes: [{ slotKey: "common", title: "Common Two", body: "Two" }],
+      })
+    );
+    runJson(["batch", "--manifest", amb2]);
+    assert.throws(
+      () => runCli(["item", "archive", "--page", "r8-review", "--slot", "common"]),
+      /Ambiguous --page/i
+    );
+
+    // 3. Critical: SlotKey whitespace trimming prevents duplicate "k" and " k " slots
+    const dupTrimManifest = path.join(tmpRoot, "r8-dup-trim.json");
+    fs.writeFileSync(
+      dupTrimManifest,
+      JSON.stringify({
+        page: "r8-trim-slots",
+        notes: [
+          { slotKey: "k", title: "K1", body: "One" },
+          { slotKey: " k ", title: "K2", body: "Two" },
+        ],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", dupTrimManifest, "--json"]), /Duplicate slotKey/i);
+
+    // 4. Major: Partial manifest with section.column: 1 preserves column 1 instead of collapsing to column 0
+    const colInit = path.join(tmpRoot, "r8-col-init.json");
+    fs.writeFileSync(
+      colInit,
+      JSON.stringify({
+        page: "r8-col-partial",
+        sections: [
+          { title: "Left", column: 0 },
+          { title: "Right", column: 1 },
+        ],
+        notes: [
+          { slotKey: "l-n", section: "Left", title: "Left Note", body: "L" },
+          { slotKey: "r-n", section: "Right", title: "Right Note", body: "R" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", colInit]);
+    const colBefore = runJson(["export", "--page", "r8-col-partial", "--format", "json"]);
+    const rightBefore = colBefore.sections.find((s) => s.title === "Right");
+    assert.equal(rightBefore.columnIndex, 1);
+
+    const colPartial = path.join(tmpRoot, "r8-col-partial.json");
+    fs.writeFileSync(
+      colPartial,
+      JSON.stringify({
+        page: "r8-col-partial",
+        sections: [{ title: "Right", column: 1 }],
+        notes: [{ slotKey: "r-n", section: "Right", title: "Right Note", body: "R updated" }],
+      })
+    );
+    runJson(["batch", "--manifest", colPartial]);
+    const colAfter = runJson(["export", "--page", "r8-col-partial", "--format", "json"]);
+    const leftAfter = colAfter.sections.find((s) => s.title === "Left");
+    const rightAfter = colAfter.sections.find((s) => s.title === "Right");
+    assert.equal(rightAfter.columnIndex, 1);
+    assert.ok(rightAfter.x > leftAfter.x, `Right section (x=${rightAfter.x}) must stay right of Left (x=${leftAfter.x})`);
+
+    // 5. Major: Preview predicts overflow caused by grouped-restore row shift (matches publish height 1:1)
+    const imgS = path.join(tmpRoot, "r8-s.png");
+    const imgT = path.join(tmpRoot, "r8-t.png");
+    const imgR2 = path.join(tmpRoot, "r8-r2.png");
+    fs.writeFileSync(imgS, makeSolidPng(200, 110, () => [20, 160, 100]));
+    fs.writeFileSync(imgT, makeSolidPng(250, 900, () => [210, 60, 60]));
+    fs.writeFileSync(imgR2, makeSolidPng(700, 120, () => [50, 90, 220]));
+    const grInit = path.join(tmpRoot, "r8-gr-init.json");
+    fs.writeFileSync(
+      grInit,
+      JSON.stringify({
+        page: "r8-gr-prev",
+        sections: [{ title: "GRSec" }],
+        items: [
+          { file: imgS, section: "GRSec", group: "gp", slotKey: "gr-s", title: "S", width: 200, height: 110 },
+          { file: imgT, section: "GRSec", group: "gp", slotKey: "gr-t", title: "T", width: 250, height: 900 },
+          { file: imgR2, section: "GRSec", slotKey: "gr-r2", title: "R2", width: 700, height: 120 },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", grInit]);
+    runJson(["item", "archive", "--page", "r8-gr-prev", "--slot", "gr-t"]);
+    runJson(["page", "auto-layout", "--page", "r8-gr-prev"]);
+    // Resize section to 1100px height (fits T alone, but overflows once R2 shifts below T)
+    const grMid = runJson(["export", "--page", "r8-gr-prev", "--format", "json"]);
+    const grSecId = grMid.sections.find((s) => s.title === "GRSec").id;
+    await fetch(`${baseUrl}/api/sections/${encodeURIComponent(grSecId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ height: 1100 }),
+    });
+    const grRestore = path.join(tmpRoot, "r8-gr-restore.json");
+    fs.writeFileSync(
+      grRestore,
+      JSON.stringify({
+        page: "r8-gr-prev",
+        autoLayout: false,
+        items: [{ file: imgT, section: "GRSec", group: "gp", slotKey: "gr-t", title: "T", width: 250, height: 900 }],
+      })
+    );
+    const grPrev = runJson(["batch", "--manifest", grRestore, "--dry-run"]);
+    const grPub = runJson(["batch", "--manifest", grRestore]);
+    assert.ok(grPrev.sectionOverflows?.length > 0, "Preview must predict overflow from grouped-restore row shift");
+    assert.ok(grPub.sectionOverflows?.length > 0, "Publish must report overflow from grouped-restore row shift");
+    assert.equal(
+      grPrev.sectionOverflows[0].requiredBounds.height,
+      grPub.sectionOverflows[0].requiredBounds.height
+    );
+
+    // 6. Major: Explicit fit on leftward overflow shifts expanded section clear of left-hand neighbor (zero overlap)
+    const leftFitInit = path.join(tmpRoot, "r8-left-fit.json");
+    fs.writeFileSync(
+      leftFitInit,
+      JSON.stringify({
+        page: "r8-left-fit",
+        columns: [["LCol"], ["RCol"]],
+        notes: [
+          { slotKey: "lc-n", section: "LCol", title: "L", body: "Left" },
+          { slotKey: "rc-n", section: "RCol", title: "R", body: "Right" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", leftFitInit]);
+    const lfBefore = runJson(["export", "--page", "r8-left-fit", "--format", "json"]);
+    const rcSec = lfBefore.sections.find((s) => s.title === "RCol");
+    const rcNote = lfBefore.items.find((i) => i.slotKey === "rc-n");
+    // Move RCol's card leftward past RCol's left edge (into the gap near LCol)
+    await fetch(`${baseUrl}/api/items/${encodeURIComponent(rcNote.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ x: rcSec.x - 210 }),
+    });
+    const fitRes = await fetch(`${baseUrl}/api/sections/${encodeURIComponent(rcSec.id)}/fit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ onlyIfOverflow: true, expandOnly: true }),
+    });
+    assert.equal(fitRes.status, 200);
+    const lfAfter = runJson(["export", "--page", "r8-left-fit", "--format", "json"]);
+    const lColAfter = lfAfter.sections.find((s) => s.title === "LCol");
+    const rColAfter = lfAfter.sections.find((s) => s.title === "RCol");
+    assert.equal(
+      boxesOverlap(lColAfter, rColAfter),
+      false,
+      `Leftward fit must not overlap LCol (${lColAfter.x}..${lColAfter.x + lColAfter.width}) and RCol (${rColAfter.x}..${rColAfter.x + rColAfter.width})`
+    );
+
+    // 8. Moderate: Setting sourcePath: null clears it in DB so subsequent previews report unchanged
+    const nullSrcInit = path.join(tmpRoot, "r8-null-src-init.json");
+    fs.writeFileSync(
+      nullSrcInit,
+      JSON.stringify({
+        page: "r8-null-src",
+        items: [{ file: imgS, slotKey: "ns-1", title: "NS", sourcePath: "src/old.tsx" }],
+      })
+    );
+    runJson(["batch", "--manifest", nullSrcInit]);
+
+    const nullSrcClear = path.join(tmpRoot, "r8-null-src-clear.json");
+    fs.writeFileSync(
+      nullSrcClear,
+      JSON.stringify({
+        page: "r8-null-src",
+        items: [{ file: imgS, slotKey: "ns-1", title: "NS", sourcePath: null }],
+      })
+    );
+    const clearPrev1 = runJson(["batch", "--manifest", nullSrcClear, "--dry-run"]);
+    assert.equal(clearPrev1.summary.revised, 1);
+    runJson(["batch", "--manifest", nullSrcClear]);
+    const clearAfter = runJson(["export", "--page", "r8-null-src", "--format", "json"]);
+    assert.equal(clearAfter.items.find((i) => i.slotKey === "ns-1").sourcePath, null);
+    const clearPrev2 = runJson(["batch", "--manifest", nullSrcClear, "--dry-run"]);
+    assert.equal(clearPrev2.summary.unchanged, 1);
+    assert.equal(clearPrev2.summary.revised, 0);
+  });
 });

@@ -554,6 +554,24 @@ describe("Shared utilities & image metadata unit tests", () => {
     const gsOrdinary = ordinary.sections.get("s1");
     assert.equal(gsOrdinary.width, 1262);
     assert.equal(gsOrdinary.height, 1400);
+
+    // Explicit stored image height (e.g. 150x150 on a 150x900 image) must be respected in ordinary viewing mode
+    const explicitHeightItem = {
+      ...items[0],
+      id: "i-exp",
+      x: 128,
+      y: 168,
+      width: 150,
+      height: 150,
+      currentRevisionId: "r-tall",
+      revisions: [{ ...rev1, id: "r-tall", naturalWidth: 150, naturalHeight: 900 }],
+    };
+    const expSec = [{ ...sections[0], x: 80, y: 80, width: 480, height: 362 }];
+    const expLayout = computeDisplayLayout([explicitHeightItem], expSec, (it) =>
+      resolveItemRevisions(it, false, {}, {})
+    );
+    assert.equal(expLayout.items.get("i-exp").height, 150);
+    assert.equal(expLayout.sections.get("s1").height, 362);
   });
 
   it("parseArgs & getActor handle boolean flags, repeated flags, short flags, and missing values", () => {

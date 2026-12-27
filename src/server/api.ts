@@ -699,17 +699,19 @@ async function handleRequest(
     });
     if (
       section &&
-      (section.x + section.width > existing.x + existing.width ||
+      (section.x < existing.x ||
+        section.y < existing.y ||
+        section.x + section.width > existing.x + existing.width ||
         section.y + section.height > existing.y + existing.height)
     ) {
       pushOverlappingSections(db, sectionId, existing, body.actor || "System", body.actorType || "ai");
     }
+    const finalSection = db.getSection(sectionId) || section || existing;
     const changed =
-      section &&
-      (section.x !== existing.x ||
-        section.y !== existing.y ||
-        section.width !== existing.width ||
-        section.height !== existing.height);
+      finalSection.x !== existing.x ||
+      finalSection.y !== existing.y ||
+      finalSection.width !== existing.width ||
+      finalSection.height !== existing.height;
     if (changed) {
       events.broadcast({
         type: "page:changed",
@@ -719,7 +721,7 @@ async function handleRequest(
       });
     }
     const overflow = checkSectionOverflow(db, sectionId);
-    sendJson(res, 200, { section: section || existing, changed: Boolean(changed), overflow });
+    sendJson(res, 200, { section: finalSection, changed: Boolean(changed), overflow });
     return;
   }
 
@@ -836,7 +838,8 @@ async function handleRequest(
     }
     const { filename: assetFilename, contentHash } = db.saveAssetFile(buffer, meta.ext);
 
-    let sectionId = body.sectionId ?? null;
+    const hasSectionInput = body.sectionId !== undefined || body.sectionTitle !== undefined;
+    let sectionId: string | null | undefined = hasSectionInput ? (body.sectionId ?? null) : undefined;
     if (sectionId) {
       const existingSec = db.getSection(sectionId);
       if (!existingSec || existingSec.pageId !== pageId) {
@@ -875,12 +878,20 @@ async function handleRequest(
           ? db.getItemBySlot(pageId, body.slotKey)
           : null;
 
-    const pairGroup = body.pairGroup ?? body.group ?? null;
+    const pairGroup = body.pairGroup !== undefined ? body.pairGroup : body.group;
 
     let x = body.x;
     let y = body.y;
     if (!existingForSlot && (x === undefined || y === undefined)) {
-      const pos = computeNextPlacement(db, pageId, sectionId, width, height, body.layout || "column", pairGroup);
+      const pos = computeNextPlacement(
+        db,
+        pageId,
+        sectionId ?? null,
+        width,
+        height,
+        body.layout || "column",
+        pairGroup ?? null
+      );
       x = x ?? pos.x;
       y = y ?? pos.y;
     }
@@ -953,7 +964,9 @@ async function handleRequest(
         if (
           secBefore &&
           secAfter &&
-          (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+          (secAfter.x < secBefore.x ||
+            secAfter.y < secBefore.y ||
+            secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
             secAfter.y + secAfter.height > secBefore.y + secBefore.height)
         ) {
           pushOverlappingSections(db, effectiveSectionId, secBefore, body.actor || "AI", body.actorType || "ai");
@@ -1093,7 +1106,9 @@ async function handleRequest(
         if (
           secBefore &&
           secAfter &&
-          (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+          (secAfter.x < secBefore.x ||
+            secAfter.y < secBefore.y ||
+            secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
             secAfter.y + secAfter.height > secBefore.y + secBefore.height)
         ) {
           pushOverlappingSections(db, effectiveSectionId, secBefore, body.actor || "AI", body.actorType || "ai");
@@ -1250,7 +1265,9 @@ async function handleRequest(
         if (
           secBefore &&
           secAfter &&
-          (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+          (secAfter.x < secBefore.x ||
+            secAfter.y < secBefore.y ||
+            secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
             secAfter.y + secAfter.height > secBefore.y + secBefore.height)
         ) {
           pushOverlappingSections(db, effectiveSectionId, secBefore, body.actor || "AI", body.actorType || "ai");
@@ -1343,7 +1360,9 @@ async function handleRequest(
             if (
               secBefore &&
               secAfter &&
-              (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+              (secAfter.x < secBefore.x ||
+                secAfter.y < secBefore.y ||
+                secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
                 secAfter.y + secAfter.height > secBefore.y + secBefore.height)
             ) {
               pushOverlappingSections(db, item.sectionId, secBefore, body.actor || "System", body.actorType || "ai");
