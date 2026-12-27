@@ -2132,11 +2132,23 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      const refEdgeBySlot = new Map<string, string>();
+      const existingActiveByIdForGraph = new Map(existingActiveItems.map((it) => [it.id, it]));
+      const nodeKeyForItem = (it: CanvasItem) => (it.slotKey ? `slot:${it.slotKey}` : `id:${it.id}`);
+      const refEdgeByNode = new Map<string, string>();
+      const nodeDisplayLabel = new Map<string, string>();
       for (const it of existingActiveItems) {
-        if (it.kind === "reference" && it.slotKey && it.refSlotKey && !finalArchivedSlotKeys.has(it.slotKey)) {
-          refEdgeBySlot.set(it.slotKey, it.refSlotKey);
+        if (it.slotKey && finalArchivedSlotKeys.has(it.slotKey)) continue;
+        const fromNode = nodeKeyForItem(it);
+        nodeDisplayLabel.set(fromNode, it.slotKey || it.title || it.id);
+        if (it.kind !== "reference") continue;
+        let toNode: string | null = null;
+        if (it.refSlotKey) {
+          toNode = `slot:${it.refSlotKey}`;
+        } else if (it.refItemId) {
+          const tgt = existingActiveByIdForGraph.get(it.refItemId);
+          if (tgt) toNode = nodeKeyForItem(tgt);
         }
+        if (toNode) refEdgeByNode.set(fromNode, toNode);
       }
 
       for (const entry of manifest.items || []) {
@@ -2168,10 +2180,12 @@ export async function main(argv: string[]): Promise<void> {
             }
           }
           if (entry.slotKey) {
-            refEdgeBySlot.set(entry.slotKey, entry.refSlotKey);
+            const fromNode = `slot:${entry.slotKey}`;
+            nodeDisplayLabel.set(fromNode, entry.slotKey);
+            refEdgeByNode.set(fromNode, `slot:${entry.refSlotKey}`);
           }
-        } else if (entry.slotKey && refEdgeBySlot.has(entry.slotKey)) {
-          refEdgeBySlot.delete(entry.slotKey);
+        } else if (entry.slotKey) {
+          refEdgeByNode.delete(`slot:${entry.slotKey}`);
         }
         if (entry.refSection && !findProjectedSectionByName(entry.refSection)) {
           preflightErrors.push(
@@ -2180,20 +2194,22 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Detect circular reference chains (e.g. A -> B -> A)
+      // Detect circular reference chains across BOTH slotted and unslotted references (e.g. A -> unslotted -> B -> A)
       const cycleVisited = new Set<string>();
-      for (const startSlot of refEdgeBySlot.keys()) {
-        if (cycleVisited.has(startSlot)) continue;
+      for (const startNode of refEdgeByNode.keys()) {
+        if (cycleVisited.has(startNode)) continue;
         const pathSet = new Set<string>();
-        let cur: string | undefined = startSlot;
-        while (cur && refEdgeBySlot.has(cur)) {
+        let cur: string | undefined = startNode;
+        while (cur && refEdgeByNode.has(cur)) {
           if (pathSet.has(cur)) {
-            preflightErrors.push(`Circular reference detected involving slot "${cur}".`);
+            const label =
+              nodeDisplayLabel.get(cur) || (cur.startsWith("slot:") ? cur.slice(5) : cur.slice(3));
+            preflightErrors.push(`Circular reference detected involving slot "${label}".`);
             break;
           }
           pathSet.add(cur);
           cycleVisited.add(cur);
-          cur = refEdgeBySlot.get(cur);
+          cur = refEdgeByNode.get(cur);
         }
       }
 
@@ -2563,11 +2579,11 @@ export async function main(argv: string[]): Promise<void> {
         if (refIdxs.length === 0) return [];
         const availableSlots = new Set(initialAvailableSlots);
         const currentEdge = new Map(initialEdgeMap);
-        const reachesInGraph = (startSlot: string, targetSlot: string): boolean => {
+        const reachesInGraph = (startNode: string, targetNode: string): boolean => {
           const seen = new Set<string>();
-          let cur: string | undefined = startSlot;
+          let cur: string | undefined = startNode;
           while (cur && !seen.has(cur)) {
-            if (cur === targetSlot) return true;
+            if (cur === targetNode) return true;
             seen.add(cur);
             cur = currentEdge.get(cur);
           }
@@ -2582,7 +2598,7 @@ export async function main(argv: string[]): Promise<void> {
             const entry = itemsList[idx];
             const tgt = entry.refSlotKey;
             if (tgt && !availableSlots.has(tgt)) continue;
-            if (tgt && entry.slotKey && reachesInGraph(tgt, entry.slotKey)) continue;
+            if (tgt && entry.slotKey && reachesInGraph(`slot:${tgt}`, `slot:${entry.slotKey}`)) continue;
             pickedPos = p;
             break;
           }
@@ -2593,9 +2609,9 @@ export async function main(argv: string[]): Promise<void> {
           if (entry.slotKey) {
             availableSlots.add(entry.slotKey);
             if (entry.refSlotKey) {
-              currentEdge.set(entry.slotKey, entry.refSlotKey);
+              currentEdge.set(`slot:${entry.slotKey}`, `slot:${entry.refSlotKey}`);
             } else {
-              currentEdge.delete(entry.slotKey);
+              currentEdge.delete(`slot:${entry.slotKey}`);
             }
           }
         }
@@ -2767,8 +2783,15 @@ export async function main(argv: string[]): Promise<void> {
           const existingSecTitle = existing.sectionId
             ? existingSectionById.get(existing.sectionId)?.title ?? null
             : null;
-          const projectedW = sameContent ? (explicitW ?? existing.width) : nextW;
-          const projectedH = sameContent ? (explicitH ?? existing.height) : nextH;
+          const projectedW = sameContent
+            ? (explicitW ?? existing.width)
+            : (explicitW ?? (existing.width > 0 ? existing.width : nextW));
+          const projectedH = sameContent
+            ? (explicitH ?? existing.height)
+            : (explicitH ??
+                (fileInfo.width > 0
+                  ? Math.max(1, Math.round(projectedW * (fileInfo.height / fileInfo.width)))
+                  : nextH));
           const geomChanged =
             (entry.x !== undefined && entry.x !== existing.x) ||
             (entry.y !== undefined && entry.y !== existing.y) ||
@@ -2852,11 +2875,16 @@ export async function main(argv: string[]): Promise<void> {
       const existingActiveById = new Map(existingActiveItems.map((it) => [it.id, it]));
       for (const it of existingActiveItems) {
         if (previewRetiringIds.has(it.id) && !previewDeferredArchiveIds.has(it.id)) continue;
-        if (it.kind === "reference" && it.slotKey) {
-          const tgtSlot =
-            it.refSlotKey || (it.refItemId ? existingActiveById.get(it.refItemId)?.slotKey ?? null : null);
-          if (tgtSlot) previewEdgeMap.set(it.slotKey, tgtSlot);
+        if (it.kind !== "reference") continue;
+        const fromNode = nodeKeyForItem(it);
+        let toNode: string | null = null;
+        if (it.refSlotKey) {
+          toNode = `slot:${it.refSlotKey}`;
+        } else if (it.refItemId) {
+          const tgt = existingActiveById.get(it.refItemId);
+          if (tgt) toNode = nodeKeyForItem(tgt);
         }
+        if (toNode) previewEdgeMap.set(fromNode, toNode);
       }
       for (const refIdx of scheduleReferenceIndices(previewManifestItems, previewAvailSlots, previewEdgeMap)) {
         projectEntry(previewManifestItems[refIdx]);
@@ -3369,11 +3397,16 @@ export async function main(argv: string[]): Promise<void> {
         const currentEdge = new Map<string, string>();
         for (const it of preRefDetail.items) {
           if (it.slotKey) availableSlots.add(it.slotKey);
-          if (it.kind === "reference" && it.slotKey) {
-            const tgtSlot =
-              it.refSlotKey || (it.refItemId ? preItemById.get(it.refItemId)?.slotKey ?? null : null);
-            if (tgtSlot) currentEdge.set(it.slotKey, tgtSlot);
+          if (it.kind !== "reference") continue;
+          const fromNode = nodeKeyForItem(it);
+          let toNode: string | null = null;
+          if (it.refSlotKey) {
+            toNode = `slot:${it.refSlotKey}`;
+          } else if (it.refItemId) {
+            const tgt = preItemById.get(it.refItemId);
+            if (tgt) toNode = nodeKeyForItem(tgt);
           }
+          if (toNode) currentEdge.set(fromNode, toNode);
         }
         orderedRefIndices = scheduleReferenceIndices(manifestItems, availableSlots, currentEdge);
       }

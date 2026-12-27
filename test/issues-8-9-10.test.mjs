@@ -3729,4 +3729,183 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     });
     assert.equal(conflictRes.status, 400);
   });
+
+  it("Round 17 review regressions: unslotted reference cycle preflight, preserved custom image width on revision, combined-field PATCH retargeting", async () => {
+    const http = await import("node:http");
+    const reqJson = (method, urlPath, body) =>
+      new Promise((resolve, reject) => {
+        const payload = body === undefined ? null : JSON.stringify(body);
+        const req = http.request(
+          `${baseUrl}${urlPath}`,
+          {
+            method,
+            agent: false,
+            headers: payload
+              ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }
+              : {},
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c) => {
+              data += c;
+            });
+            res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+          }
+        );
+        req.on("error", reject);
+        if (payload) req.end(payload);
+        else req.end();
+      });
+
+    // 1. High: Cycle through unslotted intermediate reference (`Link -> unslottedRef -> Ptr`, retargeting `Ptr -> Link`)
+    //    must fail preflight BEFORE archiving any unrelated slot
+    const r17CycInit = path.join(tmpRoot, "r17-cyc-init.json");
+    fs.writeFileSync(
+      r17CycInit,
+      JSON.stringify({
+        page: "r17-unslotted-cycle",
+        notes: [
+          { slotKey: "anchor", title: "Anchor", body: "End" },
+          { slotKey: "keep-me", title: "Keep Me", body: "Must stay active" },
+        ],
+        items: [
+          { refSlotKey: "anchor", slotKey: "ptr", title: "Ptr" },
+          { refSlotKey: "anchor", slotKey: "link", title: "Link" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r17CycInit]);
+    const cycExp = runJson(["export", "--page", "r17-unslotted-cycle", "--format", "json"]);
+    const linkItem = cycExp.items.find((i) => i.slotKey === "link");
+    // Create unslotted reference pointing to `ptr`, then point `link` to that unslotted reference
+    const unslottedRes = await reqJson("POST", `/api/pages/${encodeURIComponent(cycExp.page.id)}/items/reference`, {
+      title: "Unslotted Bridge",
+      refSlotKey: "ptr",
+    });
+    assert.equal(unslottedRes.status, 201);
+    const pointLink = await reqJson("PATCH", `/api/items/${encodeURIComponent(linkItem.id)}`, {
+      refItemId: unslottedRes.body.item.id,
+    });
+    assert.equal(pointLink.status, 200);
+
+    const r17CycBatch = path.join(tmpRoot, "r17-cyc-batch.json");
+    fs.writeFileSync(
+      r17CycBatch,
+      JSON.stringify({
+        page: "r17-unslotted-cycle",
+        archiveSlots: ["keep-me"],
+        items: [{ refSlotKey: "link", slotKey: "ptr", title: "Ptr" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r17CycBatch, "--dry-run", "--json"]),
+      /Circular reference/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r17CycBatch, "--json"]),
+      /Circular reference/i
+    );
+    const cycAfter = runJson(["export", "--page", "r17-unslotted-cycle", "--format", "json"]);
+    assert.equal(
+      cycAfter.items.some((i) => i.slotKey === "keep-me"),
+      true,
+      "keep-me must not be archived when preflight rejects cycle through unslotted reference"
+    );
+
+    // 2. High: Partial revision of a manually sized 1280x720 card (width 300) with new bytes & omitted width/height
+    //    preserves width 300 and does NOT overlap its neighboring pair card (preview == publish)
+    const wideV1 = path.join(tmpRoot, "r17-wide-v1.png");
+    const wideV2 = path.join(tmpRoot, "r17-wide-v2.png");
+    fs.writeFileSync(wideV1, makeSolidPng(1280, 720, () => [20, 120, 220]));
+    fs.writeFileSync(wideV2, makeSolidPng(1280, 720, () => [220, 120, 20]));
+
+    const r17PairInit = path.join(tmpRoot, "r17-pair-init.json");
+    fs.writeFileSync(
+      r17PairInit,
+      JSON.stringify({
+        page: "r17-custom-width-pair",
+        autoLayout: false,
+        sections: [{ title: "Pair Box" }],
+        items: [
+          {
+            file: wideV1,
+            section: "Pair Box",
+            slotKey: "left-card",
+            title: "Left Card",
+            group: "pair-1",
+            x: 128,
+            y: 168,
+            width: 300,
+          },
+          {
+            file: wideV1,
+            section: "Pair Box",
+            slotKey: "right-card",
+            title: "Right Card",
+            group: "pair-1",
+            x: 464,
+            y: 168,
+            width: 300,
+          },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r17PairInit]);
+
+    const r17PairRev = path.join(tmpRoot, "r17-pair-rev.json");
+    fs.writeFileSync(
+      r17PairRev,
+      JSON.stringify({
+        page: "r17-custom-width-pair",
+        autoLayout: false,
+        items: [{ file: wideV2, section: "Pair Box", slotKey: "left-card", title: "Left Card" }],
+      })
+    );
+    const pairRevPrev = runJson(["batch", "--manifest", r17PairRev, "--dry-run"]);
+    assert.equal(pairRevPrev.summary.revised, 1);
+    assert.equal(pairRevPrev.sectionOverflows, undefined);
+    const pairRevPub = runJson(["batch", "--manifest", r17PairRev]);
+    assert.equal(pairRevPub.sectionOverflows, undefined);
+    const pairAfter = runJson(["export", "--page", "r17-custom-width-pair", "--format", "json"]);
+    const leftAfter = pairAfter.items.find((i) => i.slotKey === "left-card");
+    const rightAfter = pairAfter.items.find((i) => i.slotKey === "right-card");
+    assert.equal(leftAfter.width, 300, "Custom display width 300 must be preserved on revision");
+    assert.equal(leftAfter.height, Math.round(300 * (720 / 1280)));
+    assert.ok(leftAfter.x + leftAfter.width <= rightAfter.x, "Left card must not overlap right neighbor");
+
+    // 3. Medium: Combined-field PATCH retargeting clears stale section / item fields
+    const r17PatchExp = runJson(["export", "--page", "r16-patch-ref", "--format", "json"]);
+    const r17Ref = r17PatchExp.items.find((i) => i.slotKey === "ref-ptr");
+    const r17AlphaItem = r17PatchExp.items.find((i) => i.slotKey === "n-alpha");
+    const r17BetaItem = r17PatchExp.items.find((i) => i.slotKey === "n-beta");
+    const r17AlphaSec = r17PatchExp.sections.find((s) => s.title === "Alpha");
+    const r17BetaSec = r17PatchExp.sections.find((s) => s.title === "Beta");
+
+    // Point to Alpha item first
+    const toAlpha = await reqJson("PATCH", `/api/items/${encodeURIComponent(r17Ref.id)}`, {
+      refItemId: r17AlphaItem.id,
+    });
+    assert.equal(toAlpha.status, 200);
+    assert.equal(toAlpha.body.item.refSectionId, r17AlphaSec.id);
+
+    // Retarget with BOTH matching refItemId + refSlotKey for Beta -> refSectionId must update to Beta!
+    const bothBeta = await reqJson("PATCH", `/api/items/${encodeURIComponent(r17Ref.id)}`, {
+      refItemId: r17BetaItem.id,
+      refSlotKey: "n-beta",
+    });
+    assert.equal(bothBeta.status, 200);
+    assert.equal(bothBeta.body.item.refItemId, r17BetaItem.id);
+    assert.equal(bothBeta.body.item.refSlotKey, "n-beta");
+    assert.equal(bothBeta.body.item.refSectionId, r17BetaSec.id);
+
+    // Retarget with refSectionId + refSlotKey: null -> must clear BOTH refItemId and refSlotKey!
+    const secWithNullSlot = await reqJson("PATCH", `/api/items/${encodeURIComponent(r17Ref.id)}`, {
+      refSectionId: r17AlphaSec.id,
+      refSlotKey: null,
+    });
+    assert.equal(secWithNullSlot.status, 200);
+    assert.equal(secWithNullSlot.body.item.refItemId, null);
+    assert.equal(secWithNullSlot.body.item.refSlotKey, null);
+    assert.equal(secWithNullSlot.body.item.refSectionId, r17AlphaSec.id);
+  });
 });

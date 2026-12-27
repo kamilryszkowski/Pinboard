@@ -1188,6 +1188,44 @@ describe("Shared utilities & image metadata unit tests", () => {
       const oRaw = zlib.inflateSync(oIdat);
       // In orientation 6 (90° CW), raw top-left (red) rotates to oriented top-right, and raw left half becomes top half -> red!
       assert.ok(oRaw[1] > 190 && oRaw[2] < 60 && oRaw[3] < 60, `Expected red at top of 90° CW JPEG, got [${oRaw[1]},${oRaw[2]},${oRaw[3]}]`);
+
+      // Legacy EXIF-rotated revision (stored with unrotated raw 1200x600 dimensions on disk for orientation-6 portrait 600x1200):
+      // resolveCommentCrop must resolve oriented 600x1200 BEFORE computing cropBounds & cache key so bottom pin crops blue 480x480!
+      const rawLegacy = makeSolidBlockJpeg(1200, 600, (bx) => (bx < 75 ? [220, 30, 30] : [30, 60, 220]));
+      const legacyOriented = Buffer.concat([rawLegacy.subarray(0, 2), app1, rawLegacy.subarray(2)]);
+      fs.writeFileSync(path.join(assetsDir, "legacy-orient6.jpg"), legacyOriented);
+      const legacyCrop = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "legacy-orient6.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 1200, // stale pre-fix raw dimensions stored in legacy DB
+        naturalHeight: 600,
+        x: 50,
+        y: 90,
+        disableExternalDecoders: true,
+      });
+      assert.equal(legacyCrop.cropUnavailableReason, null);
+      assert.deepEqual(legacyCrop.cropBounds, { x: 60, y: 720, width: 480, height: 480 });
+      assert.ok(legacyCrop.cropFilePath && fs.existsSync(legacyCrop.cropFilePath));
+      const legBytes = fs.readFileSync(legacyCrop.cropFilePath);
+      const legMeta = parseImageMetadata(legBytes, "legacy-crop.png");
+      assert.equal(legMeta.width, 480);
+      assert.equal(legMeta.height, 480);
+      let lOff = 8;
+      let lIdat = null;
+      while (lOff + 12 <= legBytes.length) {
+        const len = legBytes.readUInt32BE(lOff);
+        if (legBytes.toString("ascii", lOff + 4, lOff + 8) === "IDAT") {
+          lIdat = legBytes.subarray(lOff + 8, lOff + 8 + len);
+        }
+        lOff += 12 + len;
+      }
+      const lRaw = zlib.inflateSync(lIdat);
+      assert.ok(
+        lRaw[1] < 60 && lRaw[2] < 90 && lRaw[3] > 190,
+        `Expected blue at bottom of legacy orientation-6 JPEG, got [${lRaw[1]},${lRaw[2]},${lRaw[3]}]`
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

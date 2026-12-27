@@ -1295,7 +1295,78 @@ function getAvailableExternalDecoders(): Array<{ cmd: string; kind: "sips" | "ff
   return list;
 }
 
-function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds: CropBounds): boolean {
+function parseJpegOrientedHeader(
+  buf: Buffer
+): { width: number; height: number; orientation: number } | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  let rawWidth = 0;
+  let rawHeight = 0;
+  let orientation = 1;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) break;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) break;
+    const marker = buf[offset++];
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (offset + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) break;
+    const segStart = offset + 2;
+    const segEnd = offset + segLen;
+    if (marker === 0xe1) {
+      const parsed = parseExifOrientation(buf, segStart, segEnd);
+      if (parsed !== null) orientation = parsed;
+    } else if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (segLen >= 7) {
+        rawHeight = buf.readUInt16BE(segStart + 1);
+        rawWidth = buf.readUInt16BE(segStart + 3);
+      }
+    }
+    offset = segEnd;
+  }
+  if (rawWidth <= 0 || rawHeight <= 0) return null;
+  const swapped = orientation >= 5 && orientation <= 8;
+  return {
+    width: swapped ? rawHeight : rawWidth,
+    height: swapped ? rawWidth : rawHeight,
+    orientation,
+  };
+}
+
+function exifOrientationToFfmpegFilter(orientation: number): string | null {
+  switch (orientation) {
+    case 2:
+      return "hflip";
+    case 3:
+      return "hflip,vflip";
+    case 4:
+      return "vflip";
+    case 5:
+      return "transpose=0";
+    case 6:
+      return "transpose=1";
+    case 7:
+      return "transpose=3";
+    case 8:
+      return "transpose=2";
+    default:
+      return null;
+  }
+}
+
+function tryExternalRasterCrop(
+  sourcePath: string,
+  cropFilePath: string,
+  bounds: CropBounds,
+  exifOrientation = 1
+): boolean {
   const decoders = getAvailableExternalDecoders();
   for (const dec of decoders) {
     const tmpPath = `${cropFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.png`;
@@ -1316,6 +1387,8 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
         tmpPath,
       ];
     } else if (dec.kind === "ffmpeg") {
+      const orientFilter = exifOrientationToFfmpegFilter(exifOrientation);
+      const cropFilter = `crop=${bounds.width}:${bounds.height}:${bounds.x}:${bounds.y}:exact=1`;
       args = [
         "-v",
         "error",
@@ -1326,7 +1399,7 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
         "-i",
         sourcePath,
         "-vf",
-        `crop=${bounds.width}:${bounds.height}:${bounds.x}:${bounds.y}:exact=1`,
+        orientFilter ? `${orientFilter},${cropFilter}` : cropFilter,
         "-frames:v",
         "1",
         "-c:v",
@@ -1422,7 +1495,37 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     };
   }
 
-  const bounds = computePinCropBounds(opts.naturalWidth, opts.naturalHeight, {
+  const sourcePath = path.join(opts.assetsDir, path.basename(opts.assetFilename));
+  let effectiveWidth = opts.naturalWidth;
+  let effectiveHeight = opts.naturalHeight;
+  let jpegOrientation = 1;
+  let jpegFileBuf: Buffer | null = null;
+
+  // Resolve EXIF-oriented JPEG dimensions before computing crop bounds and cache keys
+  // so legacy revisions stored with unrotated raw dimensions still crop the right region.
+  if (mime === "image/jpeg") {
+    const cachedDecoded = opts.decodedJpegCache?.get(sourcePath);
+    if (cachedDecoded?.status === "ok") {
+      effectiveWidth = cachedDecoded.frame.width;
+      effectiveHeight = cachedDecoded.frame.height;
+    } else {
+      try {
+        if (fs.statSync(sourcePath).isFile()) {
+          jpegFileBuf = fs.readFileSync(sourcePath);
+          const oriented = parseJpegOrientedHeader(jpegFileBuf);
+          if (oriented) {
+            effectiveWidth = oriented.width;
+            effectiveHeight = oriented.height;
+            jpegOrientation = oriented.orientation;
+          }
+        }
+      } catch {
+        // Missing or unreadable file is reported with stored bounds below
+      }
+    }
+  }
+
+  const bounds = computePinCropBounds(effectiveWidth, effectiveHeight, {
     x: opts.x,
     y: opts.y,
     width: opts.width,
@@ -1446,7 +1549,6 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
   }
 
-  const sourcePath = path.join(opts.assetsDir, path.basename(opts.assetFilename));
   let srcStat: fs.Stats;
   try {
     srcStat = fs.statSync(sourcePath);
@@ -1501,7 +1603,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       if (opts.decodedJpegCache?.has(sourcePath)) {
         decodedResult = opts.decodedJpegCache.get(sourcePath)!;
       } else {
-        const buf = fs.readFileSync(sourcePath);
+        const buf = jpegFileBuf ?? fs.readFileSync(sourcePath);
         decodedResult = decodeJpegFrameDetailed(buf);
         opts.decodedJpegCache?.set(sourcePath, decodedResult);
       }
@@ -1516,7 +1618,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       if (
         decodedResult.status === "unsupported" &&
         !opts.disableExternalDecoders &&
-        tryExternalRasterCrop(sourcePath, cropFilePath, bounds)
+        tryExternalRasterCrop(sourcePath, cropFilePath, bounds, jpegOrientation)
       ) {
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }

@@ -1415,10 +1415,12 @@ export class PinboardDB {
         input.width ??
         (input.height !== undefined && input.naturalHeight > 0
           ? Math.max(1, Math.round(input.height * (input.naturalWidth / input.naturalHeight)))
-          : display.width);
+          : existing.width > 0
+            ? existing.width
+            : display.width);
       const newHeight =
         input.height ??
-        (input.width !== undefined && input.naturalWidth > 0
+        (input.naturalWidth > 0
           ? Math.max(1, Math.round(newWidth * aspect))
           : display.height);
 
@@ -1950,20 +1952,29 @@ export class PinboardDB {
       if (existing.kind !== "reference") {
         throw new Error(`Cannot set reference target on item of kind "${existing.kind}"`);
       }
-      // Clear incompatible retained target fields when retargeting via PATCH
-      const hasNewRefSlot = typeof patch.refSlotKey === "string" && patch.refSlotKey.trim().length > 0;
-      const hasNewRefItem = typeof patch.refItemId === "string" && patch.refItemId.trim().length > 0;
-      const hasNewRefSec = typeof patch.refSectionId === "string" && patch.refSectionId.trim().length > 0;
-      if (hasNewRefSlot && patch.refItemId === undefined) {
+      // Normalize the complete requested target before validation so retargeting via PATCH
+      // never retains stale refItemId/refSlotKey/refSectionId from the previous destination.
+      const reqRefItemId =
+        typeof patch.refItemId === "string" ? patch.refItemId.trim() || null : null;
+      const reqRefSlotKey =
+        typeof patch.refSlotKey === "string" ? patch.refSlotKey.trim() || null : null;
+      const reqRefSectionId =
+        typeof patch.refSectionId === "string" ? patch.refSectionId.trim() || null : null;
+
+      if (reqRefItemId || reqRefSlotKey) {
+        refItemId = reqRefItemId;
+        refSlotKey = reqRefSlotKey;
+        refSectionId = reqRefSectionId;
+      } else if (reqRefSectionId) {
         refItemId = null;
-        if (patch.refSectionId === undefined) refSectionId = null;
-      } else if (hasNewRefItem && patch.refSlotKey === undefined) {
         refSlotKey = null;
-        if (patch.refSectionId === undefined) refSectionId = null;
-      } else if (hasNewRefSec && patch.refItemId === undefined && patch.refSlotKey === undefined) {
-        refItemId = null;
-        refSlotKey = null;
+        refSectionId = reqRefSectionId;
+      } else {
+        refItemId = patch.refItemId !== undefined ? reqRefItemId : (existing.refItemId ?? null);
+        refSlotKey = patch.refSlotKey !== undefined ? reqRefSlotKey : (existing.refSlotKey ?? null);
+        refSectionId = patch.refSectionId !== undefined ? reqRefSectionId : (existing.refSectionId ?? null);
       }
+
       const validatedRef = this.assertValidReferenceTarget(
         existing.pageId,
         existing.id,
