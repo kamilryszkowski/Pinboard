@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ActorType, CommentStatus } from "../shared/types.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
 import { isLoopbackHost, type PinboardConfig } from "./config.js";
-import { computeDisplaySize, PinboardDB } from "./db.js";
+import { computeDisplaySize, PinboardDB, slugify } from "./db.js";
 import { EventHub } from "./events.js";
 import {
   assertFiniteOptional,
@@ -21,7 +21,13 @@ import {
   streamMediaFile,
 } from "./http.js";
 import { inferMimeAndExt, parseImageMetadata } from "./image-meta.js";
-import { autoLayoutPage, computeNextPlacement, fitSectionBounds, type LayoutMode } from "./layout.js";
+import {
+  autoLayoutPage,
+  checkSectionOverflow,
+  computeNextPlacement,
+  fitSectionBounds,
+  type LayoutMode,
+} from "./layout.js";
 import { buildPageSnapshotHtml } from "./snapshot.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -437,8 +443,32 @@ async function handleRequest(
     const pageId = safeDecode(autoLayoutMatch[1]);
     const page = db.getPageById(pageId);
     if (!page) throw new HttpError(404, "Page not found");
-    const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
-    autoLayoutPage(db, pageId, body.actor || "You", body.actorType || "human");
+    const body = await readJsonBody<{
+      columns?: string[][];
+      itemOrder?: string[];
+      actor?: string;
+      actorType?: ActorType;
+    }>(req);
+    if (body.columns !== undefined) {
+      if (
+        !Array.isArray(body.columns) ||
+        !body.columns.every(
+          (col) => Array.isArray(col) && col.every((name) => typeof name === "string" && name.trim().length > 0)
+        )
+      ) {
+        throw new HttpError(400, "columns must be an array of arrays of non-empty section titles");
+      }
+    }
+    if (
+      body.itemOrder !== undefined &&
+      (!Array.isArray(body.itemOrder) || !body.itemOrder.every((id) => typeof id === "string"))
+    ) {
+      throw new HttpError(400, "itemOrder must be an array of item IDs");
+    }
+    autoLayoutPage(db, pageId, body.actor || "You", body.actorType || "human", {
+      columns: body.columns,
+      itemOrder: body.itemOrder,
+    });
     events.broadcast({
       type: "page:changed",
       projectId: page.projectId,
@@ -589,6 +619,8 @@ async function handleRequest(
         y?: number;
         width?: number;
         height?: number;
+        columnIndex?: number | null;
+        columnOrder?: number | null;
         actor?: string;
         actorType?: ActorType;
       }>(req);
@@ -597,6 +629,12 @@ async function handleRequest(
       assertFiniteOptional(body.y, "y");
       assertFiniteOptional(body.width, "width");
       assertFiniteOptional(body.height, "height");
+      if (body.columnIndex !== undefined && body.columnIndex !== null) {
+        assertFiniteOptional(body.columnIndex, "columnIndex");
+      }
+      if (body.columnOrder !== undefined && body.columnOrder !== null) {
+        assertFiniteOptional(body.columnOrder, "columnOrder");
+      }
       const section = db.ensureSection({
         pageId,
         title: body.title,
@@ -607,6 +645,8 @@ async function handleRequest(
         y: body.y,
         width: body.width,
         height: body.height,
+        columnIndex: body.columnIndex,
+        columnOrder: body.columnOrder,
         actor: body.actor,
         actorType: body.actorType,
       });
@@ -625,6 +665,40 @@ async function handleRequest(
     }
   }
 
+  const sectionFitMatch = pathname.match(/^\/api\/sections\/([^/]+)\/fit$/);
+  if (sectionFitMatch && method === "POST") {
+    const sectionId = safeDecode(sectionFitMatch[1]);
+    const existing = db.getSection(sectionId);
+    if (!existing) throw new HttpError(404, "Section not found");
+    const body = await readJsonBody<{
+      onlyIfOverflow?: boolean;
+      expandOnly?: boolean;
+      actor?: string;
+      actorType?: ActorType;
+    }>(req);
+    const section = fitSectionBounds(db, sectionId, {
+      onlyIfOverflow: body.onlyIfOverflow !== false,
+      expandOnly: body.expandOnly !== false,
+    });
+    const changed =
+      section &&
+      (section.x !== existing.x ||
+        section.y !== existing.y ||
+        section.width !== existing.width ||
+        section.height !== existing.height);
+    if (changed) {
+      events.broadcast({
+        type: "page:changed",
+        pageId: existing.pageId,
+        actorType: body.actorType || "ai",
+        reason: "section",
+      });
+    }
+    const overflow = checkSectionOverflow(db, sectionId);
+    sendJson(res, 200, { section: section || existing, changed: Boolean(changed), overflow });
+    return;
+  }
+
   const sectionMatch = pathname.match(/^\/api\/sections\/([^/]+)$/);
   if (sectionMatch) {
     const sectionId = safeDecode(sectionMatch[1]);
@@ -637,6 +711,8 @@ async function handleRequest(
         y?: number;
         width?: number;
         height?: number;
+        columnIndex?: number | null;
+        columnOrder?: number | null;
         moveChildrenBy?: { dx: number; dy: number };
         actor?: string;
         actorType?: ActorType;
@@ -645,6 +721,12 @@ async function handleRequest(
       assertFiniteOptional(body.y, "y");
       assertFiniteOptional(body.width, "width");
       assertFiniteOptional(body.height, "height");
+      if (body.columnIndex !== undefined && body.columnIndex !== null) {
+        assertFiniteOptional(body.columnIndex, "columnIndex");
+      }
+      if (body.columnOrder !== undefined && body.columnOrder !== null) {
+        assertFiniteOptional(body.columnOrder, "columnOrder");
+      }
       if (body.moveChildrenBy) {
         assertFiniteOptional(body.moveChildrenBy.dx, "moveChildrenBy.dx");
         assertFiniteOptional(body.moveChildrenBy.dy, "moveChildrenBy.dy");
@@ -696,6 +778,7 @@ async function handleRequest(
       revisionLabel?: string | null;
       commitSha?: string | null;
       seedIfEmpty?: boolean;
+      fitSection?: boolean;
       actor?: string;
       actorType?: ActorType;
     }>(req);
@@ -795,8 +878,20 @@ async function handleRequest(
       actorType: body.actorType,
     });
 
-    if (sectionId) {
-      fitSectionBounds(db, sectionId);
+    let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
+    const effectiveSectionId = result.item.sectionId ?? sectionId;
+    if (effectiveSectionId) {
+      if (body.fitSection === false) {
+        const report = checkSectionOverflow(db, effectiveSectionId);
+        if (report?.overflows) {
+          sectionOverflow = report;
+        }
+      } else {
+        fitSectionBounds(db, effectiveSectionId, {
+          expandOnly: true,
+          onlyIfOverflow: !result.created,
+        });
+      }
     }
 
     if (!result.deduped) {
@@ -817,7 +912,11 @@ async function handleRequest(
     const pendingRounds = db
       .listRounds(pageId, { activeOnly: true })
       .filter((r) => r.status === "submitted");
-    sendJson(res, result.created ? 201 : 200, { ...result, pendingRounds });
+    sendJson(res, result.created ? 201 : 200, {
+      ...result,
+      pendingRounds,
+      ...(sectionOverflow ? { sectionOverflow } : {}),
+    });
     return;
   }
 
@@ -838,6 +937,7 @@ async function handleRequest(
       y?: number;
       width?: number;
       height?: number;
+      fitSection?: boolean;
       actor?: string;
       actorType?: ActorType;
     }>(req);
@@ -865,11 +965,12 @@ async function handleRequest(
       sectionId = sec.id;
     }
 
+    const existingNote = body.slotKey ? db.getItemBySlot(pageId, body.slotKey) : null;
     const width = body.width ?? 380;
     const height = body.height ?? 220;
     let x = body.x;
     let y = body.y;
-    if (x === undefined || y === undefined) {
+    if (!existingNote && (x === undefined || y === undefined)) {
       const pos = computeNextPlacement(db, pageId, sectionId, width, height, "row");
       x = x ?? pos.x;
       y = y ?? pos.y;
@@ -890,8 +991,18 @@ async function handleRequest(
       actorType: body.actorType,
     });
 
-    if (sectionId) {
-      fitSectionBounds(db, sectionId);
+    let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
+    const effectiveSectionId = item.sectionId ?? sectionId;
+    if (effectiveSectionId) {
+      if (body.fitSection === false) {
+        const report = checkSectionOverflow(db, effectiveSectionId);
+        if (report?.overflows) sectionOverflow = report;
+      } else {
+        fitSectionBounds(db, effectiveSectionId, {
+          expandOnly: true,
+          onlyIfOverflow: Boolean(existingNote),
+        });
+      }
     }
 
     const proj = db.getProject(page.projectId);
@@ -906,7 +1017,143 @@ async function handleRequest(
       pageTitle: page.title,
       projectName: proj?.name,
     });
-    sendJson(res, 201, { item });
+    sendJson(res, 201, { item, ...(sectionOverflow ? { sectionOverflow } : {}) });
+    return;
+  }
+
+  const refMatch = pathname.match(/^\/api\/pages\/([^/]+)\/items\/reference$/);
+  if (refMatch && method === "POST") {
+    const pageId = safeDecode(refMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+
+    const body = await readJsonBody<{
+      title?: string;
+      caption?: string | null;
+      badge?: string | null;
+      group?: string | null;
+      pairGroup?: string | null;
+      slotKey?: string | null;
+      sectionId?: string | null;
+      sectionTitle?: string | null;
+      refItemId?: string | null;
+      refSlotKey?: string | null;
+      refSectionId?: string | null;
+      refSection?: string | null;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      fitSection?: boolean;
+      actor?: string;
+      actorType?: ActorType;
+    }>(req);
+
+    if (!body.title?.trim()) throw new HttpError(400, "Reference title is required");
+    assertFiniteOptional(body.x, "x");
+    assertFiniteOptional(body.y, "y");
+    assertFiniteOptional(body.width, "width");
+    assertFiniteOptional(body.height, "height");
+
+    let sectionId = body.sectionId ?? null;
+    if (sectionId) {
+      const existingSec = db.getSection(sectionId);
+      if (!existingSec || existingSec.pageId !== pageId) {
+        throw new HttpError(400, "Section does not belong to this page");
+      }
+    }
+    if (!sectionId && body.sectionTitle) {
+      const sec = db.ensureSection({
+        pageId,
+        title: body.sectionTitle,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+      sectionId = sec.id;
+    }
+
+    let refSectionId = body.refSectionId ?? null;
+    if (!refSectionId && body.refSection) {
+      const targetSlug = slugify(body.refSection);
+      const targetSec = db
+        .listSections(pageId)
+        .find(
+          (s) =>
+            s.title.toLowerCase() === body.refSection!.trim().toLowerCase() ||
+            s.slug === targetSlug
+        );
+      if (!targetSec) {
+        throw new HttpError(400, `Referenced section "${body.refSection}" not found on this page`);
+      }
+      refSectionId = targetSec.id;
+    }
+
+    const pairGroup = body.pairGroup ?? body.group ?? null;
+    const existingRef = body.slotKey ? db.getItemBySlot(pageId, body.slotKey) : null;
+    const width = body.width ?? 380;
+    const height = body.height ?? 150;
+    let x = body.x;
+    let y = body.y;
+    if (!existingRef && (x === undefined || y === undefined)) {
+      const pos = computeNextPlacement(db, pageId, sectionId, width, height, "column", pairGroup);
+      x = x ?? pos.x;
+      y = y ?? pos.y;
+    }
+
+    let result: ReturnType<PinboardDB["createOrUpdateReferenceItem"]>;
+    try {
+      result = db.createOrUpdateReferenceItem({
+        pageId,
+        sectionId,
+        slotKey: body.slotKey,
+        title: body.title,
+        caption: body.caption,
+        badge: body.badge,
+        pairGroup,
+        refItemId: body.refItemId,
+        refSlotKey: body.refSlotKey,
+        refSectionId,
+        x,
+        y,
+        width,
+        height,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : "Invalid reference item");
+    }
+
+    let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
+    const effectiveSectionId = result.item.sectionId ?? sectionId;
+    if (effectiveSectionId) {
+      if (body.fitSection === false) {
+        const report = checkSectionOverflow(db, effectiveSectionId);
+        if (report?.overflows) sectionOverflow = report;
+      } else {
+        fitSectionBounds(db, effectiveSectionId, {
+          expandOnly: true,
+          onlyIfOverflow: !result.created,
+        });
+      }
+    }
+
+    const proj = db.getProject(page.projectId);
+    events.broadcast({
+      type: "page:changed",
+      projectId: page.projectId,
+      pageId,
+      actorType: body.actorType || "ai",
+      reason: "item",
+      itemId: result.item.id,
+      itemTitle: result.item.title,
+      pageTitle: page.title,
+      projectName: proj?.name,
+    });
+    sendJson(res, result.created ? 201 : 200, {
+      ...result,
+      ...(sectionOverflow ? { sectionOverflow } : {}),
+    });
     return;
   }
 
@@ -919,6 +1166,7 @@ async function handleRequest(
         caption?: string | null;
         sourcePath?: string | null;
         badge?: string | null;
+        pairGroup?: string | null;
         sectionId?: string | null;
         x?: number;
         y?: number;
@@ -927,6 +1175,11 @@ async function handleRequest(
         currentRevisionId?: string | null;
         noteBody?: string | null;
         noteColor?: string | null;
+        refItemId?: string | null;
+        refSlotKey?: string | null;
+        refSectionId?: string | null;
+        archived?: boolean;
+        archivedReason?: string | null;
         actor?: string;
         actorType?: ActorType;
       }>(req);

@@ -1134,6 +1134,84 @@ select {
   color: #334155;
 }
 
+/* Shared Destination Reference Card */
+.ref-card {
+  position: absolute;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1.5px dashed var(--accent);
+  box-shadow: var(--shadow-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: grab;
+}
+
+.ref-card.selected {
+  box-shadow: 0 0 0 2px var(--accent), var(--shadow-md);
+}
+
+.ref-card:active {
+  cursor: grabbing;
+}
+
+.ref-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ref-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.ref-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.ref-caption {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.ref-jump-btn {
+  margin-top: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ref-jump-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ref-jump-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 /* Comment Pins (counter-scaled for crispness at any zoom) */
 .pin-marker {
   position: absolute;

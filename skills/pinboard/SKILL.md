@@ -77,7 +77,7 @@ pinboard upload ./after/hero.png \
 ```
 
 ### Multi-Visual Organized Board (Preferred for 3+ Visuals)
-Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards. Put all visuals in the top-level `"items"` array (using `"section": "..."` to assign them — never nest `items` inside `sections[]`). Distinct screens stack vertically; items sharing a `"group"` (or `beforeFile`+`afterFile`) sit side-by-side horizontally on the same row. Invalid or empty manifests abort before modifying Pinboard:
+Always include stable `slotKey` values on every note and item so re-running the manifest updates/deduplicates existing cards in place instead of creating duplicate cards. Put all visuals in the top-level `"items"` array (using `"section": "..."` to assign them — never nest `items` inside `sections[]`). Distinct screens stack vertically; items sharing a `"group"` (or `beforeFile`+`afterFile`) sit side-by-side horizontally on the same row, sized by the row's tallest card. For multi-journey boards, pass `"columns": [["Path A", ...], ["Path B", ...], ["Shared Checkout"]]` (or `"column": 0` on sections) to arrange ordered sections in parallel columns, and use `"refSlotKey": "<target-slot>"` (or `"refSection": "<section>"`) on converging paths instead of uploading duplicate copies of a shared screen. Preview any batch safely before publishing with `pinboard batch --manifest <file> --dry-run --json` (reports `new`, `revised`, `unchanged`, and `omitted` slots and flags open feedback on omitted items; partial batches leave omitted slots untouched by default — pass `"archiveSlots": [{ "slotKey": "...", "reason": "..." }]` to retire steps while preserving their revision history and comments). When `"autoLayout": false`, custom section dimensions are preserved for revisions that fit; pass `"fitSections": true` or `--fit-sections` to expand only sections that overflow. Invalid or empty manifests abort before modifying Pinboard:
 ```bash
 pinboard batch --manifest - --json <<'EOF'
 {
@@ -160,7 +160,7 @@ When the user says they left comments on Pinboard:
    # Or read directly from a Pinboard URL pasted by the user
    pinboard comments list --url http://localhost:4789/p/<project>/<page> --status open --json
    ```
-   Each comment includes `id`, `number`, `itemTitle`, `itemBadge`, `itemSourcePath`, `revisionId`, `(x%, y%)`, `(pixelX, pixelY)` (plus `width`/`height` & `pixelWidth`/`pixelHeight` when the user dragged a highlight area box), `cropFilePath` & `cropBounds` (an auto-cropped local PNG focused on the pin or area), `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, `resolvedCommitSha`, and `replies[]` (which may also include `commitSha` and `attachments[]`).
+   Each comment includes `id`, `number`, `itemTitle`, `itemSlotKey`, `itemSectionId`, `itemSectionTitle`, `itemPairGroup`, `itemBadge`, `itemSourcePath`, `itemArchived`, `revisionId`, `pinnedRevisionId`, `pinnedRevisionVersion`, `pinnedRevisionMimeType`, `currentRevisionId`, `currentRevisionVersion`, `isOnCurrentRevision`, `(x%, y%)`, `(pixelX, pixelY)` (plus `width`/`height` & `pixelWidth`/`pixelHeight` when the user dragged a highlight area box), `cropFilePath`, `cropBounds` & `cropUnavailableReason` (auto-cropped local PNG for PNG and JPEG screenshots on both Linux and macOS, with computed bounds and a reason if decoding fails), `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, `resolvedCommitSha`, and `replies[]` (which may also include `commitSha` and `attachments[]`).
 2. **Understand every pin precisely**:
    - Inspect `cropFilePath` when present — on tall full-page screenshots, the auto-cropped PNG gives you an immediate close-up of the exact pinned element or highlighted box without downscaling.
    - Check `(x%, y%)`, `(pixelX, pixelY)`, and any `(width%, height%)` area box against the full screenshot if broader layout context is needed.
@@ -197,7 +197,8 @@ When the user says they left comments on Pinboard:
 | Tidy / re-layout a page | `pinboard page auto-layout --page <slug>` |
 | Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--group <g>] [--slot <k>] [--commit <sha>]` |
 | Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t> --slot <k>` |
-| Batch upload board | `pinboard batch --manifest <file.json \| -> --json` |
+| Batch upload / preview board | `pinboard batch [preview] --manifest <file.json \| -> [--dry-run] [--fit-sections] [--json]` |
+| Archive / restore retired slot | `pinboard item archive\|unarchive --slot <k> --page <slug> [--reason "..."]` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
 | Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url> \| --round <id>] --status open --json` |
 | Watch for submitted revision round | `pinboard comments watch [--page <slug> \| --url <url>] [--timeout 30m] --author "AI (...)" --json` |

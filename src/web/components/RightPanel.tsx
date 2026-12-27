@@ -142,6 +142,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       {c.number}
                     </span>
                     <span className="clist-target">{c.itemTitle || "Canvas"}</span>
+                    {c.itemArchived && <span className="rev-chip previous">Archived</span>}
                     {(() => {
                       const it = c.itemId ? itemById.get(c.itemId) : undefined;
                       if (!it || it.revisions.length < 2) return null;

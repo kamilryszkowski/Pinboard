@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -16,10 +17,11 @@ import type {
   Project,
   RevisionRound,
   Section,
+  SectionOverflowReport,
   ServerEvent,
   WorkspaceTree,
 } from "../shared/types.js";
-import { buildPagePath, slugify } from "../shared/utils.js";
+import { buildPagePath, computeDisplaySize, slugify } from "../shared/utils.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
 import { getActor, getBool, getStr, getStrList, type ParsedArgs, parseArgs } from "./args.js";
 import { apiRequest, checkHealth, ensureServerRunning, isMatchingInstance, stopServer } from "./client.js";
@@ -339,8 +341,17 @@ function formatCommentLines(
           ? ` (${c.pixelX},${c.pixelY} ${c.pixelWidth}x${c.pixelHeight}px)`
           : ` (${c.pixelX}x${c.pixelY}px)`
         : "";
+    const metaParts: string[] = [];
+    if (c.itemSectionTitle) metaParts.push(`section: ${c.itemSectionTitle}`);
+    if (c.itemSlotKey) metaParts.push(`slot: ${c.itemSlotKey}`);
+    if (c.itemPairGroup) metaParts.push(`group: ${c.itemPairGroup}`);
+    if (c.pinnedRevisionVersion && c.currentRevisionVersion && c.isOnCurrentRevision === false) {
+      metaParts.push(`pinned v${c.pinnedRevisionVersion}, current v${c.currentRevisionVersion}`);
+    }
+    const metaDesc = metaParts.length > 0 ? ` [${metaParts.join(" · ")}]` : "";
+    const archivedTag = c.itemArchived ? " [ARCHIVED]" : "";
     const loc = c.itemTitle
-      ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
+      ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""}${archivedTag}${metaDesc} @ ${c.x}%, ${c.y}%${
           hasBox ? ` [area ${c.width}%x${c.height}%]` : ""
         }${pixelDesc}`
       : `Canvas @ (${c.x}, ${c.y})`;
@@ -353,6 +364,10 @@ function formatCommentLines(
       const b = c.cropBounds;
       const bDesc = b ? ` (${b.x},${b.y} ${b.width}x${b.height}px)` : "";
       lines.push(`  [crop] ${c.cropFilePath}${bDesc}`);
+    } else if (c.cropUnavailableReason) {
+      const b = c.cropBounds;
+      const bDesc = b ? ` (bounds ${b.x},${b.y} ${b.width}x${b.height}px)` : "";
+      lines.push(`  [crop unavailable] ${c.cropUnavailableReason}${bDesc}`);
     }
     for (const att of c.attachments || []) {
       lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
@@ -413,10 +428,12 @@ Uploading Visuals & Notes (auto-starts server):
     --author <name>           Actor name (default: "AI" or $PINBOARD_ACTOR)
     --json                    Structured JSON output
 
-  pinboard batch --manifest <file.json | -> [--project <p>] [--page <pg>] [--json]
-    Upload a full organized review board (notes, sections, pairs, visuals) in one command.
+  pinboard batch [preview] --manifest <file.json | -> [--dry-run] [--fit-sections] [--archive-slot <slot>] [--archive-omitted] [--project <p>] [--page <pg>] [--json]
+    Upload or preview a full organized review board (notes, columns, sections, pairs, shared references, archives) in one command.
 
   pinboard note add --page <path> --title <t> --body <text> [--project <p>] [--section <s>] [--slot <k>] [--color <#hex>]
+  pinboard item archive (<itemId> | --slot <k> --page <path>) [--reason <text>] [--json]
+  pinboard item unarchive (<itemId> | --slot <k> --page <path>) [--json]
 
 Comments & Feedback Loop:
   pinboard comments list [--page <slug> | --url <url>] [--round <roundId>] [--project <p>] [--all] [--status open|resolved|all] [--json]
@@ -441,6 +458,41 @@ History, Export & Skills:
 `);
 }
 
+interface BatchSectionInput {
+  title: string;
+  description?: string;
+  color?: string;
+  column?: number;
+  columnOrder?: number;
+}
+
+interface BatchItemInput {
+  file?: string;
+  beforeFile?: string;
+  afterFile?: string;
+  refSlotKey?: string;
+  refSection?: string;
+  title: string;
+  caption?: string;
+  sourcePath?: string;
+  section?: string;
+  badge?: string;
+  group?: string;
+  slotKey?: string;
+  revisionLabel?: string;
+  commitSha?: string;
+  beforeCommitSha?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+interface BatchArchiveEntry {
+  slotKey: string;
+  reason?: string;
+}
+
 interface BatchManifest {
   project?: string;
   repoPath?: string;
@@ -451,6 +503,9 @@ interface BatchManifest {
   author?: string;
   commitSha?: string;
   autoLayout?: boolean;
+  fitSections?: boolean;
+  archiveOmitted?: boolean;
+  columns?: Array<string[] | { sections: string[] }>;
   notes?: Array<{
     title: string;
     body: string;
@@ -458,37 +513,73 @@ interface BatchManifest {
     slotKey?: string;
     color?: string;
   }>;
-  sections?: Array<{
-    title: string;
-    description?: string;
-    color?: string;
-  }>;
-  items?: Array<{
-    file?: string;
-    beforeFile?: string;
-    afterFile?: string;
-    title: string;
-    caption?: string;
-    sourcePath?: string;
-    section?: string;
-    badge?: string;
-    group?: string;
-    slotKey?: string;
-    revisionLabel?: string;
-    commitSha?: string;
-    beforeCommitSha?: string;
-    x?: number;
-    y?: number;
-  }>;
+  sections?: BatchSectionInput[];
+  items?: BatchItemInput[];
+  archiveSlots?: Array<string | BatchArchiveEntry>;
 }
 
-function validateBatchManifest(raw: unknown, baseDir: string): { manifest: BatchManifest; files: string[] } {
+interface LocalFileInfo {
+  absPath: string;
+  contentHash: string;
+  width: number;
+  height: number;
+  mimeType: string;
+}
+
+interface ValidatedBatch {
+  manifest: BatchManifest;
+  files: string[];
+  fileInfoByPath: Map<string, LocalFileInfo>;
+  normalizedColumns: string[][] | undefined;
+  normalizedArchiveSlots: BatchArchiveEntry[];
+}
+
+function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Invalid batch manifest: root must be a JSON object.");
   }
   const manifest = raw as BatchManifest;
   const errors: string[] = [];
   const files: string[] = [];
+  const seenSlots = new Set<string>();
+  const normalizedArchiveSlots: BatchArchiveEntry[] = [];
+  let normalizedColumns: string[][] | undefined;
+
+  if (manifest.columns !== undefined) {
+    if (!Array.isArray(manifest.columns)) {
+      errors.push('Manifest "columns" must be an array of section lists.');
+    } else {
+      const seenColSections = new Set<string>();
+      const cols: string[][] = [];
+      manifest.columns.forEach((col, colIdx) => {
+        const list = Array.isArray(col)
+          ? col
+          : col && typeof col === "object" && Array.isArray((col as { sections?: unknown }).sections)
+            ? (col as { sections: unknown[] }).sections
+            : null;
+        if (!list || list.length === 0) {
+          errors.push(`columns[${colIdx}] must be a non-empty array of section titles (or { sections: [...] }).`);
+          return;
+        }
+        const colNames: string[] = [];
+        list.forEach((name, ordIdx) => {
+          if (typeof name !== "string" || !name.trim()) {
+            errors.push(`columns[${colIdx}][${ordIdx}] must be a non-empty section title string.`);
+            return;
+          }
+          const s = slugify(name);
+          if (seenColSections.has(s)) {
+            errors.push(`Section "${name}" appears more than once in "columns".`);
+            return;
+          }
+          seenColSections.add(s);
+          colNames.push(name.trim());
+        });
+        if (colNames.length > 0) cols.push(colNames);
+      });
+      if (cols.length > 0) normalizedColumns = cols;
+    }
+  }
 
   if (manifest.sections !== undefined) {
     if (!Array.isArray(manifest.sections)) {
@@ -507,7 +598,36 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
             `sections[${idx}] ("${sec.title || idx}") has nested "items" — move items to top-level "items" with "section": "${sec.title || ""}".`
           );
         }
+        if (sec.column !== undefined && (!Number.isInteger(sec.column) || sec.column < 0)) {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has an invalid "column" (must be a non-negative integer).`);
+        }
+        if (sec.columnOrder !== undefined && !Number.isInteger(sec.columnOrder)) {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has an invalid "columnOrder" (must be an integer).`);
+        }
       });
+
+      if (!normalizedColumns && manifest.sections.some((s) => s && typeof s.column === "number")) {
+        const byCol = new Map<number, Array<{ title: string; order: number; idx: number }>>();
+        manifest.sections.forEach((sec, idx) => {
+          if (!sec || typeof sec.title !== "string" || !sec.title.trim()) return;
+          const colIdx = typeof sec.column === "number" ? sec.column : 0;
+          const list = byCol.get(colIdx) || [];
+          list.push({
+            title: sec.title.trim(),
+            order: typeof sec.columnOrder === "number" ? sec.columnOrder : idx,
+            idx,
+          });
+          byCol.set(colIdx, list);
+        });
+        normalizedColumns = Array.from(byCol.keys())
+          .sort((a, b) => a - b)
+          .map((colIdx) =>
+            byCol
+              .get(colIdx)!
+              .sort((a, b) => a.order - b.order || a.idx - b.idx)
+              .map((entry) => entry.title)
+          );
+      }
     }
   }
 
@@ -526,6 +646,15 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         if (typeof note.body !== "string" || !note.body.trim()) {
           errors.push(`notes[${idx}] is missing a non-empty "body".`);
         }
+        if (note.slotKey !== undefined) {
+          if (typeof note.slotKey !== "string" || !note.slotKey.trim()) {
+            errors.push(`notes[${idx}] has an invalid "slotKey".`);
+          } else if (seenSlots.has(note.slotKey)) {
+            errors.push(`Duplicate slotKey "${note.slotKey}" in batch manifest.`);
+          } else {
+            seenSlots.add(note.slotKey);
+          }
+        }
       });
     }
   }
@@ -543,6 +672,9 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         const hasFile = typeof entry.file === "string" && entry.file.trim().length > 0;
         const hasBefore = typeof entry.beforeFile === "string" && entry.beforeFile.trim().length > 0;
         const hasAfter = typeof entry.afterFile === "string" && entry.afterFile.trim().length > 0;
+        const hasRefSlot = typeof entry.refSlotKey === "string" && entry.refSlotKey.trim().length > 0;
+        const hasRefSection = typeof entry.refSection === "string" && entry.refSection.trim().length > 0;
+        const isReference = hasRefSlot || hasRefSection;
 
         if (entry.file !== undefined && !hasFile) {
           errors.push(`Batch item ${label} has an empty or non-string "file".`);
@@ -553,23 +685,50 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         if (entry.afterFile !== undefined && !hasAfter) {
           errors.push(`Batch item ${label} has an empty or non-string "afterFile".`);
         }
+        if (entry.refSlotKey !== undefined && !hasRefSlot) {
+          errors.push(`Batch item ${label} has an empty or non-string "refSlotKey".`);
+        }
+        if (entry.refSection !== undefined && !hasRefSection) {
+          errors.push(`Batch item ${label} has an empty or non-string "refSection".`);
+        }
+        if (hasRefSlot && hasRefSection) {
+          errors.push(`Batch item ${label} cannot combine both "refSlotKey" and "refSection".`);
+        }
 
-        if (hasFile && (hasBefore || hasAfter)) {
+        if (isReference && (hasFile || hasBefore || hasAfter)) {
+          errors.push(`Batch item ${label} cannot combine a shared reference ("refSlotKey"/"refSection") with image files.`);
+        } else if (hasFile && (hasBefore || hasAfter)) {
           errors.push(`Batch item ${label} cannot combine "file" with "beforeFile"/"afterFile".`);
         } else if (hasBefore !== hasAfter) {
           errors.push(
             `Batch item ${label} specifies only one side of a before/after pair — provide both beforeFile and afterFile.`
           );
-        } else if (!hasFile && !hasBefore && !hasAfter) {
-          errors.push(`Batch item ${label} must specify either "file" or both "beforeFile" and "afterFile".`);
+        } else if (!hasFile && !hasBefore && !hasAfter && !isReference) {
+          errors.push(
+            `Batch item ${label} must specify either "file", both "beforeFile" and "afterFile", or a shared reference ("refSlotKey"/"refSection").`
+          );
         } else if (hasBefore && hasAfter) {
           files.push(path.resolve(baseDir, entry.beforeFile!), path.resolve(baseDir, entry.afterFile!));
         } else if (hasFile) {
           files.push(path.resolve(baseDir, entry.file!));
         }
 
-        if (entry.title !== undefined && (typeof entry.title !== "string" || !entry.title.trim())) {
+        if (isReference && (typeof entry.title !== "string" || !entry.title.trim())) {
+          errors.push(`Reference item items[${idx}] must include a non-empty "title".`);
+        } else if (entry.title !== undefined && (typeof entry.title !== "string" || !entry.title.trim())) {
           errors.push(`Batch item items[${idx}] has an invalid "title".`);
+        }
+        if (entry.slotKey !== undefined) {
+          if (typeof entry.slotKey !== "string" || !entry.slotKey.trim()) {
+            errors.push(`Batch item ${label} has an invalid "slotKey".`);
+          } else if (seenSlots.has(entry.slotKey)) {
+            errors.push(`Duplicate slotKey "${entry.slotKey}" in batch manifest.`);
+          } else {
+            seenSlots.add(entry.slotKey);
+          }
+        }
+        if (hasRefSlot && entry.slotKey && entry.refSlotKey === entry.slotKey) {
+          errors.push(`Batch item ${label} cannot reference its own slotKey "${entry.slotKey}".`);
         }
         if (entry.x !== undefined && (typeof entry.x !== "number" || !Number.isFinite(entry.x))) {
           errors.push(`Batch item ${label} has a non-finite "x" coordinate.`);
@@ -577,24 +736,112 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         if (entry.y !== undefined && (typeof entry.y !== "number" || !Number.isFinite(entry.y))) {
           errors.push(`Batch item ${label} has a non-finite "y" coordinate.`);
         }
+        if (entry.width !== undefined && (typeof entry.width !== "number" || !Number.isFinite(entry.width) || entry.width <= 0)) {
+          errors.push(`Batch item ${label} has an invalid "width".`);
+        }
+        if (entry.height !== undefined && (typeof entry.height !== "number" || !Number.isFinite(entry.height) || entry.height <= 0)) {
+          errors.push(`Batch item ${label} has an invalid "height".`);
+        }
+      });
+    }
+  }
+
+  if (manifest.archiveSlots !== undefined) {
+    if (!Array.isArray(manifest.archiveSlots)) {
+      errors.push('Manifest "archiveSlots" must be an array of slot keys or { slotKey, reason } objects.');
+    } else {
+      const seenArchives = new Set<string>();
+      manifest.archiveSlots.forEach((rawEntry, idx) => {
+        const slotKey =
+          typeof rawEntry === "string"
+            ? rawEntry.trim()
+            : rawEntry && typeof rawEntry === "object" && typeof rawEntry.slotKey === "string"
+              ? rawEntry.slotKey.trim()
+              : "";
+        const reason =
+          rawEntry && typeof rawEntry === "object" && typeof rawEntry.reason === "string"
+            ? rawEntry.reason.trim() || undefined
+            : undefined;
+        if (!slotKey) {
+          errors.push(`archiveSlots[${idx}] must be a non-empty slotKey string or { slotKey, reason }.`);
+          return;
+        }
+        if (seenSlots.has(slotKey)) {
+          errors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
+          return;
+        }
+        if (seenArchives.has(slotKey)) return;
+        seenArchives.add(slotKey);
+        normalizedArchiveSlots.push({ slotKey, reason });
       });
     }
   }
 
   const itemCount = Array.isArray(manifest.items) ? manifest.items.length : 0;
   const noteCount = Array.isArray(manifest.notes) ? manifest.notes.length : 0;
-  if (errors.length === 0 && itemCount === 0 && noteCount === 0) {
-    errors.push('Batch manifest has nothing to publish (provide at least one entry in "items" or "notes").');
+  if (errors.length === 0 && itemCount === 0 && noteCount === 0 && normalizedArchiveSlots.length === 0) {
+    errors.push(
+      'Batch manifest has nothing to publish (provide at least one entry in "items", "notes", or "archiveSlots").'
+    );
   }
 
   if (errors.length > 0) {
     throw new Error(`Batch aborted before modifying Pinboard:\n${errors.map((e) => `- ${e}`).join("\n")}`);
   }
 
+  const fileInfoByPath = new Map<string, LocalFileInfo>();
   if (files.length > 0) {
-    validateImageFilesUpFront(files);
+    const fileErrors: string[] = [];
+    for (const fp of files) {
+      const abs = path.resolve(fp);
+      if (fileInfoByPath.has(abs)) continue;
+      if (!fs.existsSync(abs)) {
+        fileErrors.push(`File not found: ${abs}`);
+        continue;
+      }
+      try {
+        const buf = fs.readFileSync(abs);
+        const meta = parseImageMetadata(buf, path.basename(abs));
+        const contentHash = crypto.createHash("sha256").update(buf).digest("hex");
+        fileInfoByPath.set(abs, {
+          absPath: abs,
+          contentHash,
+          width: meta.width,
+          height: meta.height,
+          mimeType: meta.mimeType,
+        });
+      } catch (err) {
+        fileErrors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
+      }
+    }
+    if (fileErrors.length > 0) {
+      throw new Error(`Upload aborted before modifying Pinboard:\n- ${fileErrors.join("\n- ")}`);
+    }
   }
-  return { manifest, files };
+
+  return { manifest, files, fileInfoByPath, normalizedColumns, normalizedArchiveSlots };
+}
+
+function itemMatchesContentHash(item: CanvasItem, contentHash: string): boolean {
+  const activeRev =
+    item.revisions.find((r) => r.id === item.currentRevisionId) ||
+    item.revisions[item.revisions.length - 1];
+  if (!activeRev) return false;
+  if (activeRev.contentHash) return activeRev.contentHash === contentHash;
+  return activeRev.assetFilename.startsWith(`${contentHash.slice(0, 12)}-`);
+}
+
+async function tryLoadExistingPageDetail(
+  config: PinboardConfig,
+  flags: ParsedArgs["flags"]
+): Promise<PageDetail | null> {
+  try {
+    const resolved = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+    if (!resolved.page) return null;
+    return await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(resolved.page.id)}`);
+  } catch {
+    return null;
+  }
 }
 
 async function uploadSingleFile(
@@ -614,12 +861,21 @@ async function uploadSingleFile(
     revisionLabel?: string;
     commitSha?: string | null;
     seedIfEmpty?: boolean;
+    fitSection?: boolean;
     x?: number;
     y?: number;
+    width?: number;
+    height?: number;
     actor: string;
     actorType: ActorType;
   }
-): Promise<{ item: CanvasItem; created: boolean; pendingRounds?: RevisionRound[] }> {
+): Promise<{
+  item: CanvasItem;
+  created: boolean;
+  deduped?: boolean;
+  pendingRounds?: RevisionRound[];
+  sectionOverflow?: SectionOverflowReport;
+}> {
   const abs = path.resolve(filePath);
   if (!fs.existsSync(abs)) {
     throw new Error(`File not found: ${abs}`);
@@ -627,7 +883,13 @@ async function uploadSingleFile(
   const buf = fs.readFileSync(abs);
   const dataBase64 = buf.toString("base64");
 
-  return apiRequest<{ item: CanvasItem; created: boolean; pendingRounds?: RevisionRound[] }>(
+  return apiRequest<{
+    item: CanvasItem;
+    created: boolean;
+    deduped?: boolean;
+    pendingRounds?: RevisionRound[];
+    sectionOverflow?: SectionOverflowReport;
+  }>(
     config,
     `/api/pages/${encodeURIComponent(pageId)}/items/upload`,
     {
@@ -647,8 +909,11 @@ async function uploadSingleFile(
         revisionLabel: opts.revisionLabel ?? null,
         commitSha: opts.commitSha ?? null,
         seedIfEmpty: opts.seedIfEmpty ?? false,
+        fitSection: opts.fitSection,
         x: opts.x,
         y: opts.y,
+        width: opts.width,
+        height: opts.height,
         actor: opts.actor,
         actorType: opts.actorType,
       }),
@@ -1317,9 +1582,11 @@ export async function main(argv: string[]): Promise<void> {
       return;
     }
 
-    // ---------- Batch Manifest Upload ----------
+    // ---------- Batch Manifest Upload / Preview ----------
     if (cmd === "batch") {
-      const manifestArg = getStr(flags, "manifest") || positionals[1];
+      const isPreviewSubcmd = sub === "preview" && (Boolean(getStr(flags, "manifest")) || Boolean(positionals[2]));
+      const isDryRun = isPreviewSubcmd || getBool(flags, "dry-run", "preview");
+      const manifestArg = getStr(flags, "manifest") || (isPreviewSubcmd ? positionals[2] : positionals[1]);
       if (!manifestArg) {
         throw new Error("Provide --manifest <file.json> (or --manifest - for stdin)");
       }
@@ -1336,7 +1603,10 @@ export async function main(argv: string[]): Promise<void> {
       const baseDir = manifestArg === "-" ? process.cwd() : path.dirname(path.resolve(manifestArg));
 
       // Validate manifest schema and ALL referenced image files BEFORE mutating Pinboard (atomic pre-flight check)
-      const { manifest } = validateBatchManifest(parsedManifest, baseDir);
+      const { manifest, fileInfoByPath, normalizedColumns, normalizedArchiveSlots } = validateBatchManifest(
+        parsedManifest,
+        baseDir
+      );
 
       const mergedFlags: ParsedArgs["flags"] = { ...flags };
       if (!mergedFlags.project && manifest.project) mergedFlags.project = manifest.project;
@@ -1349,28 +1619,472 @@ export async function main(argv: string[]): Promise<void> {
       }
       if (!mergedFlags.author && manifest.author) mergedFlags.author = manifest.author;
 
+      const cliArchiveSlots = getStrList(flags, "archive-slot").map((s) => ({
+        slotKey: s.trim(),
+        reason: getStr(flags, "archive-reason") || undefined,
+      }));
+      const explicitArchives = new Map<string, BatchArchiveEntry>();
+      for (const a of [...normalizedArchiveSlots, ...cliArchiveSlots]) {
+        if (a.slotKey && !explicitArchives.has(a.slotKey)) {
+          explicitArchives.set(a.slotKey, a);
+        }
+      }
+      const archiveOmitted = Boolean(manifest.archiveOmitted || getBool(flags, "archive-omitted"));
+      const fitSections = Boolean(manifest.fitSections || getBool(flags, "fit-sections"));
+
+      // Load existing page detail read-only for pre-flight reference validation, preview, and omitted-slot checks
+      const existingDetail = await tryLoadExistingPageDetail(config, mergedFlags);
+      const existingActiveItems = existingDetail?.items || [];
+      const existingArchivedItems = existingDetail?.archivedItems || [];
+      const existingAllItems = [...existingActiveItems, ...existingArchivedItems];
+      const existingBySlot = new Map<string, CanvasItem>();
+      for (const it of existingAllItems) {
+        if (it.slotKey) existingBySlot.set(it.slotKey, it);
+      }
+      const existingSectionById = new Map<string, Section>(
+        (existingDetail?.sections || []).map((s) => [s.id, s])
+      );
+      const existingSectionSlugs = new Set((existingDetail?.sections || []).map((s) => s.slug));
+
+      // Collect all slotKeys and section slugs that will exist once this batch runs
+      const manifestSlotKeys = new Set<string>();
+      for (const n of manifest.notes || []) {
+        if (n.slotKey) manifestSlotKeys.add(n.slotKey);
+      }
+      for (const it of manifest.items || []) {
+        if (it.slotKey) manifestSlotKeys.add(it.slotKey);
+      }
+      const manifestSectionSlugs = new Set<string>(existingSectionSlugs);
+      for (const sec of manifest.sections || []) manifestSectionSlugs.add(slugify(sec.title));
+      for (const col of normalizedColumns || []) {
+        for (const secName of col) manifestSectionSlugs.add(slugify(secName));
+      }
+      for (const it of manifest.items || []) {
+        if (it.section) manifestSectionSlugs.add(slugify(it.section));
+      }
+      for (const n of manifest.notes || []) {
+        if (n.section) manifestSectionSlugs.add(slugify(n.section));
+      }
+
+      // Validate all shared destination references up front before mutating Pinboard
+      const refErrors: string[] = [];
+      for (const entry of manifest.items || []) {
+        if (entry.refSlotKey) {
+          if (!manifestSlotKeys.has(entry.refSlotKey) && !existingBySlot.has(entry.refSlotKey)) {
+            refErrors.push(
+              `Reference item "${entry.title}" points to unknown refSlotKey "${entry.refSlotKey}" (not in batch or existing page).`
+            );
+          }
+          if (explicitArchives.has(entry.refSlotKey)) {
+            refErrors.push(
+              `Reference item "${entry.title}" points to refSlotKey "${entry.refSlotKey}" which is also scheduled for archiving.`
+            );
+          }
+        }
+        if (entry.refSection && !manifestSectionSlugs.has(slugify(entry.refSection))) {
+          refErrors.push(
+            `Reference item "${entry.title}" points to unknown refSection "${entry.refSection}" (not in batch or existing page).`
+          );
+        }
+      }
+      for (const slotKey of explicitArchives.keys()) {
+        if (manifestSlotKeys.has(slotKey)) {
+          refErrors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
+        }
+      }
+      if (refErrors.length > 0) {
+        throw new Error(`Batch aborted before modifying Pinboard:\n${refErrors.map((e) => `- ${e}`).join("\n")}`);
+      }
+
+      // Map open comments per item for omitted-slot & archive flagging
+      const openCommentsByItem = new Map<string, string[]>();
+      for (const c of existingDetail?.comments || []) {
+        if (c.status === "open" && c.itemId) {
+          const list = openCommentsByItem.get(c.itemId) || [];
+          list.push(c.id);
+          openCommentsByItem.set(c.itemId, list);
+        }
+      }
+
+      // Build preview / diff analysis (used for both --dry-run and post-publish warnings)
+      const newSlots: Array<Record<string, unknown>> = [];
+      const revisedSlots: Array<Record<string, unknown>> = [];
+      const unchangedSlots: Array<Record<string, unknown>> = [];
+      const omittedSlots: Array<Record<string, unknown>> = [];
+      const toArchiveSlots: Array<Record<string, unknown>> = [];
+      const previewWarnings: string[] = [];
+      const predictedOverflows: SectionOverflowReport[] = [];
+
+      for (const note of manifest.notes || []) {
+        const existing = note.slotKey ? existingBySlot.get(note.slotKey) : undefined;
+        if (!existing) {
+          newSlots.push({
+            kind: "note",
+            slotKey: note.slotKey ?? null,
+            title: note.title,
+            section: note.section ?? null,
+          });
+        } else {
+          const wasArchived = Boolean(existing.archivedAt);
+          const changed =
+            wasArchived ||
+            existing.title !== note.title ||
+            (existing.noteBody ?? "") !== note.body ||
+            (note.color !== undefined && existing.noteColor !== note.color);
+          const entry = {
+            kind: "note",
+            itemId: existing.id,
+            slotKey: note.slotKey ?? null,
+            title: note.title,
+            section: note.section ?? null,
+            ...(wasArchived ? { wasArchived: true } : {}),
+          };
+          if (changed) revisedSlots.push(entry);
+          else unchangedSlots.push(entry);
+        }
+      }
+
+      const projectedItemDims = new Map<string, { width: number; height: number }>();
+
+      for (const entry of manifest.items || []) {
+        const existing = entry.slotKey ? existingBySlot.get(entry.slotKey) : undefined;
+        const isRef = Boolean(entry.refSlotKey || entry.refSection);
+
+        if (isRef) {
+          if (!existing) {
+            newSlots.push({
+              kind: "reference",
+              slotKey: entry.slotKey ?? null,
+              title: entry.title,
+              section: entry.section ?? null,
+              refSlotKey: entry.refSlotKey ?? null,
+              refSection: entry.refSection ?? null,
+            });
+          } else {
+            const wasArchived = Boolean(existing.archivedAt);
+            const targetSecChanged =
+              entry.refSection !== undefined &&
+              slugify(entry.refSection) !== slugify(existing.refSectionTitle || "");
+            const changed =
+              wasArchived ||
+              existing.title !== entry.title ||
+              (entry.refSlotKey ?? null) !== (existing.refSlotKey ?? null) ||
+              targetSecChanged ||
+              (entry.caption !== undefined && (existing.caption ?? null) !== entry.caption) ||
+              (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
+              (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group);
+            const info = {
+              kind: "reference",
+              itemId: existing.id,
+              slotKey: entry.slotKey ?? null,
+              title: entry.title,
+              section: entry.section ?? null,
+              refSlotKey: entry.refSlotKey ?? null,
+              refSection: entry.refSection ?? null,
+              ...(wasArchived ? { wasArchived: true } : {}),
+            };
+            if (changed) revisedSlots.push(info);
+            else unchangedSlots.push(info);
+          }
+          continue;
+        }
+
+        const primaryFile = path.resolve(baseDir, entry.afterFile || entry.file!);
+        const fileInfo = fileInfoByPath.get(primaryFile)!;
+        const nextDisplay = computeDisplaySize(fileInfo.width, fileInfo.height);
+        const nextW = entry.width ?? nextDisplay.width;
+        const nextH = entry.width
+          ? Math.max(1, Math.round(nextW * (fileInfo.height / Math.max(1, fileInfo.width))))
+          : nextDisplay.height;
+
+        if (!existing) {
+          newSlots.push({
+            kind: "image",
+            slotKey: entry.slotKey ?? null,
+            title: entry.title,
+            section: entry.section ?? null,
+            pairGroup: entry.group ?? null,
+            dimensions: { width: fileInfo.width, height: fileInfo.height },
+          });
+        } else {
+          projectedItemDims.set(existing.id, { width: nextW, height: nextH });
+          const wasArchived = Boolean(existing.archivedAt);
+          const sameContent = itemMatchesContentHash(existing, fileInfo.contentHash);
+          const activeRev =
+            existing.revisions.find((r) => r.id === existing.currentRevisionId) ||
+            existing.revisions[existing.revisions.length - 1];
+          const existingSecTitle = existing.sectionId
+            ? existingSectionById.get(existing.sectionId)?.title ?? null
+            : null;
+          const metadataChanged =
+            (entry.title && entry.title !== existing.title) ||
+            (entry.caption !== undefined && entry.caption !== existing.caption) ||
+            (entry.badge !== undefined && entry.badge !== existing.badge) ||
+            (entry.group !== undefined && entry.group !== existing.pairGroup) ||
+            (entry.section !== undefined && slugify(entry.section) !== slugify(existingSecTitle || ""));
+
+          const info = {
+            kind: "image",
+            itemId: existing.id,
+            slotKey: entry.slotKey ?? null,
+            title: entry.title,
+            section: entry.section ?? existingSecTitle,
+            pairGroup: entry.group ?? existing.pairGroup ?? null,
+            currentVersion: activeRev?.version ?? existing.revisions.length,
+            nextVersion: sameContent ? (activeRev?.version ?? existing.revisions.length) : existing.revisions.length + 1,
+            previousDimensions: activeRev
+              ? { width: activeRev.naturalWidth, height: activeRev.naturalHeight }
+              : null,
+            nextDimensions: { width: fileInfo.width, height: fileInfo.height },
+            ...(wasArchived ? { wasArchived: true } : {}),
+            ...(sameContent && metadataChanged ? { metadataChanged: true } : {}),
+          };
+
+          if (wasArchived || !sameContent) {
+            revisedSlots.push(info);
+          } else {
+            unchangedSlots.push(info);
+          }
+        }
+      }
+
+      // Compute omitted active items (items currently active on page not present in manifest)
+      const omittedActiveItems = existingActiveItems.filter(
+        (it) => !it.slotKey || !manifestSlotKeys.has(it.slotKey)
+      );
+
+      for (const it of omittedActiveItems) {
+        const openIds = openCommentsByItem.get(it.id) || [];
+        const explicitArchive = it.slotKey ? explicitArchives.get(it.slotKey) : undefined;
+        const willArchive = Boolean(explicitArchive || (archiveOmitted && it.slotKey));
+        const secTitle = it.sectionId ? existingSectionById.get(it.sectionId)?.title ?? null : null;
+
+        omittedSlots.push({
+          itemId: it.id,
+          slotKey: it.slotKey,
+          kind: it.kind,
+          title: it.title,
+          section: secTitle,
+          pairGroup: it.pairGroup,
+          openCommentCount: openIds.length,
+          openCommentIds: openIds,
+          action: willArchive ? "archive" : "keep",
+        });
+
+        if (willArchive) {
+          toArchiveSlots.push({
+            itemId: it.id,
+            slotKey: it.slotKey,
+            title: it.title,
+            section: secTitle,
+            reason: explicitArchive?.reason ?? (archiveOmitted ? "Omitted from batch" : undefined),
+            openCommentCount: openIds.length,
+            openCommentIds: openIds,
+          });
+        }
+
+        if (openIds.length > 0) {
+          const slotLabel = it.slotKey ? `${it.title} (slot: ${it.slotKey})` : it.title;
+          previewWarnings.push(
+            `Omitted item "${slotLabel}" has ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} (${openIds.join(", ")}) — action: ${willArchive ? "archive (history preserved)" : "keep untouched"}.`
+          );
+        }
+      }
+
+      // Warn if explicit archiveSlots references a missing or already-archived slot
+      for (const [slotKey, archiveSpec] of explicitArchives.entries()) {
+        const existing = existingBySlot.get(slotKey);
+        if (!existing) {
+          previewWarnings.push(`archiveSlots entry "${slotKey}" does not exist on this page (will be skipped).`);
+        } else if (existing.archivedAt) {
+          previewWarnings.push(`archiveSlots entry "${slotKey}" is already archived.`);
+        } else if (!toArchiveSlots.some((s) => s.slotKey === slotKey)) {
+          const openIds = openCommentsByItem.get(existing.id) || [];
+          toArchiveSlots.push({
+            itemId: existing.id,
+            slotKey,
+            title: existing.title,
+            section: existing.sectionId ? existingSectionById.get(existing.sectionId)?.title ?? null : null,
+            reason: archiveSpec.reason,
+            openCommentCount: openIds.length,
+            openCommentIds: openIds,
+          });
+        }
+      }
+
+      // Predict section overflows when autoLayout is disabled
+      if (manifest.autoLayout === false && existingDetail) {
+        const archivingIds = new Set(toArchiveSlots.map((s) => String(s.itemId)));
+        for (const sec of existingDetail.sections) {
+          const secItems = existingActiveItems.filter(
+            (it) => it.sectionId === sec.id && !archivingIds.has(it.id)
+          );
+          if (secItems.length === 0) continue;
+          const secRight = sec.x + sec.width;
+          const secBottom = sec.y + sec.height;
+          const overflowingItems: SectionOverflowReport["items"] = [];
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const it of secItems) {
+            const dims = projectedItemDims.get(it.id) || { width: it.width, height: it.height };
+            const chrome = it.kind === "image" ? 76 : 24;
+            const r = it.x + dims.width;
+            const b = it.y + dims.height + chrome;
+            minX = Math.min(minX, it.x);
+            minY = Math.min(minY, it.y);
+            maxX = Math.max(maxX, r);
+            maxY = Math.max(maxY, b);
+            const oL = Math.max(0, Math.round(sec.x - it.x));
+            const oT = Math.max(0, Math.round(sec.y - it.y));
+            const oR = Math.max(0, Math.round(r - secRight));
+            const oB = Math.max(0, Math.round(b - secBottom));
+            if (oL > 0 || oT > 0 || oR > 0 || oB > 0) {
+              overflowingItems.push({
+                itemId: it.id,
+                slotKey: it.slotKey,
+                title: it.title,
+                overflowLeft: oL,
+                overflowTop: oT,
+                overflowRight: oR,
+                overflowBottom: oB,
+              });
+            }
+          }
+          if (overflowingItems.length > 0) {
+            const reqX = minX < sec.x ? Math.min(sec.x, minX - 48) : sec.x;
+            const reqY = minY < sec.y ? Math.min(sec.y, minY - 88) : sec.y;
+            const reqRight = maxX > secRight ? Math.max(secRight, maxX + 48) : secRight;
+            const reqBottom = maxY > secBottom ? Math.max(secBottom, maxY + 48) : secBottom;
+            predictedOverflows.push({
+              sectionId: sec.id,
+              sectionTitle: sec.title,
+              overflows: true,
+              items: overflowingItems,
+              currentBounds: { x: sec.x, y: sec.y, width: sec.width, height: sec.height },
+              requiredBounds: {
+                x: reqX,
+                y: reqY,
+                width: Math.max(480, reqRight - reqX),
+                height: Math.max(320, reqBottom - reqY),
+              },
+            });
+            previewWarnings.push(
+              `Section "${sec.title}" will overflow (${overflowingItems.map((i) => i.slotKey || i.title).join(", ")}) with autoLayout: false. Pass --fit-sections (or "fitSections": true) to expand only overflowing sections.`
+            );
+          }
+        }
+      }
+
+      if (isDryRun) {
+        const omittedWithOpenComments = omittedSlots.filter(
+          (s) => Number(s.openCommentCount || 0) > 0
+        ).length;
+        const previewPayload = {
+          dryRun: true,
+          project: existingDetail
+            ? existingDetail.project
+            : { slug: getStr(mergedFlags, "project") || detectRepoContext().slug, exists: false },
+          page: existingDetail
+            ? existingDetail.page
+            : { slug: getStr(mergedFlags, "page") || null, exists: false },
+          summary: {
+            new: newSlots.length,
+            revised: revisedSlots.length,
+            unchanged: unchangedSlots.length,
+            omitted: omittedSlots.length,
+            toArchive: toArchiveSlots.length,
+            omittedWithOpenComments,
+          },
+          slots: {
+            new: newSlots,
+            revised: revisedSlots,
+            unchanged: unchangedSlots,
+            omitted: omittedSlots,
+            toArchive: toArchiveSlots,
+          },
+          ...(predictedOverflows.length > 0 ? { sectionOverflows: predictedOverflows } : {}),
+          warnings: previewWarnings,
+        };
+
+        const humanLines = [
+          `Batch preview (dry-run — no changes written):`,
+          `  New: ${newSlots.length} · Revised: ${revisedSlots.length} · Unchanged: ${unchangedSlots.length} · Omitted: ${omittedSlots.length} · To archive: ${toArchiveSlots.length}`,
+        ];
+        if (previewWarnings.length > 0) {
+          humanLines.push("", "Warnings:");
+          for (const w of previewWarnings) humanLines.push(`  - ${w}`);
+        }
+        output(asJson, previewPayload, humanLines.join("\n"));
+        return;
+      }
+
+      // ---------- Execute Batch Publish ----------
       const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
       const { actor, actorType } = getActor(mergedFlags);
       const batchCommitSha = getStr(mergedFlags, "commit") || manifest.commitSha || autoCommitSha;
+      const preserveSectionsOnWrite = manifest.autoLayout === false;
 
-      // 1. Sections
+      // Build columnIndex/columnOrder lookup for sections
+      const sectionColMeta = new Map<string, { columnIndex: number; columnOrder: number }>();
+      if (normalizedColumns) {
+        normalizedColumns.forEach((colNames, colIdx) => {
+          colNames.forEach((name, ordIdx) => {
+            sectionColMeta.set(slugify(name), { columnIndex: colIdx, columnOrder: ordIdx });
+          });
+        });
+      }
+
+      // 1. Sections (manifest.sections + any section named in manifest.columns)
+      const ensuredSectionSlugs = new Set<string>();
       for (const sec of manifest.sections || []) {
+        const sSlug = slugify(sec.title);
+        ensuredSectionSlugs.add(sSlug);
+        const colMeta = sectionColMeta.get(sSlug);
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
           method: "POST",
           body: JSON.stringify({
             title: sec.title,
             description: sec.description ?? null,
             color: sec.color,
+            ...(colMeta ? { columnIndex: colMeta.columnIndex, columnOrder: colMeta.columnOrder } : {}),
             actor,
             actorType,
           }),
         });
       }
+      for (const colNames of normalizedColumns || []) {
+        for (const name of colNames) {
+          const sSlug = slugify(name);
+          if (ensuredSectionSlugs.has(sSlug)) continue;
+          ensuredSectionSlugs.add(sSlug);
+          const colMeta = sectionColMeta.get(sSlug);
+          await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
+            method: "POST",
+            body: JSON.stringify({
+              title: name,
+              ...(colMeta ? { columnIndex: colMeta.columnIndex, columnOrder: colMeta.columnOrder } : {}),
+              actor,
+              actorType,
+            }),
+          });
+        }
+      }
+
+      const overflowBySectionId = new Map<string, SectionOverflowReport>();
+      const recordOverflow = (overflow?: SectionOverflowReport) => {
+        if (overflow?.overflows) {
+          overflowBySectionId.set(overflow.sectionId, overflow);
+        } else if (overflow && !overflow.overflows) {
+          overflowBySectionId.delete(overflow.sectionId);
+        }
+      };
 
       // 2. Notes
       const createdItems: CanvasItem[] = [];
       for (const note of manifest.notes || []) {
-        const res = await apiRequest<{ item: CanvasItem }>(
+        const res = await apiRequest<{ item: CanvasItem; sectionOverflow?: SectionOverflowReport }>(
           config,
           `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
           {
@@ -1381,20 +2095,27 @@ export async function main(argv: string[]): Promise<void> {
               sectionTitle: note.section ?? null,
               slotKey: note.slotKey ?? null,
               color: note.color,
+              fitSection: !preserveSectionsOnWrite,
               actor,
               actorType,
             }),
           }
         );
         createdItems.push(res.item);
+        recordOverflow(res.sectionOverflow);
       }
 
-      // 3. Visual items (single, grouped horizontal rows, or before/after pairs)
+      // 3. Visual items (Pass 1: images / before-after; Pass 2: shared references) preserving manifest order
       let hasManualCoords = false;
-      for (const entry of manifest.items || []) {
+      const manifestItems = manifest.items || [];
+      const itemSlotsInOrder: Array<CanvasItem | null> = new Array(manifestItems.length).fill(null);
+
+      for (let i = 0; i < manifestItems.length; i++) {
+        const entry = manifestItems[i];
         if (entry.x !== undefined || entry.y !== undefined) hasManualCoords = true;
+        if (entry.refSlotKey || entry.refSection) continue;
+
         if (entry.beforeFile && entry.afterFile) {
-          // Consolidated single card: v1 = Before, v2 = After (latest)
           const bRes = await uploadSingleFile(
             config,
             page!.id,
@@ -1410,8 +2131,11 @@ export async function main(argv: string[]): Promise<void> {
               revisionLabel: "Before",
               commitSha: entry.beforeCommitSha ?? null,
               seedIfEmpty: Boolean(entry.slotKey),
+              fitSection: !preserveSectionsOnWrite,
               x: entry.x,
               y: entry.y,
+              width: entry.width,
+              height: entry.height,
               actor,
               actorType,
             }
@@ -1431,11 +2155,15 @@ export async function main(argv: string[]): Promise<void> {
               sectionTitle: entry.section,
               revisionLabel: entry.revisionLabel || "After",
               commitSha: entry.commitSha ?? batchCommitSha,
+              fitSection: !preserveSectionsOnWrite,
+              width: entry.width,
+              height: entry.height,
               actor,
               actorType,
             }
           );
-          createdItems.push(aRes.item);
+          itemSlotsInOrder[i] = aRes.item;
+          recordOverflow(aRes.sectionOverflow);
         } else if (entry.file) {
           const res = await uploadSingleFile(config, page!.id, path.resolve(baseDir, entry.file), {
             title: entry.title,
@@ -1447,30 +2175,201 @@ export async function main(argv: string[]): Promise<void> {
             sectionTitle: entry.section,
             revisionLabel: entry.revisionLabel,
             commitSha: entry.commitSha ?? batchCommitSha,
+            fitSection: !preserveSectionsOnWrite,
             x: entry.x,
             y: entry.y,
+            width: entry.width,
+            height: entry.height,
             actor,
             actorType,
           });
-          createdItems.push(res.item);
+          itemSlotsInOrder[i] = res.item;
+          recordOverflow(res.sectionOverflow);
         }
       }
 
+      // Pass 2: shared destination references (target slots already exist now!)
+      for (let i = 0; i < manifestItems.length; i++) {
+        const entry = manifestItems[i];
+        if (!entry.refSlotKey && !entry.refSection) continue;
+        const res = await apiRequest<{
+          item: CanvasItem;
+          created: boolean;
+          sectionOverflow?: SectionOverflowReport;
+        }>(config, `/api/pages/${encodeURIComponent(page!.id)}/items/reference`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: entry.title,
+            caption: entry.caption ?? null,
+            badge: entry.badge ?? null,
+            pairGroup: entry.group ?? null,
+            slotKey: entry.slotKey ?? null,
+            sectionTitle: entry.section ?? null,
+            refSlotKey: entry.refSlotKey ?? null,
+            refSection: entry.refSection ?? null,
+            fitSection: !preserveSectionsOnWrite,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+            actor,
+            actorType,
+          }),
+        });
+        itemSlotsInOrder[i] = res.item;
+        recordOverflow(res.sectionOverflow);
+      }
+
+      for (const it of itemSlotsInOrder) {
+        if (it) createdItems.push(it);
+      }
+
+      // 4. Explicit archiving (omitted slots are left untouched by default!)
+      const archivedItemsResult: Array<{
+        itemId: string;
+        slotKey: string | null;
+        title: string;
+        reason: string | null;
+        openCommentCount: number;
+        openCommentIds: string[];
+      }> = [];
+      const publishWarnings: string[] = [];
+
+      if (explicitArchives.size > 0 || archiveOmitted) {
+        for (const target of toArchiveSlots) {
+          const itemId = String(target.itemId);
+          const reason = typeof target.reason === "string" ? target.reason : null;
+          await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(itemId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              archived: true,
+              archivedReason: reason,
+              actor,
+              actorType,
+            }),
+          });
+          const openIds = Array.isArray(target.openCommentIds)
+            ? (target.openCommentIds as string[])
+            : [];
+          archivedItemsResult.push({
+            itemId,
+            slotKey: (target.slotKey as string | null) ?? null,
+            title: String(target.title),
+            reason,
+            openCommentCount: openIds.length,
+            openCommentIds: openIds,
+          });
+          if (openIds.length > 0) {
+            publishWarnings.push(
+              `Archived "${String(target.title)}" (slot: ${String(target.slotKey)}) with ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} preserved (${openIds.join(", ")}).`
+            );
+          }
+        }
+      }
+
+      // 5. Layout or preserve section bounds (with optional explicit --fit-sections)
+      const remainingOverflows: SectionOverflowReport[] = [];
       if (manifest.autoLayout !== false && !hasManualCoords) {
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
           method: "POST",
-          body: JSON.stringify({ actor, actorType }),
+          body: JSON.stringify({
+            ...(normalizedColumns ? { columns: normalizedColumns } : {}),
+            itemOrder: createdItems.map((it) => it.id),
+            actor,
+            actorType,
+          }),
         });
+      } else if (overflowBySectionId.size > 0) {
+        if (fitSections) {
+          for (const secId of overflowBySectionId.keys()) {
+            const fitRes = await apiRequest<{ section: Section; overflow?: SectionOverflowReport }>(
+              config,
+              `/api/sections/${encodeURIComponent(secId)}/fit`,
+              {
+                method: "POST",
+                body: JSON.stringify({ onlyIfOverflow: true, expandOnly: true, actor, actorType }),
+              }
+            );
+            if (fitRes.overflow?.overflows) {
+              remainingOverflows.push(fitRes.overflow);
+            }
+          }
+        } else {
+          for (const report of overflowBySectionId.values()) {
+            remainingOverflows.push(report);
+            publishWarnings.push(
+              `Section "${report.sectionTitle}" kept custom bounds (${report.currentBounds.width}x${report.currentBounds.height}) but overflows due to: ${report.items.map((i) => i.slotKey || i.title).join(", ")} (needs ${report.requiredBounds.width}x${report.requiredBounds.height}). Re-run with --fit-sections or "fitSections": true to expand.`
+            );
+          }
+        }
       }
 
       commitBinding();
       const url = buildPageUrl(config, project, page!);
+      const humanOut = [
+        `Published ${createdItems.length} item(s)${archivedItemsResult.length > 0 ? ` and archived ${archivedItemsResult.length} slot(s)` : ""} on "${page!.title}".`,
+        `Open in browser: ${url}`,
+        ...(publishWarnings.length > 0 ? ["", "Warnings:", ...publishWarnings.map((w) => `  - ${w}`)] : []),
+      ].join("\n");
+
       output(
         asJson,
-        { project, page, url, count: createdItems.length, items: createdItems },
-        `Published ${createdItems.length} item(s) to "${page!.title}".\nOpen in browser: ${url}`
+        {
+          project,
+          page,
+          url,
+          count: createdItems.length,
+          items: createdItems,
+          ...(archivedItemsResult.length > 0 ? { archived: archivedItemsResult } : {}),
+          ...(remainingOverflows.length > 0 ? { sectionOverflows: remainingOverflows } : {}),
+          ...(publishWarnings.length > 0 ? { warnings: publishWarnings } : {}),
+        },
+        humanOut
       );
       return;
+    }
+
+    // ---------- Item Archive / Unarchive ----------
+    if (cmd === "item" || cmd === "items") {
+      if (sub === "archive" || sub === "unarchive") {
+        const isArchive = sub === "archive";
+        let targetId = positionals[2] || getStr(flags, "id");
+        const slotKey = getStr(flags, "slot");
+        if (!targetId && slotKey) {
+          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+          const all = [...detail.items, ...(detail.archivedItems || [])];
+          const match = all.find((it) => it.slotKey === slotKey);
+          if (!match) {
+            throw new Error(`Slot "${slotKey}" not found on page "${page!.path}"`);
+          }
+          targetId = match.id;
+        }
+        if (!targetId) {
+          throw new Error(`Provide an item ID or --slot <slotKey> --page <slug> to ${sub}`);
+        }
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ item: CanvasItem }>(
+          config,
+          `/api/items/${encodeURIComponent(targetId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              archived: isArchive,
+              archivedReason: isArchive ? (getStr(flags, "reason") ?? null) : null,
+              actor,
+              actorType,
+            }),
+          }
+        );
+        output(
+          asJson,
+          res,
+          `${isArchive ? "Archived" : "Unarchived"} "${res.item.title}" (${res.item.id}${res.item.slotKey ? `, slot: ${res.item.slotKey}` : ""})`
+        );
+        return;
+      }
+      throw new Error(`Unknown item subcommand: ${sub}`);
     }
 
     // ---------- Note ----------

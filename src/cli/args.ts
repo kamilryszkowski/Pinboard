@@ -1,6 +1,18 @@
 import type { ActorType } from "../shared/types.js";
 
-const BOOLEAN_FLAGS = new Set(["json", "help", "version", "all", "resolve", "force"]);
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "help",
+  "version",
+  "all",
+  "resolve",
+  "force",
+  "dry-run",
+  "preview",
+  "fit-sections",
+  "archive-omitted",
+  "active",
+]);
 
 export interface ParsedArgs {
   positionals: string[];

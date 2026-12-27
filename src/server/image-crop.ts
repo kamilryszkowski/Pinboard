@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import type { CropBounds } from "../shared/types.js";
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_JPEG_DECODE_PIXELS = 64_000_000;
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -45,6 +46,745 @@ function paethPredictor(a: number, b: number, c: number): number {
   if (pa <= pb && pa <= pc) return a;
   if (pb <= pc) return b;
   return c;
+}
+
+// ---------- Pure-JS JPEG Decoder (ITU-T T.81: Baseline, Extended Sequential, Progressive) ----------
+
+const ZIGZAG_TO_NATURAL = new Uint8Array([
+  0, 1, 8, 16, 9, 2, 3, 10,
+  17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63,
+]);
+
+const IDCT_COS = (() => {
+  const table = new Float64Array(64);
+  const invSqrt2 = 1 / Math.SQRT2;
+  for (let u = 0; u < 8; u++) {
+    const scale = u === 0 ? invSqrt2 : 1;
+    for (let x = 0; x < 8; x++) {
+      table[u * 8 + x] = scale * Math.cos(((2 * x + 1) * u * Math.PI) / 16);
+    }
+  }
+  return table;
+})();
+
+interface HuffmanTable {
+  minCode: Int32Array;
+  maxCode: Int32Array;
+  valPtr: Int32Array;
+  values: Uint8Array;
+}
+
+interface JpegFrameComponent {
+  id: number;
+  h: number;
+  v: number;
+  qtId: number;
+  blocksPerLine: number;
+  blocksPerColumn: number;
+  blocksPerLineForMcu: number;
+  blocksPerColumnForMcu: number;
+  coeffs: Int16Array;
+  pred: number;
+}
+
+function buildHuffmanTable(counts: Uint8Array, values: Uint8Array): HuffmanTable {
+  const minCode = new Int32Array(17);
+  const maxCode = new Int32Array(17).fill(-1);
+  const valPtr = new Int32Array(17);
+
+  let code = 0;
+  let k = 0;
+  for (let bits = 1; bits <= 16; bits++) {
+    const count = counts[bits - 1];
+    if (count > 0) {
+      valPtr[bits] = k;
+      minCode[bits] = code;
+      code += count;
+      maxCode[bits] = code - 1;
+      k += count;
+    }
+    code <<= 1;
+  }
+
+  return { minCode, maxCode, valPtr, values };
+}
+
+function clampByte(v: number): number {
+  if (v <= 0) return 0;
+  if (v >= 255) return 255;
+  return v | 0;
+}
+
+function idct8x8(
+  zigzagCoeffs: Int16Array,
+  coeffOffset: number,
+  qtZigzag: Int32Array,
+  outBlock: Uint8Array
+): void {
+  const block = new Float64Array(64);
+  for (let k = 0; k < 64; k++) {
+    const c = zigzagCoeffs[coeffOffset + k];
+    if (c !== 0) {
+      block[ZIGZAG_TO_NATURAL[k]] = c * qtZigzag[k];
+    }
+  }
+
+  const tmp = new Float64Array(64);
+  for (let y = 0; y < 8; y++) {
+    const rowOff = y * 8;
+    for (let x = 0; x < 8; x++) {
+      let sum = 0;
+      for (let u = 0; u < 8; u++) {
+        const val = block[rowOff + u];
+        if (val !== 0) {
+          sum += val * IDCT_COS[u * 8 + x];
+        }
+      }
+      tmp[rowOff + x] = sum * 0.5;
+    }
+  }
+
+  for (let x = 0; x < 8; x++) {
+    for (let y = 0; y < 8; y++) {
+      let sum = 0;
+      for (let v = 0; v < 8; v++) {
+        sum += tmp[v * 8 + x] * IDCT_COS[v * 8 + y];
+      }
+      outBlock[y * 8 + x] = clampByte(Math.round(sum * 0.5 + 128));
+    }
+  }
+}
+
+class JpegBitReader {
+  private buf: Buffer;
+  offset: number;
+  private bitsData = 0;
+  private bitsCount = 0;
+  private eof = false;
+  private overrunBits = 0;
+
+  constructor(buf: Buffer, offset: number) {
+    this.buf = buf;
+    this.offset = offset;
+  }
+
+  resetBits(): void {
+    this.bitsData = 0;
+    this.bitsCount = 0;
+  }
+
+  readBit(): number {
+    if (this.bitsCount > 0) {
+      this.bitsCount--;
+      return (this.bitsData >>> this.bitsCount) & 1;
+    }
+    if (this.eof || this.offset >= this.buf.length) {
+      this.eof = true;
+      this.overrunBits++;
+      if (this.overrunBits > 16) {
+        throw new Error("Truncated JPEG entropy stream");
+      }
+      return 0;
+    }
+    const b = this.buf[this.offset++];
+    if (b === 0xff) {
+      if (this.offset >= this.buf.length) {
+        this.eof = true;
+        this.overrunBits++;
+        return 0;
+      }
+      const next = this.buf[this.offset++];
+      if (next === 0x00) {
+        this.bitsData = 0xff;
+        this.bitsCount = 7;
+        return 1;
+      }
+      this.offset -= 2;
+      this.eof = true;
+      this.overrunBits++;
+      return 0;
+    }
+    this.bitsData = b;
+    this.bitsCount = 7;
+    return (b >>> 7) & 1;
+  }
+
+  readBits(n: number): number {
+    let val = 0;
+    for (let i = 0; i < n; i++) {
+      val = (val << 1) | this.readBit();
+    }
+    return val;
+  }
+
+  receiveAndExtend(length: number): number {
+    if (length === 0) return 0;
+    const n = this.readBits(length);
+    if (n >= 1 << (length - 1)) return n;
+    return n - ((1 << length) - 1);
+  }
+
+  decodeHuffman(table: HuffmanTable): number {
+    let code = 0;
+    for (let bits = 1; bits <= 16; bits++) {
+      code = (code << 1) | this.readBit();
+      if (code <= table.maxCode[bits]) {
+        const idx = table.valPtr[bits] + (code - table.minCode[bits]);
+        if (idx >= 0 && idx < table.values.length) {
+          return table.values[idx];
+        }
+        throw new Error("Invalid Huffman code index");
+      }
+    }
+    throw new Error("Invalid Huffman code");
+  }
+
+  consumeRestartMarker(): boolean {
+    this.resetBits();
+    this.eof = false;
+    while (this.offset + 1 < this.buf.length && this.buf[this.offset] === 0xff && this.buf[this.offset + 1] === 0xff) {
+      this.offset++;
+    }
+    if (
+      this.offset + 1 < this.buf.length &&
+      this.buf[this.offset] === 0xff &&
+      this.buf[this.offset + 1] >= 0xd0 &&
+      this.buf[this.offset + 1] <= 0xd7
+    ) {
+      this.offset += 2;
+      return true;
+    }
+    return false;
+  }
+
+  advanceToNextMarker(): number {
+    this.resetBits();
+    while (this.offset + 1 < this.buf.length) {
+      if (this.buf[this.offset] === 0xff) {
+        const next = this.buf[this.offset + 1];
+        if (next === 0x00) {
+          this.offset += 2;
+          continue;
+        }
+        if (next === 0xff) {
+          this.offset++;
+          continue;
+        }
+        return this.offset;
+      }
+      this.offset++;
+    }
+    return this.buf.length;
+  }
+}
+
+/**
+ * Decodes a JPEG buffer and extracts only the requested pixel rectangle as packed 8-bit RGB.
+ * Runs IDCT only on the 8x8 blocks overlapping `bounds`.
+ */
+export function decodeJpegRegionToRgb(
+  jpegBuffer: Buffer,
+  bounds: CropBounds
+): { width: number; height: number; rgb: Buffer } | null {
+  if (jpegBuffer.length < 4 || jpegBuffer[0] !== 0xff || jpegBuffer[1] !== 0xd8) {
+    return null;
+  }
+
+  const quantTables = new Map<number, Int32Array>();
+  const dcTables = new Map<number, HuffmanTable>();
+  const acTables = new Map<number, HuffmanTable>();
+
+  let width = 0;
+  let height = 0;
+  let progressive = false;
+  let maxH = 1;
+  let maxV = 1;
+  let mcusPerLine = 0;
+  let mcusPerColumn = 0;
+  let resetInterval = 0;
+  let adobeTransform: number | null = null;
+  let components: JpegFrameComponent[] = [];
+  const componentById = new Map<number, JpegFrameComponent>();
+  let scanCount = 0;
+
+  let offset = 2;
+
+  try {
+    while (offset < jpegBuffer.length) {
+      if (jpegBuffer[offset] !== 0xff) return null;
+      while (offset < jpegBuffer.length && jpegBuffer[offset] === 0xff) offset++;
+      if (offset >= jpegBuffer.length) break;
+
+      const marker = jpegBuffer[offset++];
+      if (marker === 0xd9) break; // EOI
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+
+      if (offset + 2 > jpegBuffer.length) return null;
+      const segLen = jpegBuffer.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > jpegBuffer.length) return null;
+      const segStart = offset + 2;
+      const segEnd = offset + segLen;
+      offset = segEnd;
+
+      if (marker === 0xdb) {
+        let p = segStart;
+        while (p < segEnd) {
+          const spec = jpegBuffer[p++];
+          const precision = spec >> 4;
+          const id = spec & 0x0f;
+          const qt = new Int32Array(64);
+          if (precision === 0) {
+            if (p + 64 > segEnd) return null;
+            for (let i = 0; i < 64; i++) qt[i] = jpegBuffer[p++];
+          } else if (precision === 1) {
+            if (p + 128 > segEnd) return null;
+            for (let i = 0; i < 64; i++) {
+              qt[i] = jpegBuffer.readUInt16BE(p);
+              p += 2;
+            }
+          } else {
+            return null;
+          }
+          quantTables.set(id, qt);
+        }
+      } else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        if (segEnd - segStart < 6) return null;
+        const precision = jpegBuffer[segStart];
+        if (precision !== 8) return null;
+        height = jpegBuffer.readUInt16BE(segStart + 1);
+        width = jpegBuffer.readUInt16BE(segStart + 3);
+        const numComp = jpegBuffer[segStart + 5];
+        if (
+          width < 1 ||
+          height < 1 ||
+          width * height > MAX_JPEG_DECODE_PIXELS ||
+          (numComp !== 1 && numComp !== 3 && numComp !== 4)
+        ) {
+          return null;
+        }
+        if (segEnd - segStart < 6 + numComp * 3) return null;
+        progressive = marker === 0xc2;
+        maxH = 1;
+        maxV = 1;
+
+        const rawComps: Array<{ id: number; h: number; v: number; qtId: number }> = [];
+        for (let i = 0; i < numComp; i++) {
+          const p = segStart + 6 + i * 3;
+          const id = jpegBuffer[p];
+          const samp = jpegBuffer[p + 1];
+          const h = samp >> 4;
+          const v = samp & 0x0f;
+          const qtId = jpegBuffer[p + 2];
+          if (h < 1 || v < 1 || h > 4 || v > 4) return null;
+          if (h > maxH) maxH = h;
+          if (v > maxV) maxV = v;
+          rawComps.push({ id, h, v, qtId });
+        }
+
+        mcusPerLine = Math.ceil(width / (8 * maxH));
+        mcusPerColumn = Math.ceil(height / (8 * maxV));
+        components = [];
+        componentById.clear();
+
+        for (const rc of rawComps) {
+          const blocksPerLine = Math.ceil((Math.ceil(width / 8) * rc.h) / maxH);
+          const blocksPerColumn = Math.ceil((Math.ceil(height / 8) * rc.v) / maxV);
+          const blocksPerLineForMcu = mcusPerLine * rc.h;
+          const blocksPerColumnForMcu = mcusPerColumn * rc.v;
+          const totalBlocks = blocksPerLineForMcu * blocksPerColumnForMcu;
+          if (totalBlocks * 64 > 256_000_000) return null;
+          const comp: JpegFrameComponent = {
+            id: rc.id,
+            h: rc.h,
+            v: rc.v,
+            qtId: rc.qtId,
+            blocksPerLine,
+            blocksPerColumn,
+            blocksPerLineForMcu,
+            blocksPerColumnForMcu,
+            coeffs: new Int16Array(totalBlocks * 64),
+            pred: 0,
+          };
+          components.push(comp);
+          componentById.set(rc.id, comp);
+        }
+      } else if (marker === 0xc3 || (marker >= 0xc5 && marker <= 0xcf && marker !== 0xc8 && marker !== 0xcc)) {
+        return null;
+      } else if (marker === 0xc4) {
+        let p = segStart;
+        while (p < segEnd) {
+          if (p + 17 > segEnd) return null;
+          const spec = jpegBuffer[p++];
+          const tc = spec >> 4;
+          const th = spec & 0x0f;
+          const counts = jpegBuffer.subarray(p, p + 16);
+          p += 16;
+          let total = 0;
+          for (let i = 0; i < 16; i++) total += counts[i];
+          if (p + total > segEnd) return null;
+          const values = jpegBuffer.subarray(p, p + total);
+          p += total;
+          const table = buildHuffmanTable(counts, values);
+          if (tc === 0) dcTables.set(th, table);
+          else if (tc === 1) acTables.set(th, table);
+          else return null;
+        }
+      } else if (marker === 0xdd) {
+        if (segEnd - segStart < 2) return null;
+        resetInterval = jpegBuffer.readUInt16BE(segStart);
+      } else if (marker === 0xee) {
+        if (segEnd - segStart >= 12 && jpegBuffer.toString("ascii", segStart, segStart + 5) === "Adobe") {
+          adobeTransform = jpegBuffer[segStart + 11];
+        }
+      } else if (marker === 0xda) {
+        if (components.length === 0 || segEnd - segStart < 4) return null;
+        const ns = jpegBuffer[segStart];
+        if (ns < 1 || ns > components.length || segEnd - segStart < 1 + ns * 2 + 3) return null;
+
+        const scanComps: Array<{
+          comp: JpegFrameComponent;
+          dcTable: HuffmanTable | undefined;
+          acTable: HuffmanTable | undefined;
+        }> = [];
+        for (let i = 0; i < ns; i++) {
+          const cs = jpegBuffer[segStart + 1 + i * 2];
+          const tdTa = jpegBuffer[segStart + 2 + i * 2];
+          const comp = componentById.get(cs);
+          if (!comp) return null;
+          scanComps.push({
+            comp,
+            dcTable: dcTables.get(tdTa >> 4),
+            acTable: acTables.get(tdTa & 0x0f),
+          });
+        }
+        const ss = jpegBuffer[segStart + 1 + ns * 2];
+        const se = jpegBuffer[segStart + 2 + ns * 2];
+        const approx = jpegBuffer[segStart + 3 + ns * 2];
+        const ah = approx >> 4;
+        const al = approx & 0x0f;
+        if (ss > 63 || se > 63 || ss > se) return null;
+
+        const reader = new JpegBitReader(jpegBuffer, offset);
+        let eobrun = 0;
+
+        for (const sc of scanComps) sc.comp.pred = 0;
+
+        const decodeBaselineBlock = (
+          comp: JpegFrameComponent,
+          blockIdx: number,
+          dcTable: HuffmanTable,
+          acTable: HuffmanTable
+        ) => {
+          const base = blockIdx * 64;
+          const t = reader.decodeHuffman(dcTable);
+          const diff = reader.receiveAndExtend(t);
+          comp.pred += diff;
+          comp.coeffs[base] = comp.pred;
+
+          let k = 1;
+          while (k <= 63) {
+            const rs = reader.decodeHuffman(acTable);
+            const r = rs >> 4;
+            const s = rs & 0x0f;
+            if (s === 0) {
+              if (r === 15) {
+                k += 16;
+                continue;
+              }
+              break;
+            }
+            k += r;
+            if (k > 63) break;
+            comp.coeffs[base + k] = reader.receiveAndExtend(s);
+            k++;
+          }
+        };
+
+        const decodeDcFirst = (comp: JpegFrameComponent, blockIdx: number, dcTable: HuffmanTable) => {
+          const t = reader.decodeHuffman(dcTable);
+          const diff = reader.receiveAndExtend(t);
+          comp.pred += diff;
+          comp.coeffs[blockIdx * 64] = comp.pred << al;
+        };
+
+        const decodeDcSuccessive = (comp: JpegFrameComponent, blockIdx: number) => {
+          comp.coeffs[blockIdx * 64] |= reader.readBit() << al;
+        };
+
+        const decodeAcFirst = (comp: JpegFrameComponent, blockIdx: number, acTable: HuffmanTable) => {
+          if (eobrun > 0) {
+            eobrun--;
+            return;
+          }
+          const base = blockIdx * 64;
+          let k = ss;
+          while (k <= se) {
+            const rs = reader.decodeHuffman(acTable);
+            const r = rs >> 4;
+            const s = rs & 0x0f;
+            if (s === 0) {
+              if (r < 15) {
+                eobrun = (1 << r) + reader.readBits(r) - 1;
+                break;
+              }
+              k += 16;
+              continue;
+            }
+            k += r;
+            if (k > se) break;
+            comp.coeffs[base + k] = reader.receiveAndExtend(s) << al;
+            k++;
+          }
+        };
+
+        const decodeAcSuccessive = (comp: JpegFrameComponent, blockIdx: number, acTable: HuffmanTable) => {
+          const base = blockIdx * 64;
+          const p1 = 1 << al;
+          const m1 = -1 << al;
+          let k = ss;
+
+          const refineExisting = (idx: number) => {
+            const cur = comp.coeffs[idx];
+            if (cur !== 0 && reader.readBit() !== 0) {
+              if ((cur & p1) === 0) {
+                comp.coeffs[idx] = cur > 0 ? cur + p1 : cur + m1;
+              }
+            }
+          };
+
+          if (eobrun === 0) {
+            while (k <= se) {
+              const rs = reader.decodeHuffman(acTable);
+              let r = rs >> 4;
+              const s = rs & 0x0f;
+              let newCoeff = 0;
+              if (s !== 0) {
+                if (s !== 1) throw new Error("Invalid AC refinement size");
+                newCoeff = reader.readBit() ? p1 : m1;
+              } else if (r !== 15) {
+                eobrun = 1 << r;
+                if (r > 0) eobrun += reader.readBits(r);
+                break;
+              }
+
+              while (k <= se) {
+                const cur = comp.coeffs[base + k];
+                if (cur !== 0) {
+                  refineExisting(base + k);
+                } else {
+                  if (r === 0) {
+                    if (s !== 0) comp.coeffs[base + k] = newCoeff;
+                    k++;
+                    break;
+                  }
+                  r--;
+                }
+                k++;
+              }
+            }
+          }
+
+          if (eobrun > 0) {
+            while (k <= se) {
+              if (comp.coeffs[base + k] !== 0) {
+                refineExisting(base + k);
+              }
+              k++;
+            }
+            eobrun--;
+          }
+        };
+
+        const decodeOneBlock = (sc: (typeof scanComps)[number], blockIdx: number) => {
+          if (!progressive) {
+            if (!sc.dcTable || !sc.acTable) throw new Error("Missing baseline Huffman table");
+            decodeBaselineBlock(sc.comp, blockIdx, sc.dcTable, sc.acTable);
+          } else if (ss === 0) {
+            if (ah === 0) {
+              if (!sc.dcTable) throw new Error("Missing progressive DC Huffman table");
+              decodeDcFirst(sc.comp, blockIdx, sc.dcTable);
+            } else {
+              decodeDcSuccessive(sc.comp, blockIdx);
+            }
+          } else {
+            if (!sc.acTable) throw new Error("Missing progressive AC Huffman table");
+            if (ah === 0) {
+              decodeAcFirst(sc.comp, blockIdx, sc.acTable);
+            } else {
+              decodeAcSuccessive(sc.comp, blockIdx, sc.acTable);
+            }
+          }
+        };
+
+        let mcusUntilRestart = resetInterval;
+        const handleRestart = () => {
+          if (resetInterval <= 0) return;
+          mcusUntilRestart--;
+          if (mcusUntilRestart === 0) {
+            mcusUntilRestart = resetInterval;
+            reader.consumeRestartMarker();
+            for (const sc of scanComps) sc.comp.pred = 0;
+            eobrun = 0;
+          }
+        };
+
+        if (ns === 1) {
+          const sc = scanComps[0];
+          const comp = sc.comp;
+          for (let by = 0; by < comp.blocksPerColumn; by++) {
+            for (let bx = 0; bx < comp.blocksPerLine; bx++) {
+              const blockIdx = by * comp.blocksPerLineForMcu + bx;
+              decodeOneBlock(sc, blockIdx);
+              handleRestart();
+            }
+          }
+        } else {
+          for (let mcuY = 0; mcuY < mcusPerColumn; mcuY++) {
+            for (let mcuX = 0; mcuX < mcusPerLine; mcuX++) {
+              for (const sc of scanComps) {
+                const comp = sc.comp;
+                for (let v = 0; v < comp.v; v++) {
+                  const by = mcuY * comp.v + v;
+                  for (let h = 0; h < comp.h; h++) {
+                    const bx = mcuX * comp.h + h;
+                    const blockIdx = by * comp.blocksPerLineForMcu + bx;
+                    decodeOneBlock(sc, blockIdx);
+                  }
+                }
+              }
+              handleRestart();
+            }
+          }
+        }
+
+        scanCount++;
+        offset = reader.advanceToNextMarker();
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (width < 1 || height < 1 || components.length === 0 || scanCount === 0) {
+    return null;
+  }
+
+  const compQts: Int32Array[] = [];
+  for (const comp of components) {
+    const qt = quantTables.get(comp.qtId);
+    if (!qt) return null;
+    compQts.push(qt);
+  }
+
+  const cx = Math.max(0, Math.min(width - 1, Math.round(bounds.x)));
+  const cy = Math.max(0, Math.min(height - 1, Math.round(bounds.y)));
+  const cw = Math.max(1, Math.min(width - cx, Math.round(bounds.width)));
+  const ch = Math.max(1, Math.min(height - cy, Math.round(bounds.height)));
+
+  const blockCaches: Array<Map<number, Uint8Array>> = components.map(() => new Map());
+
+  const getSample = (compIdx: number, px: number, py: number): number => {
+    const comp = components[compIdx];
+    const sx = Math.floor((px * comp.h) / maxH);
+    const sy = Math.floor((py * comp.v) / maxV);
+    const bx = sx >> 3;
+    const by = sy >> 3;
+    const blockIdx = by * comp.blocksPerLineForMcu + bx;
+    const cache = blockCaches[compIdx];
+    let spatial = cache.get(blockIdx);
+    if (!spatial) {
+      spatial = new Uint8Array(64);
+      idct8x8(comp.coeffs, blockIdx * 64, compQts[compIdx], spatial);
+      cache.set(blockIdx, spatial);
+    }
+    return spatial[((sy & 7) << 3) | (sx & 7)];
+  };
+
+  const isRgb3 =
+    components.length === 3 &&
+    (adobeTransform === 0 ||
+      (components[0].id === 82 && components[1].id === 71 && components[2].id === 66));
+
+  const rgb = Buffer.alloc(cw * ch * 3);
+  let outPos = 0;
+
+  for (let y = cy; y < cy + ch; y++) {
+    for (let x = cx; x < cx + cw; x++) {
+      if (components.length === 1) {
+        const g = getSample(0, x, y);
+        rgb[outPos++] = g;
+        rgb[outPos++] = g;
+        rgb[outPos++] = g;
+      } else if (components.length === 3) {
+        if (isRgb3) {
+          rgb[outPos++] = getSample(0, x, y);
+          rgb[outPos++] = getSample(1, x, y);
+          rgb[outPos++] = getSample(2, x, y);
+        } else {
+          const Y = getSample(0, x, y);
+          const Cb = getSample(1, x, y) - 128;
+          const Cr = getSample(2, x, y) - 128;
+          rgb[outPos++] = clampByte(Math.round(Y + 1.402 * Cr));
+          rgb[outPos++] = clampByte(Math.round(Y - 0.344136 * Cb - 0.714136 * Cr));
+          rgb[outPos++] = clampByte(Math.round(Y + 1.772 * Cb));
+        }
+      } else {
+        let c = getSample(0, x, y);
+        let m = getSample(1, x, y);
+        let ye = getSample(2, x, y);
+        const k = getSample(3, x, y);
+        if (adobeTransform === 2) {
+          const Y = c;
+          const Cb = m - 128;
+          const Cr = ye - 128;
+          c = 255 - clampByte(Math.round(Y + 1.402 * Cr));
+          m = 255 - clampByte(Math.round(Y - 0.344136 * Cb - 0.714136 * Cr));
+          ye = 255 - clampByte(Math.round(Y + 1.772 * Cb));
+        }
+        rgb[outPos++] = clampByte(Math.round((c * k) / 255));
+        rgb[outPos++] = clampByte(Math.round((m * k) / 255));
+        rgb[outPos++] = clampByte(Math.round((ye * k) / 255));
+      }
+    }
+  }
+
+  return { width: cw, height: ch, rgb };
+}
+
+/**
+ * Encodes a packed 8-bit RGB buffer (width * height * 3 bytes) as a valid PNG buffer.
+ */
+export function encodeRgbToPng(rgb: Buffer, width: number, height: number): Buffer {
+  const stride = width * 3;
+  const outRaw = Buffer.alloc((stride + 1) * height);
+  for (let row = 0; row < height; row++) {
+    const outOff = row * (stride + 1);
+    outRaw[outOff] = 0; // None filter
+    rgb.copy(outRaw, outOff + 1, row * stride, (row + 1) * stride);
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const compressed = zlib.deflateSync(outRaw, { level: 6 });
+  return Buffer.concat([
+    PNG_SIG,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 /**
@@ -168,7 +908,12 @@ export function cropPngBuffer(pngBuffer: Buffer, bounds: CropBounds): Buffer | n
 
   const bpp = channels * (bitDepth / 8);
   const stride = width * bpp;
-  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  let raw: Buffer;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  } catch {
+    return null;
+  }
   const expectedRowBytes = stride + 1;
   if (raw.length < height * expectedRowBytes) {
     return null;
@@ -236,11 +981,137 @@ export function cropPngBuffer(pngBuffer: Buffer, bounds: CropBounds): Buffer | n
 }
 
 /**
- * Generates (or returns cached) cropped PNG around a comment pin or area selection box.
- * Uses the zero-dependency pure-JS PNG cropper first, with a best-effort macOS `sips`
- * fallback for JPEG/WebP/GIF/AVIF. Never throws on unsupported formats (e.g. SVG).
+ * Pure-JS zero-dependency JPEG cropper: decodes only the overlapping 8x8 DCT blocks
+ * and writes a PNG close-up buffer. Works identically on Linux, macOS, and Windows.
  */
-export function ensureCommentCropFile(opts: {
+export function cropJpegBuffer(jpegBuffer: Buffer, bounds: CropBounds): Buffer | null {
+  const decoded = decodeJpegRegionToRgb(jpegBuffer, bounds);
+  if (!decoded) return null;
+  return encodeRgbToPng(decoded.rgb, decoded.width, decoded.height);
+}
+
+function isValidPngFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 33) return false;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const head = Buffer.alloc(8);
+      const read = fs.readSync(fd, head, 0, 8, 0);
+      return read === 8 && head.equals(PNG_SIG);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function writeBufferAtomically(targetPath: string, data: Buffer): void {
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds: CropBounds): boolean {
+  const attempts: Array<{ cmd: string; args: (tmpPath: string) => string[] }> = [];
+
+  if (process.platform === "darwin" && fs.existsSync("/usr/bin/sips")) {
+    attempts.push({
+      cmd: "/usr/bin/sips",
+      args: (tmpPath) => [
+        "-c",
+        String(bounds.height),
+        String(bounds.width),
+        "--cropOffset",
+        String(bounds.y),
+        String(bounds.x),
+        "-s",
+        "format",
+        "png",
+        sourcePath,
+        "--out",
+        tmpPath,
+      ],
+    });
+  }
+
+  attempts.push(
+    {
+      cmd: "ffmpeg",
+      args: (tmpPath) => [
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        sourcePath,
+        "-vf",
+        `crop=${bounds.width}:${bounds.height}:${bounds.x}:${bounds.y}`,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        tmpPath,
+      ],
+    },
+    {
+      cmd: "magick",
+      args: (tmpPath) => [
+        `${sourcePath}[0]`,
+        "-crop",
+        `${bounds.width}x${bounds.height}+${bounds.x}+${bounds.y}`,
+        "+repage",
+        `png:${tmpPath}`,
+      ],
+    },
+    {
+      cmd: "convert",
+      args: (tmpPath) => [
+        `${sourcePath}[0]`,
+        "-crop",
+        `${bounds.width}x${bounds.height}+${bounds.x}+${bounds.y}`,
+        "+repage",
+        `png:${tmpPath}`,
+      ],
+    }
+  );
+
+  for (const attempt of attempts) {
+    const tmpPath = `${cropFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.png`;
+    try {
+      execFileSync(attempt.cmd, attempt.args(tmpPath), { stdio: "ignore", timeout: 5000 });
+      if (isValidPngFile(tmpPath)) {
+        try {
+          fs.chmodSync(tmpPath, 0o600);
+        } catch {
+          // ignore
+        }
+        fs.renameSync(tmpPath, cropFilePath);
+        return true;
+      }
+    } catch {
+      // Tool missing or failed to decode — try next fallback
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+
+  return false;
+}
+
+export interface CommentCropOptions {
   assetsDir: string;
   cropsDir: string;
   assetFilename: string;
@@ -251,20 +1122,52 @@ export function ensureCommentCropFile(opts: {
   y: number;
   width?: number | null;
   height?: number | null;
-}): { cropFilePath: string; cropBounds: CropBounds } | null {
-  if (opts.mimeType === "image/svg+xml" || opts.mimeType.toLowerCase().startsWith("video/")) {
-    return null;
+  disableExternalDecoders?: boolean;
+}
+
+export interface CommentCropResult {
+  cropFilePath: string | null;
+  cropBounds: CropBounds | null;
+  cropUnavailableReason: string | null;
+}
+
+/**
+ * Resolves (or generates and caches) a local cropped PNG around a comment pin or area selection box.
+ * Uses zero-dependency pure-JS PNG and JPEG decoders first, with best-effort local CLI fallbacks
+ * (sips / ffmpeg / magick / convert) for other raster formats or exotic encodings.
+ * Never throws; when cropping is unavailable for a raster image, still returns computed `cropBounds`
+ * alongside a clear `cropUnavailableReason` so clients can recover locally.
+ */
+export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult {
+  const mime = (opts.mimeType || "").split(";")[0].trim().toLowerCase();
+  if (mime.startsWith("video/")) {
+    return {
+      cropFilePath: null,
+      cropBounds: null,
+      cropUnavailableReason: `Video assets (${mime}) do not support image crops`,
+    };
   }
+  if (mime === "image/svg+xml") {
+    return {
+      cropFilePath: null,
+      cropBounds: null,
+      cropUnavailableReason: "SVG assets do not support raster crops",
+    };
+  }
+
   const bounds = computePinCropBounds(opts.naturalWidth, opts.naturalHeight, {
     x: opts.x,
     y: opts.y,
     width: opts.width,
     height: opts.height,
   });
-  if (!bounds) return null;
-
-  const sourcePath = path.join(opts.assetsDir, path.basename(opts.assetFilename));
-  if (!fs.existsSync(sourcePath)) return null;
+  if (!bounds) {
+    return {
+      cropFilePath: null,
+      cropBounds: null,
+      cropUnavailableReason: "Invalid image dimensions for crop bounds",
+    };
+  }
 
   const key = crypto
     .createHash("sha256")
@@ -272,54 +1175,84 @@ export function ensureCommentCropFile(opts: {
     .digest("hex")
     .slice(0, 16);
   const cropFilePath = path.join(opts.cropsDir, `crop-${key}.png`);
-  if (fs.existsSync(cropFilePath)) {
-    return { cropFilePath, cropBounds: bounds };
+  if (isValidPngFile(cropFilePath)) {
+    return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
+  }
+
+  const sourcePath = path.join(opts.assetsDir, path.basename(opts.assetFilename));
+  if (!fs.existsSync(sourcePath)) {
+    return {
+      cropFilePath: null,
+      cropBounds: bounds,
+      cropUnavailableReason: "Source image file not found on disk",
+    };
   }
 
   try {
     fs.mkdirSync(opts.cropsDir, { recursive: true, mode: 0o700 });
 
-    if (opts.mimeType === "image/png") {
+    if (mime === "image/png") {
       const buf = fs.readFileSync(sourcePath);
       const cropped = cropPngBuffer(buf, bounds);
-      if (!cropped) return null;
-      fs.writeFileSync(cropFilePath, cropped, { mode: 0o600 });
-      return { cropFilePath, cropBounds: bounds };
-    }
-
-    // Best-effort macOS native fallback for JPEG/WebP/GIF/AVIF (zero npm deps)
-    if (process.platform === "darwin" && fs.existsSync("/usr/bin/sips")) {
-      execFileSync(
-        "/usr/bin/sips",
-        [
-          "-c",
-          String(bounds.height),
-          String(bounds.width),
-          "--cropOffset",
-          String(bounds.y),
-          String(bounds.x),
-          "-s",
-          "format",
-          "png",
-          sourcePath,
-          "--out",
-          cropFilePath,
-        ],
-        { stdio: "ignore", timeout: 5000 }
-      );
-      if (fs.existsSync(cropFilePath)) {
-        try {
-          fs.chmodSync(cropFilePath, 0o600);
-        } catch {
-          // ignore
-        }
-        return { cropFilePath, cropBounds: bounds };
+      if (cropped) {
+        writeBufferAtomically(cropFilePath, cropped);
+        return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
+      if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+        return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
+      }
+      return {
+        cropFilePath: null,
+        cropBounds: bounds,
+        cropUnavailableReason: "Failed to decode PNG image",
+      };
     }
-  } catch {
-    // Non-fatal: cropping is a helpful visual aid, never block comment operations
-    return null;
-  }
 
+    if (mime === "image/jpeg") {
+      const buf = fs.readFileSync(sourcePath);
+      const cropped = cropJpegBuffer(buf, bounds);
+      if (cropped) {
+        writeBufferAtomically(cropFilePath, cropped);
+        return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
+      }
+      if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+        return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
+      }
+      return {
+        cropFilePath: null,
+        cropBounds: bounds,
+        cropUnavailableReason: "Failed to decode JPEG image",
+      };
+    }
+
+    if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+      return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
+    }
+
+    return {
+      cropFilePath: null,
+      cropBounds: bounds,
+      cropUnavailableReason: `No local image decoder available for ${mime || "unknown format"} on ${process.platform}`,
+    };
+  } catch (err) {
+    return {
+      cropFilePath: null,
+      cropBounds: bounds,
+      cropUnavailableReason: err instanceof Error ? `Crop failed: ${err.message}` : "Crop generation failed",
+    };
+  }
+}
+
+/**
+ * Backwards-compatible wrapper returning `{ cropFilePath, cropBounds }` when a crop file
+ * was produced, or `null` otherwise.
+ */
+export function ensureCommentCropFile(
+  opts: CommentCropOptions
+): { cropFilePath: string; cropBounds: CropBounds } | null {
+  const res = resolveCommentCrop(opts);
+  if (res.cropFilePath && res.cropBounds) {
+    return { cropFilePath: res.cropFilePath, cropBounds: res.cropBounds };
+  }
   return null;
 }

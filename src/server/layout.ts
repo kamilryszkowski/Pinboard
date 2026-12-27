@@ -1,16 +1,22 @@
-import type { CanvasItem, Section } from "../shared/types.js";
-import { computeDisplaySize } from "../shared/utils.js";
+import type { CanvasItem, Section, SectionOverflowItem, SectionOverflowReport } from "../shared/types.js";
+import { computeDisplaySize, slugify } from "../shared/utils.js";
 import type { PinboardDB } from "./db.js";
 
-const SECTION_PAD_X = 48;
-const SECTION_PAD_TOP = 88;
-const SECTION_PAD_BOTTOM = 48;
-const CARD_CHROME_HEIGHT = 76; // header + caption spacing above/below image
-const GAP_X = 56;
-const GAP_Y = 72;
-const SECTION_GAP_Y = 120;
+export const SECTION_PAD_X = 48;
+export const SECTION_PAD_TOP = 88;
+export const SECTION_PAD_BOTTOM = 48;
+export const CARD_CHROME_HEIGHT = 76; // header + caption spacing above/below image
+export const NON_IMAGE_CHROME_HEIGHT = 24;
+export const GAP_X = 56;
+export const GAP_Y = 72;
+export const SECTION_GAP_X = 120;
+export const SECTION_GAP_Y = 120;
 
 export type LayoutMode = "column" | "row" | "grid" | "compare";
+
+function getCardChromeHeight(item: CanvasItem): number {
+  return item.kind === "image" ? CARD_CHROME_HEIGHT : NON_IMAGE_CHROME_HEIGHT;
+}
 
 /**
  * Computes a clean next position for a newly added item on a page (inside a section or free canvas).
@@ -67,28 +73,142 @@ export function computeNextPlacement(
   }
 
   // Default ("column" and first item of a "compare"/group row): stack cleanly below existing items
-  const maxBottom = Math.max(...items.map((i) => i.y + i.height + CARD_CHROME_HEIGHT));
+  const maxBottom = Math.max(...items.map((i) => i.y + i.height + getCardChromeHeight(i)));
   return { x: originX, y: maxBottom + GAP_Y };
 }
 
 /**
- * Expands a section's bounding box to neatly enclose all of its child items.
+ * Checks whether all active items in a section fit within its current bounds.
+ * Does not mutate any state.
  */
-export function fitSectionBounds(db: PinboardDB, sectionId: string): Section | null {
+export function checkSectionOverflow(db: PinboardDB, sectionId: string): SectionOverflowReport | null {
+  const section = db.getSection(sectionId);
+  if (!section) return null;
+  const items = db.listItems(section.pageId).filter((i) => i.sectionId === sectionId);
+  const currentBounds = {
+    x: section.x,
+    y: section.y,
+    width: section.width,
+    height: section.height,
+  };
+  if (items.length === 0) {
+    return {
+      sectionId: section.id,
+      sectionTitle: section.title,
+      overflows: false,
+      items: [],
+      currentBounds,
+      requiredBounds: { ...currentBounds },
+    };
+  }
+
+  const secRight = section.x + section.width;
+  const secBottom = section.y + section.height;
+  const overflowing: SectionOverflowItem[] = [];
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const item of items) {
+    const itemRight = item.x + item.width;
+    const itemBottom = item.y + item.height + getCardChromeHeight(item);
+    minX = Math.min(minX, item.x);
+    minY = Math.min(minY, item.y);
+    maxX = Math.max(maxX, itemRight);
+    maxY = Math.max(maxY, itemBottom);
+
+    const overflowLeft = Math.max(0, Math.round(section.x - item.x));
+    const overflowTop = Math.max(0, Math.round(section.y - item.y));
+    const overflowRight = Math.max(0, Math.round(itemRight - secRight));
+    const overflowBottom = Math.max(0, Math.round(itemBottom - secBottom));
+
+    if (overflowLeft > 0 || overflowTop > 0 || overflowRight > 0 || overflowBottom > 0) {
+      overflowing.push({
+        itemId: item.id,
+        slotKey: item.slotKey,
+        title: item.title,
+        overflowLeft,
+        overflowTop,
+        overflowRight,
+        overflowBottom,
+      });
+    }
+  }
+
+  const reqX = minX < section.x ? Math.min(section.x, minX - SECTION_PAD_X) : section.x;
+  const reqY = minY < section.y ? Math.min(section.y, minY - SECTION_PAD_TOP) : section.y;
+  const reqRight = maxX > secRight ? Math.max(secRight, maxX + SECTION_PAD_X) : secRight;
+  const reqBottom = maxY > secBottom ? Math.max(secBottom, maxY + SECTION_PAD_BOTTOM) : secBottom;
+
+  return {
+    sectionId: section.id,
+    sectionTitle: section.title,
+    overflows: overflowing.length > 0,
+    items: overflowing,
+    currentBounds,
+    requiredBounds: {
+      x: reqX,
+      y: reqY,
+      width: Math.max(480, reqRight - reqX),
+      height: Math.max(320, reqBottom - reqY),
+    },
+  };
+}
+
+/**
+ * Expands a section's bounding box to neatly enclose all of its active child items.
+ * Never shrinks existing custom dimensions by default (`expandOnly: true`).
+ * When `onlyIfOverflow: true`, preserves custom bounds untouched if all items already fit.
+ */
+export function fitSectionBounds(
+  db: PinboardDB,
+  sectionId: string,
+  opts?: { expandOnly?: boolean; onlyIfOverflow?: boolean }
+): Section | null {
   const section = db.getSection(sectionId);
   if (!section) return null;
   const items = db.listItems(section.pageId).filter((i) => i.sectionId === sectionId);
   if (items.length === 0) return section;
 
+  const expandOnly = opts?.expandOnly !== false;
+  if (opts?.onlyIfOverflow) {
+    const report = checkSectionOverflow(db, sectionId);
+    if (!report?.overflows) return section;
+    const { x, y, width, height } = report.requiredBounds;
+    if (x === section.x && y === section.y && width === section.width && height === section.height) {
+      return section;
+    }
+    return db.updateSection(sectionId, {
+      x,
+      y,
+      width,
+      height,
+      actor: "System",
+      actorType: "ai",
+    });
+  }
+
   const minX = Math.min(...items.map((i) => i.x));
   const minY = Math.min(...items.map((i) => i.y));
   const maxX = Math.max(...items.map((i) => i.x + i.width));
-  const maxY = Math.max(...items.map((i) => i.y + i.height + CARD_CHROME_HEIGHT));
+  const maxY = Math.max(...items.map((i) => i.y + i.height + getCardChromeHeight(i)));
 
   const x = Math.min(section.x, minX - SECTION_PAD_X);
   const y = Math.min(section.y, minY - SECTION_PAD_TOP);
-  const width = Math.max(480, maxX - x + SECTION_PAD_X);
-  const height = Math.max(320, maxY - y + SECTION_PAD_BOTTOM);
+  const targetRight = expandOnly
+    ? Math.max(section.x + section.width, maxX + SECTION_PAD_X)
+    : maxX + SECTION_PAD_X;
+  const targetBottom = expandOnly
+    ? Math.max(section.y + section.height, maxY + SECTION_PAD_BOTTOM)
+    : maxY + SECTION_PAD_BOTTOM;
+  const width = Math.max(480, targetRight - x);
+  const height = Math.max(320, targetBottom - y);
+
+  if (x === section.x && y === section.y && width === section.width && height === section.height) {
+    return section;
+  }
 
   return db.updateSection(sectionId, {
     x,
@@ -100,23 +220,77 @@ export function fitSectionBounds(db: PinboardDB, sectionId: string): Section | n
   });
 }
 
+export interface AutoLayoutOptions {
+  /** Optional ordered list of section titles/slugs per column (left-to-right). */
+  columns?: string[][];
+  /** Optional preferred item ID ordering for deterministic placement within sections. */
+  itemOrder?: string[];
+}
+
 /**
- * Organizes a page vertically: unsectioned notes/items at the top, then each section stacked vertically.
- * Inside each container, unrelated items stack vertically (one per row), while items sharing a
- * `pairGroup` / `group` are placed side-by-side horizontally on a shared row.
+ * Organizes a page cleanly: unsectioned notes/items at the top, then sections in either
+ * a single vertical column (default) or parallel columns (when `columns` is provided or
+ * persisted on sections). Inside each section, items sharing a `pairGroup` sit side-by-side
+ * on one row sized by its tallest card, and unrelated items stack vertically.
  */
-export function autoLayoutPage(db: PinboardDB, pageId: string, actor = "You", actorType: "human" | "ai" = "human"): void {
+export function autoLayoutPage(
+  db: PinboardDB,
+  pageId: string,
+  actor = "You",
+  actorType: "human" | "ai" = "human",
+  opts?: AutoLayoutOptions
+): void {
+  // Apply explicit column ordering onto matching sections if provided
+  if (opts?.columns && opts.columns.length > 0) {
+    const existingSections = db.listSections(pageId);
+    const bySlug = new Map(existingSections.map((s) => [s.slug, s]));
+    for (let colIdx = 0; colIdx < opts.columns.length; colIdx++) {
+      const colNames = opts.columns[colIdx];
+      for (let ord = 0; ord < colNames.length; ord++) {
+        const sec = bySlug.get(slugify(colNames[ord]));
+        if (sec) {
+          db.updateSection(sec.id, {
+            columnIndex: colIdx,
+            columnOrder: ord,
+            actor,
+            actorType,
+            silentHistory: true,
+          });
+        }
+      }
+    }
+  }
+
   const sections = db.listSections(pageId);
-  const allItems = db.listItems(pageId);
+  const allItems = db.listItems(pageId); // active items only (archived items stay out of active layout)
+
+  const itemOrderMap = new Map<string, number>();
+  if (opts?.itemOrder) {
+    opts.itemOrder.forEach((id, idx) => {
+      if (!itemOrderMap.has(id)) itemOrderMap.set(id, idx);
+    });
+  }
+
+  const orderItems = (list: CanvasItem[]): CanvasItem[] => {
+    if (itemOrderMap.size === 0) return list;
+    return [...list].sort((a, b) => {
+      const ia = itemOrderMap.get(a.id);
+      const ib = itemOrderMap.get(b.id);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return 0;
+    });
+  };
 
   let cursorY = 80;
   const startX = 80;
 
-  // 1. Unsectioned notes first, then unsectioned images
-  const unsectioned = allItems.filter((i) => !i.sectionId);
+  // 1. Unsectioned notes first, then unsectioned images/references
+  const unsectioned = orderItems(allItems.filter((i) => !i.sectionId));
   if (unsectioned.length > 0) {
     const notes = unsectioned.filter((i) => i.kind === "note");
-    const images = unsectioned.filter((i) => i.kind !== "note");
+    const nonNotes = unsectioned.filter((i) => i.kind !== "note");
 
     if (notes.length > 0) {
       let nx = startX;
@@ -124,62 +298,125 @@ export function autoLayoutPage(db: PinboardDB, pageId: string, actor = "You", ac
       for (const note of notes) {
         db.updateItem(note.id, { x: nx, y: cursorY, actor, actorType, silentHistory: true });
         nx += note.width + GAP_X;
-        rowMaxH = Math.max(rowMaxH, note.height + 24);
+        rowMaxH = Math.max(rowMaxH, note.height + NON_IMAGE_CHROME_HEIGHT);
       }
       cursorY += rowMaxH + GAP_Y;
     }
 
-    if (images.length > 0) {
-      cursorY = layoutItemGroup(db, images, startX, cursorY, actor, actorType) + SECTION_GAP_Y;
+    if (nonNotes.length > 0) {
+      const placed = planItemRows(nonNotes);
+      applyPlannedItems(db, placed, startX, cursorY, actor, actorType);
+      cursorY += placed.totalHeight + SECTION_GAP_Y;
     }
   }
 
-  // 2. Each section stacked vertically
-  for (const sec of sections) {
-    const secItems = allItems.filter((i) => i.sectionId === sec.id);
-    const innerX = startX + SECTION_PAD_X;
-    const innerY = cursorY + SECTION_PAD_TOP;
+  if (sections.length === 0) return;
 
-    if (secItems.length === 0) {
+  // 2. Partition sections into columns (if any section has columnIndex set) or single column
+  const hasColumns = sections.some((s) => s.columnIndex != null);
+  const columns: Section[][] = [];
+
+  if (!hasColumns) {
+    columns.push(sections);
+  } else {
+    const byCol = new Map<number, Section[]>();
+    const unassigned: Section[] = [];
+    for (const sec of sections) {
+      if (sec.columnIndex != null) {
+        const list = byCol.get(sec.columnIndex) || [];
+        list.push(sec);
+        byCol.set(sec.columnIndex, list);
+      } else {
+        unassigned.push(sec);
+      }
+    }
+    const sortedColIndices = Array.from(byCol.keys()).sort((a, b) => a - b);
+    for (const colIdx of sortedColIndices) {
+      const colSecs = byCol.get(colIdx)!;
+      colSecs.sort(
+        (a, b) =>
+          (a.columnOrder ?? Number.MAX_SAFE_INTEGER) - (b.columnOrder ?? Number.MAX_SAFE_INTEGER) ||
+          a.createdAt.localeCompare(b.createdAt)
+      );
+      columns.push(colSecs);
+    }
+    if (unassigned.length > 0) {
+      columns.push(unassigned);
+    }
+  }
+
+  // 3. Plan each column so all sections in a column share a crisp aligned width
+  let colX = startX;
+  for (const colSecs of columns) {
+    const plannedSecs = colSecs.map((sec) => {
+      const secItems = orderItems(allItems.filter((i) => i.sectionId === sec.id));
+      if (secItems.length === 0) {
+        return {
+          sec,
+          plan: null as PlannedRows | null,
+          reqWidth: 960,
+          reqHeight: 420,
+        };
+      }
+      const plan = planItemRows(secItems);
+      const reqWidth = Math.max(720, plan.maxWidth + SECTION_PAD_X * 2);
+      const reqHeight = Math.max(320, plan.totalHeight + SECTION_PAD_TOP + SECTION_PAD_BOTTOM);
+      return { sec, plan, reqWidth, reqHeight };
+    });
+
+    const colWidth = Math.max(...plannedSecs.map((p) => p.reqWidth));
+    let secY = cursorY;
+
+    for (const { sec, plan, reqHeight } of plannedSecs) {
+      if (plan) {
+        applyPlannedItems(db, plan, colX + SECTION_PAD_X, secY + SECTION_PAD_TOP, actor, actorType);
+      }
       db.updateSection(sec.id, {
-        x: startX,
-        y: cursorY,
-        width: 960,
-        height: 420,
+        x: colX,
+        y: secY,
+        width: colWidth,
+        height: reqHeight,
         actor,
         actorType,
       });
-      cursorY += 420 + SECTION_GAP_Y;
-      continue;
+      secY += reqHeight + SECTION_GAP_Y;
     }
 
-    const bottomY = layoutItemGroup(db, secItems, innerX, innerY, actor, actorType);
-    const updatedItems = db.listItems(pageId).filter((i) => i.sectionId === sec.id);
-    const maxRight = Math.max(...updatedItems.map((i) => i.x + i.width));
-    const secWidth = Math.max(720, maxRight - startX + SECTION_PAD_X);
-    const secHeight = Math.max(320, bottomY - cursorY + SECTION_PAD_BOTTOM);
-
-    db.updateSection(sec.id, {
-      x: startX,
-      y: cursorY,
-      width: secWidth,
-      height: secHeight,
-      actor,
-      actorType,
-    });
-
-    cursorY += secHeight + SECTION_GAP_Y;
+    colX += colWidth + SECTION_GAP_X;
   }
 }
 
-function layoutItemGroup(
-  db: PinboardDB,
-  items: CanvasItem[],
-  originX: number,
-  originY: number,
-  actor: string,
-  actorType: "human" | "ai"
-): number {
+interface PlannedItemPlacement {
+  item: CanvasItem;
+  relX: number;
+  relY: number;
+  width: number;
+  height: number;
+}
+
+interface PlannedRows {
+  placements: PlannedItemPlacement[];
+  maxWidth: number;
+  totalHeight: number;
+}
+
+function resolveItemTargetSize(item: CanvasItem): { width: number; height: number } {
+  let width = item.width;
+  let height = item.height;
+  if (item.kind === "image" && item.revisions.length > 0) {
+    const curRev =
+      item.revisions.find((r) => r.id === item.currentRevisionId) ||
+      item.revisions[item.revisions.length - 1];
+    if (curRev && curRev.naturalWidth > 0 && curRev.naturalHeight > 0) {
+      const next = computeDisplaySize(curRev.naturalWidth, curRev.naturalHeight);
+      width = next.width;
+      height = next.height;
+    }
+  }
+  return { width, height };
+}
+
+function planItemRows(items: CanvasItem[]): PlannedRows {
   // Group related items sharing a `pairGroup` side-by-side horizontally on one row;
   // stack every ungrouped item vertically on its own row.
   const groups = new Map<string, CanvasItem[]>();
@@ -205,29 +442,47 @@ function layoutItemGroup(
     }
   }
 
-  let y = originY;
+  const placements: PlannedItemPlacement[] = [];
+  let relY = 0;
+  let maxWidth = 0;
+
   for (const row of rows) {
-    let x = originX;
+    let relX = 0;
     let rowH = 0;
     for (const item of row) {
-      let width = item.width;
-      let height = item.height;
-      if (item.kind === "image" && item.revisions.length > 0) {
-        const curRev =
-          item.revisions.find((r) => r.id === item.currentRevisionId) ||
-          item.revisions[item.revisions.length - 1];
-        if (curRev && curRev.naturalWidth > 0 && curRev.naturalHeight > 0) {
-          const next = computeDisplaySize(curRev.naturalWidth, curRev.naturalHeight);
-          width = next.width;
-          height = next.height;
-        }
-      }
-      db.updateItem(item.id, { x, y, width, height, actor, actorType, silentHistory: true });
-      x += width + GAP_X;
-      rowH = Math.max(rowH, height + CARD_CHROME_HEIGHT);
+      const { width, height } = resolveItemTargetSize(item);
+      placements.push({ item, relX, relY, width, height });
+      relX += width + GAP_X;
+      rowH = Math.max(rowH, height + getCardChromeHeight(item));
     }
-    y += rowH + GAP_Y;
+    maxWidth = Math.max(maxWidth, Math.max(0, relX - GAP_X));
+    relY += rowH + GAP_Y;
   }
 
-  return Math.max(originY, y - GAP_Y);
+  return {
+    placements,
+    maxWidth,
+    totalHeight: Math.max(0, relY - GAP_Y),
+  };
+}
+
+function applyPlannedItems(
+  db: PinboardDB,
+  plan: PlannedRows,
+  originX: number,
+  originY: number,
+  actor: string,
+  actorType: "human" | "ai"
+): void {
+  for (const p of plan.placements) {
+    db.updateItem(p.item.id, {
+      x: originX + p.relX,
+      y: originY + p.relY,
+      width: p.width,
+      height: p.height,
+      actor,
+      actorType,
+      silentHistory: true,
+    });
+  }
 }

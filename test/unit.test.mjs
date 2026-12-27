@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import zlib from "node:zlib";
 import { getActor, getBool, getStr, getStrList, parseArgs } from "../src/cli/args.ts";
-import { computePinCropBounds, cropPngBuffer, ensureCommentCropFile } from "../src/server/image-crop.ts";
+import {
+  computePinCropBounds,
+  cropJpegBuffer,
+  cropPngBuffer,
+  ensureCommentCropFile,
+  resolveCommentCrop,
+} from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
 import {
   buildPagePath,
@@ -648,6 +657,198 @@ describe("Shared utilities & image metadata unit tests", () => {
     const inflated = zlib.inflateSync(idat);
     assert.equal(inflated[0], 0); // None filter
     assert.deepEqual([inflated[1], inflated[2], inflated[3], inflated[4]], [50, 45, 40, 255]);
+  });
+
+  it("cropJpegBuffer and resolveCommentCrop decode JPEGs cleanly and report bounds + reason on failure", () => {
+    // Build a spec-compliant DC-only baseline 4:4:4 JPEG with 4 colored quadrants (64x64)
+    const makeSolidBlockJpeg = (width, height, colorForBlock) => {
+      const seg = (marker, payload) => {
+        const out = Buffer.alloc(4 + payload.length);
+        out[0] = 0xff;
+        out[1] = marker;
+        out.writeUInt16BE(payload.length + 2, 2);
+        payload.copy(out, 4);
+        return out;
+      };
+      // DQT (table 0, all 1s)
+      const dqt = Buffer.alloc(65, 1);
+      dqt[0] = 0;
+      // SOF0 (8-bit, 3 components, 1x1 sampling)
+      const sof = Buffer.alloc(15);
+      sof[0] = 8;
+      sof.writeUInt16BE(height, 1);
+      sof.writeUInt16BE(width, 3);
+      sof[5] = 3;
+      for (let c = 0; c < 3; c++) {
+        sof[6 + c * 3] = c + 1;
+        sof[7 + c * 3] = 0x11;
+        sof[8 + c * 3] = 0;
+      }
+      // DHT DC table 0: symbols 0..11 with canonical 4-bit codes (12 codes of length 4)
+      const dcCounts = Buffer.alloc(16, 0);
+      dcCounts[3] = 12; // 12 symbols of length 4: codes 0000..1011
+      const dcVals = Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+      const dhtDc = Buffer.concat([Buffer.from([0x00]), dcCounts, dcVals]);
+      // DHT AC table 0: single symbol 0x00 (EOB) of length 1: code 0
+      const acCounts = Buffer.alloc(16, 0);
+      acCounts[0] = 1;
+      const dhtAc = Buffer.concat([Buffer.from([0x10]), acCounts, Buffer.from([0x00])]);
+      // SOS
+      const sos = Buffer.from([3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+
+      const bytes = [];
+      let bitBuf = 0;
+      let bitCnt = 0;
+      const pushBits = (val, len) => {
+        for (let i = len - 1; i >= 0; i--) {
+          bitBuf = (bitBuf << 1) | ((val >>> i) & 1);
+          bitCnt++;
+          if (bitCnt === 8) {
+            bytes.push(bitBuf);
+            if (bitBuf === 0xff) bytes.push(0x00);
+            bitBuf = 0;
+            bitCnt = 0;
+          }
+        }
+      };
+      const encodeDiff = (diff) => {
+        if (diff === 0) {
+          pushBits(0, 4); // symbol 0
+          return;
+        }
+        const abs = Math.abs(diff);
+        let cat = 0;
+        let tmp = abs;
+        while (tmp > 0) {
+          cat++;
+          tmp >>= 1;
+        }
+        pushBits(cat, 4);
+        const amp = diff > 0 ? diff : diff + ((1 << cat) - 1);
+        pushBits(amp, cat);
+      };
+
+      const bw = Math.ceil(width / 8);
+      const bh = Math.ceil(height / 8);
+      const pred = [0, 0, 0];
+      for (let by = 0; by < bh; by++) {
+        for (let bx = 0; bx < bw; bx++) {
+          const [r, g, b] = colorForBlock(bx, by);
+          const Y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+          const Cb = Math.round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b);
+          const Cr = Math.round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b);
+          const comps = [Y, Cb, Cr];
+          for (let c = 0; c < 3; c++) {
+            const dc = (comps[c] - 128) * 8;
+            encodeDiff(dc - pred[c]);
+            pred[c] = dc;
+            pushBits(0, 1); // AC EOB
+          }
+        }
+      }
+      if (bitCnt > 0) {
+        bitBuf = (bitBuf << (8 - bitCnt)) | ((1 << (8 - bitCnt)) - 1);
+        bytes.push(bitBuf);
+        if (bitBuf === 0xff) bytes.push(0x00);
+      }
+
+      return Buffer.concat([
+        Buffer.from([0xff, 0xd8]),
+        seg(0xdb, dqt),
+        seg(0xc0, sof),
+        seg(0xc4, dhtDc),
+        seg(0xc4, dhtAc),
+        seg(0xda, sos),
+        Buffer.from(bytes),
+        Buffer.from([0xff, 0xd9]),
+      ]);
+    };
+
+    const jpg = makeSolidBlockJpeg(64, 64, (bx, by) => {
+      if (by < 4 && bx < 4) return [220, 30, 30]; // TL red
+      if (by < 4) return [30, 200, 40]; // TR green
+      if (bx < 4) return [30, 60, 220]; // BL blue
+      return [230, 210, 30]; // BR yellow
+    });
+
+    const cropped = cropJpegBuffer(jpg, { x: 40, y: 40, width: 16, height: 16 });
+    assert.ok(cropped, "cropJpegBuffer should decode and crop baseline JPEG to PNG");
+    assert.deepEqual(parseImageMetadata(cropped, "crop.png"), {
+      width: 16,
+      height: 16,
+      mimeType: "image/png",
+      ext: ".png",
+    });
+    // Check decoded RGB pixel in bottom-right yellow quadrant
+    let off = 8;
+    let idat = null;
+    while (off + 12 <= cropped.length) {
+      const len = cropped.readUInt32BE(off);
+      if (cropped.toString("ascii", off + 4, off + 8) === "IDAT") idat = cropped.subarray(off + 8, off + 8 + len);
+      off += 12 + len;
+    }
+    const raw = zlib.inflateSync(idat);
+    const px = [raw[1], raw[2], raw[3]];
+    assert.ok(Math.abs(px[0] - 230) <= 4 && Math.abs(px[1] - 210) <= 4 && Math.abs(px[2] - 30) <= 4, `Unexpected pixel ${px}`);
+
+    // Verify resolveCommentCrop caching & failure reporting (bounds + reason)
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pinboard-crop-unit-"));
+    try {
+      const assetsDir = path.join(tmp, "assets");
+      const cropsDir = path.join(tmp, "crops");
+      fs.mkdirSync(assetsDir, { recursive: true });
+      fs.writeFileSync(path.join(assetsDir, "good.jpg"), jpg);
+      fs.writeFileSync(path.join(assetsDir, "broken.jpg"), makeJpeg(800, 1200)); // header-only corrupt JPEG
+
+      const okRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "good.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 64,
+        naturalHeight: 64,
+        x: 75,
+        y: 75,
+        disableExternalDecoders: true,
+      });
+      assert.ok(okRes.cropFilePath && fs.existsSync(okRes.cropFilePath));
+      assert.deepEqual(okRes.cropBounds, { x: 0, y: 0, width: 64, height: 64 });
+      assert.equal(okRes.cropUnavailableReason, null);
+
+      // Failure path returns computed cropBounds + actionable reason
+      const failRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "broken.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 800,
+        naturalHeight: 1200,
+        x: 50,
+        y: 50,
+        disableExternalDecoders: true,
+      });
+      assert.equal(failRes.cropFilePath, null);
+      assert.deepEqual(failRes.cropBounds, { x: 160, y: 360, width: 480, height: 480 });
+      assert.ok(failRes.cropUnavailableReason?.includes("JPEG"));
+
+      // Missing source file also returns computed cropBounds + reason
+      const missingRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "missing.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 800,
+        naturalHeight: 1200,
+        x: 10,
+        y: 10,
+        disableExternalDecoders: true,
+      });
+      assert.equal(missingRes.cropFilePath, null);
+      assert.deepEqual(missingRes.cropBounds, { x: 0, y: 0, width: 480, height: 480 });
+      assert.ok(missingRes.cropUnavailableReason?.includes("not found"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("formatRevisionOption includes short commit SHA when present", () => {

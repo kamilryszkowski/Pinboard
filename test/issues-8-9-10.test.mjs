@@ -1,0 +1,927 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+const cliBin = path.join(repoRoot, "bin", "pinboard.mjs");
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on("error", reject);
+  });
+}
+
+function makeSolidPng(width, height, colorAtRow) {
+  const stride = width * 3;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const [r, g, b] = colorAtRow(y);
+    const off = y * (stride + 1);
+    raw[off] = 0;
+    for (let x = 0; x < width; x++) {
+      raw[off + 1 + x * 3] = r;
+      raw[off + 1 + x * 3 + 1] = g;
+      raw[off + 1 + x * 3 + 2] = b;
+    }
+  }
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2; // RGB
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const t = Buffer.from(type, "ascii");
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(Buffer.concat([t, data])) >>> 0, 0);
+    return Buffer.concat([len, t, data, crc]);
+  };
+  return Buffer.concat([
+    sig,
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlib.deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function makeSolidJpeg(width, height, colorAtBlock) {
+  const seg = (marker, payload) => {
+    const out = Buffer.alloc(4 + payload.length);
+    out[0] = 0xff;
+    out[1] = marker;
+    out.writeUInt16BE(payload.length + 2, 2);
+    payload.copy(out, 4);
+    return out;
+  };
+  const dqt = Buffer.alloc(65, 1);
+  dqt[0] = 0;
+  const sof = Buffer.alloc(15);
+  sof[0] = 8;
+  sof.writeUInt16BE(height, 1);
+  sof.writeUInt16BE(width, 3);
+  sof[5] = 3;
+  for (let c = 0; c < 3; c++) {
+    sof[6 + c * 3] = c + 1;
+    sof[7 + c * 3] = 0x11;
+    sof[8 + c * 3] = 0;
+  }
+  const dcCounts = Buffer.alloc(16, 0);
+  dcCounts[3] = 12;
+  const dcVals = Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  const dhtDc = Buffer.concat([Buffer.from([0x00]), dcCounts, dcVals]);
+  const acCounts = Buffer.alloc(16, 0);
+  acCounts[0] = 1;
+  const dhtAc = Buffer.concat([Buffer.from([0x10]), acCounts, Buffer.from([0x00])]);
+  const sos = Buffer.from([3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+
+  const bytes = [];
+  let bitBuf = 0;
+  let bitCnt = 0;
+  const pushBits = (val, len) => {
+    for (let i = len - 1; i >= 0; i--) {
+      bitBuf = (bitBuf << 1) | ((val >>> i) & 1);
+      bitCnt++;
+      if (bitCnt === 8) {
+        bytes.push(bitBuf);
+        if (bitBuf === 0xff) bytes.push(0x00);
+        bitBuf = 0;
+        bitCnt = 0;
+      }
+    }
+  };
+  const encodeDiff = (diff) => {
+    if (diff === 0) {
+      pushBits(0, 4);
+      return;
+    }
+    const abs = Math.abs(diff);
+    let cat = 0;
+    let tmp = abs;
+    while (tmp > 0) {
+      cat++;
+      tmp >>= 1;
+    }
+    pushBits(cat, 4);
+    const amp = diff > 0 ? diff : diff + ((1 << cat) - 1);
+    pushBits(amp, cat);
+  };
+
+  const bw = Math.ceil(width / 8);
+  const bh = Math.ceil(height / 8);
+  const pred = [0, 0, 0];
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      const [r, g, b] = colorAtBlock(bx, by);
+      const Y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      const Cb = Math.round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b);
+      const Cr = Math.round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b);
+      const comps = [Y, Cb, Cr];
+      for (let c = 0; c < 3; c++) {
+        const dc = (comps[c] - 128) * 8;
+        encodeDiff(dc - pred[c]);
+        pred[c] = dc;
+        pushBits(0, 1);
+      }
+    }
+  }
+  if (bitCnt > 0) {
+    bitBuf = (bitBuf << (8 - bitCnt)) | ((1 << (8 - bitCnt)) - 1);
+    bytes.push(bitBuf);
+    if (bitBuf === 0xff) bytes.push(0x00);
+  }
+
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    seg(0xdb, dqt),
+    seg(0xc0, sof),
+    seg(0xc4, dhtDc),
+    seg(0xc4, dhtAc),
+    seg(0xda, sos),
+    Buffer.from(bytes),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+}
+
+function readCenterRgbFromPngFile(pngPath) {
+  const buf = fs.readFileSync(pngPath);
+  const w = buf.readUInt32BE(16);
+  const h = buf.readUInt32BE(20);
+  let off = 8;
+  const idatParts = [];
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString("ascii", off + 4, off + 8);
+    if (type === "IDAT") idatParts.push(buf.subarray(off + 8, off + 8 + len));
+    off += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  const cy = Math.floor(h / 2);
+  const cx = Math.floor(w / 2);
+  const rowOff = cy * (w * 3 + 1) + 1 + cx * 3;
+  return { width: w, height: h, rgb: [raw[rowOff], raw[rowOff + 1], raw[rowOff + 2]] };
+}
+
+function boxesOverlap(a, b) {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+describe("Issues #8, #9, and #10 end-to-end regressions", () => {
+  let tmpRoot;
+  let pinboardHome;
+  let fakeRepo;
+  let port;
+  let baseUrl;
+
+  const runCli = (args, cwd = fakeRepo) => {
+    const stdout = execFileSync(process.execPath, [cliBin, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        PINBOARD_HOME: pinboardHome,
+        PINBOARD_PORT: String(port),
+      },
+      encoding: "utf8",
+    });
+    return stdout.trim();
+  };
+
+  const runJson = (args, cwd = fakeRepo) => JSON.parse(runCli([...args, "--json"], cwd));
+
+  before(async () => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pinboard-issues-8-10-"));
+    pinboardHome = path.join(tmpRoot, "home");
+    fakeRepo = path.join(tmpRoot, "storefront-repo");
+    fs.mkdirSync(fakeRepo, { recursive: true });
+    execFileSync("git", ["init"], { cwd: fakeRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "dev@example.com"], { cwd: fakeRepo });
+    execFileSync("git", ["config", "user.name", "Dev"], { cwd: fakeRepo });
+    fs.writeFileSync(path.join(fakeRepo, "README.md"), "# Storefront\n");
+    execFileSync("git", ["add", "."], { cwd: fakeRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: fakeRepo, stdio: "ignore" });
+
+    port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(() => {
+    try {
+      runCli(["stop"]);
+    } catch {
+      // ignore if already stopped
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("Issue #8: generates JPEG and PNG crops for edge pins, area boxes, cached crops, old revisions, and reports bounds + reason on decode failure", () => {
+    // Tall 640x1600 screenshot with 3 horizontal bands: top=red, mid=green, bottom=blue
+    const bandColor = (y) => (y < 533 ? [220, 40, 40] : y < 1066 ? [40, 195, 60] : [45, 75, 225]);
+    const tallPngPath = path.join(tmpRoot, "tall-v1.png");
+    const tallJpgPath = path.join(tmpRoot, "tall-v1.jpg");
+    fs.writeFileSync(tallPngPath, makeSolidPng(640, 1600, bandColor));
+    fs.writeFileSync(tallJpgPath, makeSolidJpeg(640, 1600, (_bx, by) => bandColor(by * 8)));
+
+    // v2 images with distinct yellow color so we can prove old v1 pins still crop v1!
+    const v2PngPath = path.join(tmpRoot, "tall-v2.png");
+    const v2JpgPath = path.join(tmpRoot, "tall-v2.jpg");
+    fs.writeFileSync(v2PngPath, makeSolidPng(640, 1600, () => [230, 215, 35]));
+    fs.writeFileSync(v2JpgPath, makeSolidJpeg(640, 1600, () => [230, 215, 35]));
+
+    const upPng = runJson([
+      "upload",
+      tallPngPath,
+      "--page",
+      "issue-8-mixed",
+      "--section",
+      "Mixed Formats",
+      "--title",
+      "Tall Screen PNG",
+      "--slot",
+      "tall-png",
+      "--group",
+      "tall-pair",
+    ]);
+    const upJpg = runJson([
+      "upload",
+      tallJpgPath,
+      "--page",
+      "issue-8-mixed",
+      "--section",
+      "Mixed Formats",
+      "--title",
+      "Tall Screen JPEG",
+      "--slot",
+      "tall-jpg",
+      "--group",
+      "tall-pair",
+    ]);
+    const pngItem = upPng.items[0];
+    const jpgItem = upJpg.items[0];
+
+    // Place edge pin (top-left), bottom-right edge pin, and area selection on BOTH PNG and JPEG
+    for (const item of [pngItem, jpgItem]) {
+      runJson([
+        "comments",
+        "add",
+        "--page",
+        "issue-8-mixed",
+        "--item",
+        item.id,
+        "--x",
+        "2",
+        "--y",
+        "2",
+        "--body",
+        "Top-left edge pin",
+      ]);
+      runJson([
+        "comments",
+        "add",
+        "--page",
+        "issue-8-mixed",
+        "--item",
+        item.id,
+        "--x",
+        "98",
+        "--y",
+        "98",
+        "--body",
+        "Bottom-right edge pin",
+      ]);
+      runJson([
+        "comments",
+        "add",
+        "--page",
+        "issue-8-mixed",
+        "--item",
+        item.id,
+        "--x",
+        "25",
+        "--y",
+        "45",
+        "--width",
+        "30",
+        "--height",
+        "10",
+        "--body",
+        "Middle area highlight",
+      ]);
+    }
+
+    const firstList = runJson(["comments", "list", "--page", "issue-8-mixed", "--status", "open"]);
+    assert.equal(firstList.comments.length, 6);
+
+    for (const c of firstList.comments) {
+      assert.ok(c.cropFilePath && fs.existsSync(c.cropFilePath), `Expected cropFilePath for ${c.itemTitle}: ${c.body}`);
+      assert.ok(c.cropBounds && c.cropBounds.width > 0 && c.cropBounds.height > 0);
+      assert.equal(c.cropUnavailableReason, null);
+      const sampled = readCenterRgbFromPngFile(c.cropFilePath);
+      if (c.body === "Top-left edge pin") {
+        assert.deepEqual(c.cropBounds, { x: 0, y: 0, width: 480, height: 480 });
+        assert.ok(sampled.rgb[0] > 190 && sampled.rgb[1] < 80, `Expected red band, got ${sampled.rgb}`);
+      } else if (c.body === "Bottom-right edge pin") {
+        assert.deepEqual(c.cropBounds, { x: 160, y: 1120, width: 480, height: 480 });
+        assert.ok(sampled.rgb[2] > 190 && sampled.rgb[0] < 80, `Expected blue band, got ${sampled.rgb}`);
+      } else if (c.body === "Middle area highlight") {
+        assert.ok(sampled.rgb[1] > 165 && sampled.rgb[0] < 80, `Expected green band, got ${sampled.rgb}`);
+      }
+    }
+
+    // Re-listing reuses cached crop files without regenerating
+    const mtimeBefore = new Map(firstList.comments.map((c) => [c.id, fs.statSync(c.cropFilePath).mtimeMs]));
+    const secondList = runJson(["comments", "list", "--page", "issue-8-mixed", "--status", "open"]);
+    for (const c of secondList.comments) {
+      assert.equal(fs.statSync(c.cropFilePath).mtimeMs, mtimeBefore.get(c.id), "Expected cached crop reuse");
+    }
+
+    // Stack v2 with swapped formats (JPEG on PNG slot, PNG on JPEG slot) -> old pins keep v1 crops & v1 revision metadata!
+    runJson(["upload", v2JpgPath, "--page", "issue-8-mixed", "--slot", "tall-png", "--revision-label", "v2 jpeg"]);
+    runJson(["upload", v2PngPath, "--page", "issue-8-mixed", "--slot", "tall-jpg", "--revision-label", "v2 png"]);
+
+    // Add a v2 comment on the JPEG-revised slot
+    const v2Comment = runJson([
+      "comments",
+      "add",
+      "--page",
+      "issue-8-mixed",
+      "--item",
+      pngItem.id,
+      "--x",
+      "50",
+      "--y",
+      "50",
+      "--body",
+      "v2 JPEG check",
+    ]);
+    assert.ok(v2Comment.comment.cropFilePath && fs.existsSync(v2Comment.comment.cropFilePath));
+    const v2Pixel = readCenterRgbFromPngFile(v2Comment.comment.cropFilePath);
+    assert.ok(v2Pixel.rgb[0] > 200 && v2Pixel.rgb[1] > 190 && v2Pixel.rgb[2] < 70, `Expected yellow v2, got ${v2Pixel.rgb}`);
+
+    const afterV2List = runJson(["comments", "list", "--page", "issue-8-mixed", "--status", "open"]);
+    const oldJpgPin = afterV2List.comments.find((c) => c.itemSlotKey === "tall-jpg" && c.body === "Top-left edge pin");
+    assert.equal(oldJpgPin.pinnedRevisionVersion, 1);
+    assert.equal(oldJpgPin.pinnedRevisionMimeType, "image/jpeg");
+    assert.equal(oldJpgPin.currentRevisionVersion, 2);
+    assert.equal(oldJpgPin.isOnCurrentRevision, false);
+    assert.notEqual(oldJpgPin.pinnedRevisionId, oldJpgPin.currentRevisionId);
+    const oldJpgPixel = readCenterRgbFromPngFile(oldJpgPin.cropFilePath);
+    assert.ok(oldJpgPixel.rgb[0] > 190 && oldJpgPixel.rgb[1] < 80, "Old revision pin must still crop v1 red band");
+
+    // Simulate corrupt JPEG asset on disk -> comment listing stays usable and returns computed cropBounds + reason
+    const corruptSlotPath = path.join(tmpRoot, "will-corrupt.jpg");
+    fs.writeFileSync(corruptSlotPath, makeSolidJpeg(640, 1200, () => [120, 120, 120]));
+    const corruptUp = runJson([
+      "upload",
+      corruptSlotPath,
+      "--page",
+      "issue-8-mixed",
+      "--slot",
+      "corrupt-jpg",
+      "--title",
+      "Corrupt Later",
+    ]);
+    const corruptAsset = path.join(pinboardHome, "assets", corruptUp.items[0].revisions[0].assetFilename);
+    fs.writeFileSync(corruptAsset, Buffer.from("not-a-valid-jpeg-anymore"));
+
+    const corruptPin = runJson([
+      "comments",
+      "add",
+      "--page",
+      "issue-8-mixed",
+      "--item",
+      corruptUp.items[0].id,
+      "--x",
+      "50",
+      "--y",
+      "50",
+      "--body",
+      "Pin on corrupt file",
+    ]);
+    assert.equal(corruptPin.comment.cropFilePath, null);
+    assert.deepEqual(corruptPin.comment.cropBounds, { x: 80, y: 360, width: 480, height: 480 });
+    assert.ok(corruptPin.comment.cropUnavailableReason, "Expected unavailable reason when decode fails");
+
+    const listWithCorrupt = runJson(["comments", "list", "--page", "issue-8-mixed", "--status", "open"]);
+    assert.equal(listWithCorrupt.comments.length, 8, "Comment listing must remain usable when one image fails decoding");
+    const corruptListed = listWithCorrupt.comments.find((c) => c.id === corruptPin.comment.id);
+    assert.equal(corruptListed.cropFilePath, null);
+    assert.deepEqual(corruptListed.cropBounds, { x: 80, y: 360, width: 480, height: 480 });
+    assert.ok(corruptListed.cropUnavailableReason);
+  });
+
+  it("Issue #9: converging journeys with columns, tallest-card rows, shared references, dry-run preview, and explicit archiving", async () => {
+    const imgDesktopA1 = path.join(tmpRoot, "a1-desktop.png");
+    const imgPhoneA1v1 = path.join(tmpRoot, "a1-phone-v1.png");
+    const imgPhoneA1v2 = path.join(tmpRoot, "a1-phone-v2.png");
+    const imgDesktopA2 = path.join(tmpRoot, "a2-desktop.png");
+    const imgDesktopB1 = path.join(tmpRoot, "b1-desktop.png");
+    const imgPhoneB1 = path.join(tmpRoot, "b1-phone.png");
+    const imgCheckoutDesktop = path.join(tmpRoot, "checkout-desktop.png");
+    const imgCheckoutPhone = path.join(tmpRoot, "checkout-phone.png");
+
+    fs.writeFileSync(imgDesktopA1, makeSolidPng(1280, 800, () => [200, 210, 230]));
+    fs.writeFileSync(imgPhoneA1v1, makeSolidPng(390, 700, () => [210, 120, 120]));
+    fs.writeFileSync(imgPhoneA1v2, makeSolidPng(390, 1400, () => [120, 210, 140])); // 2x taller!
+    fs.writeFileSync(imgDesktopA2, makeSolidPng(1280, 720, () => [220, 190, 140]));
+    fs.writeFileSync(imgDesktopB1, makeSolidPng(1280, 800, () => [180, 220, 210]));
+    fs.writeFileSync(imgPhoneB1, makeSolidPng(390, 700, () => [160, 180, 230]));
+    fs.writeFileSync(imgCheckoutDesktop, makeSolidPng(1280, 900, () => [150, 160, 220]));
+    fs.writeFileSync(imgCheckoutPhone, makeSolidPng(390, 844, () => [140, 210, 190]));
+
+    const round1ManifestPath = path.join(tmpRoot, "round1.json");
+    const round1Manifest = {
+      page: "issue-9-journeys",
+      pageTitle: "Converging Journeys",
+      author: "AI (Antigravity)",
+      columns: [["Entry Path A"], ["Entry Path B"], ["Shared Checkout"]],
+      sections: [
+        { title: "Entry Path A", color: "#2563EB" },
+        { title: "Entry Path B", color: "#7C3AED" },
+        { title: "Shared Checkout", color: "#0D9488" },
+      ],
+      items: [
+        {
+          file: imgDesktopA1,
+          section: "Entry Path A",
+          title: "Path A Step 1 — Desktop",
+          badge: "DESKTOP",
+          group: "path-a-step-1",
+          slotKey: "path-a-step-1-desktop",
+        },
+        {
+          file: imgPhoneA1v1,
+          section: "Entry Path A",
+          title: "Path A Step 1 — Phone",
+          badge: "MOBILE",
+          group: "path-a-step-1",
+          slotKey: "path-a-step-1-phone",
+        },
+        {
+          file: imgDesktopA2,
+          section: "Entry Path A",
+          title: "Path A Intermediate Step",
+          badge: "DESKTOP",
+          slotKey: "path-a-step-2-desktop",
+        },
+        {
+          refSlotKey: "checkout-desktop",
+          section: "Entry Path A",
+          title: "Continues to Shared Checkout",
+          caption: "Entry Path A converges on Checkout",
+          slotKey: "path-a-to-checkout",
+        },
+        {
+          file: imgDesktopB1,
+          section: "Entry Path B",
+          title: "Path B Step 1 — Desktop",
+          badge: "DESKTOP",
+          group: "path-b-step-1",
+          slotKey: "path-b-step-1-desktop",
+        },
+        {
+          file: imgPhoneB1,
+          section: "Entry Path B",
+          title: "Path B Step 1 — Phone",
+          badge: "MOBILE",
+          group: "path-b-step-1",
+          slotKey: "path-b-step-1-phone",
+        },
+        {
+          refSlotKey: "checkout-desktop",
+          section: "Entry Path B",
+          title: "Continues to Shared Checkout",
+          caption: "Entry Path B converges on Checkout",
+          slotKey: "path-b-to-checkout",
+        },
+        {
+          file: imgCheckoutDesktop,
+          section: "Shared Checkout",
+          title: "Checkout — Desktop",
+          badge: "DESKTOP",
+          group: "checkout",
+          slotKey: "checkout-desktop",
+        },
+        {
+          file: imgCheckoutPhone,
+          section: "Shared Checkout",
+          title: "Checkout — Phone",
+          badge: "MOBILE",
+          group: "checkout",
+          slotKey: "checkout-phone",
+        },
+      ],
+    };
+    fs.writeFileSync(round1ManifestPath, JSON.stringify(round1Manifest, null, 2));
+
+    // Preview on non-existent page is read-only and reports all 9 slots as new
+    const initialPreview = runJson(["batch", "preview", "--manifest", round1ManifestPath]);
+    assert.equal(initialPreview.dryRun, true);
+    assert.equal(initialPreview.summary.new, 9);
+    assert.equal(initialPreview.summary.revised, 0);
+    assert.equal(initialPreview.summary.unchanged, 0);
+    assert.equal(initialPreview.summary.omitted, 0);
+    // Verify page was NOT created during preview
+    const pagesBefore = runJson(["page", "list"]);
+    assert.ok(!pagesBefore.pages.some((p) => p.slug === "issue-9-journeys"));
+
+    // Publish Round 1
+    runJson(["batch", "--manifest", round1ManifestPath]);
+    const r1Export = runJson(["export", "--page", "issue-9-journeys", "--format", "json"]);
+    assert.equal(r1Export.sections.length, 3);
+    assert.equal(r1Export.items.length, 9);
+
+    // Verify 3 parallel columns left-to-right with zero section overlaps
+    const [secA, secB, secCheckout] = ["Entry Path A", "Entry Path B", "Shared Checkout"].map((t) =>
+      r1Export.sections.find((s) => s.title === t)
+    );
+    assert.ok(secA.x < secB.x && secB.x < secCheckout.x, "Expected sections in 3 parallel columns");
+    assert.equal(secA.y, secB.y);
+    assert.equal(secB.y, secCheckout.y);
+
+    // Place comments on: (1) phone A1 v1, (2) intermediate step A2 (to be retired), (3) shared checkout phone
+    const phoneA1 = r1Export.items.find((i) => i.slotKey === "path-a-step-1-phone");
+    const stepA2 = r1Export.items.find((i) => i.slotKey === "path-a-step-2-desktop");
+    const checkoutPhone = r1Export.items.find((i) => i.slotKey === "checkout-phone");
+
+    const cPhoneA1 = runJson([
+      "comments",
+      "add",
+      "--page",
+      "issue-9-journeys",
+      "--item",
+      phoneA1.id,
+      "--x",
+      "50",
+      "--y",
+      "50",
+      "--body",
+      "Make phone card taller",
+    ]).comment;
+    const cStepA2 = runJson([
+      "comments",
+      "add",
+      "--page",
+      "issue-9-journeys",
+      "--item",
+      stepA2.id,
+      "--x",
+      "40",
+      "--y",
+      "40",
+      "--body",
+      "Do we even need this intermediate step?",
+    ]).comment;
+    const cCheckout = runJson([
+      "comments",
+      "add",
+      "--page",
+      "issue-9-journeys",
+      "--item",
+      checkoutPhone.id,
+      "--x",
+      "50",
+      "--y",
+      "60",
+      "--body",
+      "Checkout CTA looks great",
+    ]).comment;
+
+    // Verify Issue #9.1: comments list --json includes slotKey, sectionTitle, pairGroup, pinned vs current revision
+    const r1Comments = runJson(["comments", "list", "--page", "issue-9-journeys", "--status", "open"]);
+    const listedPhoneA1 = r1Comments.comments.find((c) => c.id === cPhoneA1.id);
+    assert.equal(listedPhoneA1.itemSlotKey, "path-a-step-1-phone");
+    assert.equal(listedPhoneA1.itemSectionTitle, "Entry Path A");
+    assert.equal(listedPhoneA1.itemPairGroup, "path-a-step-1");
+    assert.equal(listedPhoneA1.pinnedRevisionId, phoneA1.revisions[0].id);
+    assert.equal(listedPhoneA1.pinnedRevisionVersion, 1);
+    assert.equal(listedPhoneA1.currentRevisionId, phoneA1.revisions[0].id);
+    assert.equal(listedPhoneA1.currentRevisionVersion, 1);
+    assert.equal(listedPhoneA1.isOnCurrentRevision, true);
+
+    // Round 2: revise ONLY path-a-step-1-phone to 2x height, omit path-a-step-2-desktop
+    const round2WithoutArchive = {
+      ...round1Manifest,
+      items: round1Manifest.items
+        .filter((it) => it.slotKey !== "path-a-step-2-desktop")
+        .map((it) => (it.slotKey === "path-a-step-1-phone" ? { ...it, file: imgPhoneA1v2 } : it)),
+    };
+    const round2NoArchPath = path.join(tmpRoot, "round2-no-archive.json");
+    fs.writeFileSync(round2NoArchPath, JSON.stringify(round2WithoutArchive, null, 2));
+
+    // Preview Round 2: reports 0 new, 1 revised, 7 unchanged, 1 omitted with 1 open comment flagged!
+    const r2Preview = runJson(["batch", "--manifest", round2NoArchPath, "--dry-run"]);
+    assert.equal(r2Preview.dryRun, true);
+    assert.equal(r2Preview.summary.new, 0);
+    assert.equal(r2Preview.summary.revised, 1);
+    assert.equal(r2Preview.summary.unchanged, 7);
+    assert.equal(r2Preview.summary.omitted, 1);
+    assert.equal(r2Preview.summary.toArchive, 0);
+    assert.equal(r2Preview.summary.omittedWithOpenComments, 1);
+    assert.equal(r2Preview.slots.revised[0].slotKey, "path-a-step-1-phone");
+    assert.equal(r2Preview.slots.omitted[0].slotKey, "path-a-step-2-desktop");
+    assert.equal(r2Preview.slots.omitted[0].openCommentCount, 1);
+    assert.deepEqual(r2Preview.slots.omitted[0].openCommentIds, [cStepA2.id]);
+    assert.equal(r2Preview.slots.omitted[0].action, "keep");
+    assert.ok(r2Preview.warnings.some((w) => w.includes("path-a-step-2-desktop") && w.includes("1 open comment")));
+
+    // Verify partial batch without archiveSlots leaves omitted slot untouched!
+    const partialManifestPath = path.join(tmpRoot, "partial.json");
+    fs.writeFileSync(
+      partialManifestPath,
+      JSON.stringify({
+        page: "issue-9-journeys",
+        items: [
+          {
+            file: imgCheckoutDesktop,
+            section: "Shared Checkout",
+            title: "Checkout — Desktop",
+            slotKey: "checkout-desktop",
+          },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", partialManifestPath]);
+    const afterPartial = runJson(["export", "--page", "issue-9-journeys", "--format", "json"]);
+    assert.equal(afterPartial.items.length, 9, "Partial batch must leave other active slots alone by default");
+
+    // Now publish Round 2 with explicit archiveSlots retiring path-a-step-2-desktop
+    const round2WithArchive = {
+      ...round2WithoutArchive,
+      archiveSlots: [{ slotKey: "path-a-step-2-desktop", reason: "Intermediate step removed" }],
+    };
+    const round2ArchPath = path.join(tmpRoot, "round2-archive.json");
+    fs.writeFileSync(round2ArchPath, JSON.stringify(round2WithArchive, null, 2));
+
+    const r2Publish = runJson(["batch", "--manifest", round2ArchPath]);
+    assert.equal(r2Publish.archived.length, 1);
+    assert.equal(r2Publish.archived[0].slotKey, "path-a-step-2-desktop");
+    assert.equal(r2Publish.archived[0].openCommentCount, 1);
+
+    const r2Export = runJson(["export", "--page", "issue-9-journeys", "--format", "json"]);
+    // 8 active items + 1 archived item with revision history intact
+    assert.equal(r2Export.items.length, 8);
+    assert.equal(r2Export.archivedItems.length, 1);
+    assert.equal(r2Export.archivedItems[0].slotKey, "path-a-step-2-desktop");
+    assert.equal(r2Export.archivedItems[0].revisions.length, 1);
+    assert.equal(r2Export.archivedItems[0].archivedReason, "Intermediate step removed");
+
+    // Shared checkout screen appears ONCE as an image; 2 references point to it
+    const checkoutImages = r2Export.items.filter((i) => i.kind === "image" && i.slotKey === "checkout-desktop");
+    assert.equal(checkoutImages.length, 1);
+    const refs = r2Export.items.filter((i) => i.kind === "reference");
+    assert.equal(refs.length, 2);
+    for (const ref of refs) {
+      assert.equal(ref.refItemId, checkoutImages[0].id);
+      assert.equal(ref.refSlotKey, "checkout-desktop");
+      assert.equal(ref.revisions.length, 0);
+    }
+
+    // Revised phone card has 2 revisions; every unchanged image card still has 1 revision (no duplicates!)
+    const r2PhoneA1 = r2Export.items.find((i) => i.slotKey === "path-a-step-1-phone");
+    const r2DesktopA1 = r2Export.items.find((i) => i.slotKey === "path-a-step-1-desktop");
+    const r2RefA = r2Export.items.find((i) => i.slotKey === "path-a-to-checkout");
+    assert.equal(r2PhoneA1.revisions.length, 2);
+    assert.equal(r2DesktopA1.revisions.length, 1);
+    assert.equal(checkoutImages[0].revisions.length, 1);
+
+    // Pair stays together on same row, and ref card below is pushed cleanly below the 2x taller phone!
+    assert.equal(r2DesktopA1.y, r2PhoneA1.y);
+    assert.ok(r2PhoneA1.x >= r2DesktopA1.x + r2DesktopA1.width + 40);
+    assert.ok(r2RefA.y >= r2PhoneA1.y + r2PhoneA1.height + 76, "Row below must sit beneath tallest card in pair");
+
+    // Verify ZERO overlaps across all active items and all sections
+    const itemBoxes = r2Export.items.map((it) => ({
+      id: it.slotKey || it.id,
+      x: it.x,
+      y: it.y,
+      width: it.width,
+      height: it.height + (it.kind === "image" ? 76 : 24),
+    }));
+    for (let i = 0; i < itemBoxes.length; i++) {
+      for (let j = i + 1; j < itemBoxes.length; j++) {
+        assert.equal(
+          boxesOverlap(itemBoxes[i], itemBoxes[j]),
+          false,
+          `Items ${itemBoxes[i].id} and ${itemBoxes[j].id} should not overlap`
+        );
+      }
+    }
+    for (let i = 0; i < r2Export.sections.length; i++) {
+      for (let j = i + 1; j < r2Export.sections.length; j++) {
+        assert.equal(
+          boxesOverlap(r2Export.sections[i], r2Export.sections[j]),
+          false,
+          `Sections ${r2Export.sections[i].title} and ${r2Export.sections[j].title} should not overlap`
+        );
+      }
+    }
+
+    // Old comments stay anchored: v1 phone pin distinguishes pinned vs current; retired step pin still open & flagged archived!
+    const r2Comments = runJson(["comments", "list", "--page", "issue-9-journeys", "--status", "open"]);
+    assert.equal(r2Comments.comments.length, 3);
+    const afterPhonePin = r2Comments.comments.find((c) => c.id === cPhoneA1.id);
+    assert.equal(afterPhonePin.pinnedRevisionVersion, 1);
+    assert.equal(afterPhonePin.currentRevisionVersion, 2);
+    assert.equal(afterPhonePin.isOnCurrentRevision, false);
+    assert.equal(afterPhonePin.itemArchived, false);
+
+    const afterRetiredPin = r2Comments.comments.find((c) => c.id === cStepA2.id);
+    assert.equal(afterRetiredPin.itemSlotKey, "path-a-step-2-desktop");
+    assert.equal(afterRetiredPin.itemSectionTitle, "Entry Path A");
+    assert.equal(afterRetiredPin.itemArchived, true);
+    assert.ok(afterRetiredPin.cropFilePath && fs.existsSync(afterRetiredPin.cropFilePath));
+
+    const afterCheckoutPin = r2Comments.comments.find((c) => c.id === cCheckout.id);
+    assert.equal(afterCheckoutPin.isOnCurrentRevision, true);
+
+    // Re-running exact same Round 2 batch again creates ZERO duplicate revisions
+    runJson(["batch", "--manifest", round2ArchPath]);
+    const r2Repeat = runJson(["export", "--page", "issue-9-journeys", "--format", "json"]);
+    assert.equal(r2Repeat.items.find((i) => i.slotKey === "path-a-step-1-phone").revisions.length, 2);
+    assert.equal(r2Repeat.items.find((i) => i.slotKey === "path-a-step-1-desktop").revisions.length, 1);
+
+    // Offline HTML snapshot renders reference links and archived items cleanly
+    const snapRes = await fetch(`${baseUrl}/api/pages/${encodeURIComponent(r2Export.page.id)}/snapshot`);
+    assert.equal(snapRes.status, 200);
+    const snapHtml = await snapRes.text();
+    assert.ok(snapHtml.includes("Jump to checkout-desktop"));
+    assert.ok(snapHtml.includes("Archived Items (1)"));
+    assert.ok(snapHtml.includes("Path A Intermediate Step"));
+  });
+
+  it("Issue #10: preserves custom section sizes on partial revisions that fit with autoLayout: false, and flags/fits overflows", async () => {
+    const d1v1 = path.join(tmpRoot, "i10-d1-v1.png");
+    const p1v1 = path.join(tmpRoot, "i10-p1-v1.png");
+    const d2v1 = path.join(tmpRoot, "i10-d2-v1.png");
+    const p2v1 = path.join(tmpRoot, "i10-p2-v1.png");
+    const d1v2Fit = path.join(tmpRoot, "i10-d1-v2-fit.png");
+    const p1v2Fit = path.join(tmpRoot, "i10-p1-v2-fit.png");
+    const d2v2Fit = path.join(tmpRoot, "i10-d2-v2-fit.png");
+    const p2v2Fit = path.join(tmpRoot, "i10-p2-v2-fit.png");
+    const p1v3Tall = path.join(tmpRoot, "i10-p1-v3-tall.png");
+
+    fs.writeFileSync(d1v1, makeSolidPng(1280, 720, () => [200, 200, 220]));
+    fs.writeFileSync(p1v1, makeSolidPng(390, 844, () => [200, 220, 200]));
+    fs.writeFileSync(d2v1, makeSolidPng(1280, 720, () => [220, 200, 200]));
+    fs.writeFileSync(p2v1, makeSolidPng(390, 844, () => [220, 220, 190]));
+    // Revised images with identical / fitting dimensions
+    fs.writeFileSync(d1v2Fit, makeSolidPng(1280, 720, () => [180, 190, 230]));
+    fs.writeFileSync(p1v2Fit, makeSolidPng(390, 844, () => [180, 230, 190]));
+    fs.writeFileSync(d2v2Fit, makeSolidPng(1280, 720, () => [230, 180, 190]));
+    fs.writeFileSync(p2v2Fit, makeSolidPng(390, 844, () => [230, 220, 170]));
+    // Much taller phone revision that overflows custom section height
+    fs.writeFileSync(p1v3Tall, makeSolidPng(390, 2200, () => [140, 160, 240]));
+
+    const initManifestPath = path.join(tmpRoot, "i10-init.json");
+    fs.writeFileSync(
+      initManifestPath,
+      JSON.stringify({
+        page: "issue-10-custom-sections",
+        pageTitle: "Custom Sections",
+        columns: [["Column Left"], ["Column Right"]],
+        sections: [
+          { title: "Column Left", color: "#2563EB" },
+          { title: "Column Right", color: "#7C3AED" },
+        ],
+        items: [
+          { file: d1v1, section: "Column Left", title: "Left Desktop", group: "left-pair", slotKey: "left-desktop" },
+          { file: p1v1, section: "Column Left", title: "Left Phone", group: "left-pair", slotKey: "left-phone" },
+          { file: d2v1, section: "Column Right", title: "Right Desktop", group: "right-pair", slotKey: "right-desktop" },
+          { file: p2v1, section: "Column Right", title: "Right Phone", group: "right-pair", slotKey: "right-phone" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", initManifestPath]);
+
+    // Customize widths & heights on both sections (wider than default + tighter bottom margin, yet all cards fit!)
+    const beforeInit = runJson(["export", "--page", "issue-10-custom-sections", "--format", "json"]);
+    const secLeft = beforeInit.sections.find((s) => s.title === "Column Left");
+    const secRight = beforeInit.sections.find((s) => s.title === "Column Right");
+
+    const customLeft = { x: secLeft.x, y: secLeft.y, width: 1320, height: secLeft.height - 30 };
+    const customRight = { x: secLeft.x + 1440, y: secRight.y, width: 1320, height: secRight.height - 20 };
+
+    // Move right section children along with right section if x changed
+    const dxRight = customRight.x - secRight.x;
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/sections/${encodeURIComponent(secLeft.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(customLeft),
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/sections/${encodeURIComponent(secRight.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...customRight, moveChildrenBy: { dx: dxRight, dy: 0 } }),
+        })
+      ).status,
+      200
+    );
+
+    const beforeRevision = runJson(["export", "--page", "issue-10-custom-sections", "--format", "json"]);
+    const beforeBounds = new Map(
+      beforeRevision.sections.map((s) => [s.title, { x: s.x, y: s.y, width: s.width, height: s.height }])
+    );
+
+    // Run partial batch with autoLayout: false and fitting revised pairs (no geometry specified)
+    const reviseFitPath = path.join(tmpRoot, "i10-revise-fit.json");
+    fs.writeFileSync(
+      reviseFitPath,
+      JSON.stringify({
+        page: "issue-10-custom-sections",
+        autoLayout: false,
+        sections: [
+          { title: "Column Left", color: "#2563EB" },
+          { title: "Column Right", color: "#7C3AED" },
+        ],
+        items: [
+          { file: d1v2Fit, section: "Column Left", title: "Left Desktop", group: "left-pair", slotKey: "left-desktop" },
+          { file: p1v2Fit, section: "Column Left", title: "Left Phone", group: "left-pair", slotKey: "left-phone" },
+          { file: d2v2Fit, section: "Column Right", title: "Right Desktop", group: "right-pair", slotKey: "right-desktop" },
+          { file: p2v2Fit, section: "Column Right", title: "Right Phone", group: "right-pair", slotKey: "right-phone" },
+        ],
+      })
+    );
+    const fitBatchOut = runJson(["batch", "--manifest", reviseFitPath]);
+    assert.equal(fitBatchOut.sectionOverflows, undefined);
+
+    const afterFitRevision = runJson(["export", "--page", "issue-10-custom-sections", "--format", "json"]);
+    for (const sec of afterFitRevision.sections) {
+      assert.deepEqual(
+        { x: sec.x, y: sec.y, width: sec.width, height: sec.height },
+        beforeBounds.get(sec.title),
+        `Section "${sec.title}" bounds must remain identical when revisions fit with autoLayout: false`
+      );
+    }
+    assert.equal(afterFitRevision.items.find((i) => i.slotKey === "left-phone").revisions.length, 2);
+
+    // Now upload a MUCH taller revision with autoLayout: false -> preserves bounds AND flags overflow!
+    const reviseOverflowPath = path.join(tmpRoot, "i10-revise-overflow.json");
+    fs.writeFileSync(
+      reviseOverflowPath,
+      JSON.stringify({
+        page: "issue-10-custom-sections",
+        autoLayout: false,
+        sections: [{ title: "Column Left", color: "#2563EB" }],
+        items: [
+          { file: p1v3Tall, section: "Column Left", title: "Left Phone", group: "left-pair", slotKey: "left-phone" },
+        ],
+      })
+    );
+
+    // Preview predicts the overflow before publishing
+    const overflowPreview = runJson(["batch", "--manifest", reviseOverflowPath, "--dry-run"]);
+    assert.equal(overflowPreview.sectionOverflows.length, 1);
+    assert.equal(overflowPreview.sectionOverflows[0].sectionTitle, "Column Left");
+
+    const overflowPublish = runJson(["batch", "--manifest", reviseOverflowPath]);
+    assert.equal(overflowPublish.sectionOverflows.length, 1);
+    assert.equal(overflowPublish.sectionOverflows[0].sectionTitle, "Column Left");
+    assert.ok(overflowPublish.sectionOverflows[0].items.some((i) => i.slotKey === "left-phone" && i.overflowBottom > 0));
+    assert.ok(overflowPublish.warnings.some((w) => w.includes("Column Left") && w.includes("--fit-sections")));
+
+    const afterOverflowNoFit = runJson(["export", "--page", "issue-10-custom-sections", "--format", "json"]);
+    for (const sec of afterOverflowNoFit.sections) {
+      assert.deepEqual(
+        { x: sec.x, y: sec.y, width: sec.width, height: sec.height },
+        beforeBounds.get(sec.title),
+        "Section bounds must stay preserved until explicit --fit-sections is requested"
+      );
+    }
+
+    // Re-run with --fit-sections -> expands ONLY Column Left (preserving width 1320), leaves Column Right untouched!
+    const fittedOut = runJson(["batch", "--manifest", reviseOverflowPath, "--fit-sections"]);
+    assert.equal(fittedOut.sectionOverflows, undefined);
+    const afterExplicitFit = runJson(["export", "--page", "issue-10-custom-sections", "--format", "json"]);
+    const fittedLeft = afterExplicitFit.sections.find((s) => s.title === "Column Left");
+    const untouchedRight = afterExplicitFit.sections.find((s) => s.title === "Column Right");
+
+    assert.equal(fittedLeft.width, beforeBounds.get("Column Left").width, "Custom width must not shrink");
+    assert.ok(fittedLeft.height > beforeBounds.get("Column Left").height, "Overflowing height must expand");
+    assert.deepEqual(
+      { x: untouchedRight.x, y: untouchedRight.y, width: untouchedRight.width, height: untouchedRight.height },
+      beforeBounds.get("Column Right"),
+      "Non-overflowing sibling section must remain untouched"
+    );
+  });
+});

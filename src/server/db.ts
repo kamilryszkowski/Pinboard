@@ -22,7 +22,7 @@ import type {
 } from "../shared/types.js";
 import { computeDisplaySize, slugify } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
-import { ensureCommentCropFile } from "./image-crop.js";
+import { resolveCommentCrop } from "./image-crop.js";
 
 export { computeDisplaySize, slugify };
 
@@ -101,6 +101,8 @@ export class PinboardDB {
         y REAL NOT NULL DEFAULT 0,
         width REAL NOT NULL DEFAULT 900,
         height REAL NOT NULL DEFAULT 600,
+        column_index INTEGER,
+        column_order INTEGER,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -126,6 +128,12 @@ export class PinboardDB {
         current_revision_id TEXT,
         note_body TEXT,
         note_color TEXT,
+        ref_item_id TEXT,
+        ref_slot_key TEXT,
+        ref_section_id TEXT,
+        archived_at TEXT,
+        archived_by TEXT,
+        archived_reason TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -253,6 +261,34 @@ export class PinboardDB {
     const replyCols = this.db.prepare(`PRAGMA table_info(comment_replies)`).all() as Array<{ name: string }>;
     if (!replyCols.some((c) => c.name === "commit_sha")) {
       this.db.exec(`ALTER TABLE comment_replies ADD COLUMN commit_sha TEXT;`);
+    }
+
+    const sectionCols = this.db.prepare(`PRAGMA table_info(sections)`).all() as Array<{ name: string }>;
+    if (!sectionCols.some((c) => c.name === "column_index")) {
+      this.db.exec(`ALTER TABLE sections ADD COLUMN column_index INTEGER;`);
+    }
+    if (!sectionCols.some((c) => c.name === "column_order")) {
+      this.db.exec(`ALTER TABLE sections ADD COLUMN column_order INTEGER;`);
+    }
+
+    const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as Array<{ name: string }>;
+    if (!itemCols.some((c) => c.name === "ref_item_id")) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN ref_item_id TEXT;`);
+    }
+    if (!itemCols.some((c) => c.name === "ref_slot_key")) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN ref_slot_key TEXT;`);
+    }
+    if (!itemCols.some((c) => c.name === "ref_section_id")) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN ref_section_id TEXT;`);
+    }
+    if (!itemCols.some((c) => c.name === "archived_at")) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN archived_at TEXT;`);
+    }
+    if (!itemCols.some((c) => c.name === "archived_by")) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN archived_by TEXT;`);
+    }
+    if (!itemCols.some((c) => c.name === "archived_reason")) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN archived_reason TEXT;`);
     }
   }
 
@@ -571,7 +607,7 @@ export class PinboardDB {
       .prepare(
         `SELECT pg.*,
           (SELECT COUNT(*) FROM comments c WHERE c.page_id = pg.id AND c.status = 'open') AS open_comment_count,
-          (SELECT COUNT(*) FROM items i WHERE i.page_id = pg.id) AS item_count
+          (SELECT COUNT(*) FROM items i WHERE i.page_id = pg.id AND i.archived_at IS NULL) AS item_count
          FROM pages pg
          WHERE pg.project_id = ?
          ORDER BY pg.updated_at DESC, pg.created_at DESC`
@@ -762,6 +798,8 @@ export class PinboardDB {
       y: Number(row.y),
       width: Number(row.width),
       height: Number(row.height),
+      columnIndex: row.column_index != null ? Number(row.column_index) : null,
+      columnOrder: row.column_order != null ? Number(row.column_order) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -769,7 +807,7 @@ export class PinboardDB {
 
   listSections(pageId: string): Section[] {
     const rows = this.db
-      .prepare(`SELECT * FROM sections WHERE page_id = ? ORDER BY y ASC, x ASC, created_at ASC`)
+      .prepare(`SELECT * FROM sections WHERE page_id = ? ORDER BY y ASC, x ASC, created_at ASC, rowid ASC`)
       .all(pageId) as Record<string, unknown>[];
     return rows.map((r) => this.mapSection(r));
   }
@@ -791,6 +829,8 @@ export class PinboardDB {
     y?: number;
     width?: number;
     height?: number;
+    columnIndex?: number | null;
+    columnOrder?: number | null;
     actor?: string;
     actorType?: ActorType;
   }): Section {
@@ -801,7 +841,22 @@ export class PinboardDB {
       .prepare(`SELECT * FROM sections WHERE page_id = ? AND slug = ?`)
       .get(input.pageId, slug) as Record<string, unknown> | undefined;
     if (existingRow) {
-      return this.mapSection(existingRow);
+      const existing = this.mapSection(existingRow);
+      // Preserve existing geometry; only update column placement metadata if explicitly provided
+      const colIdxChanged =
+        input.columnIndex !== undefined && input.columnIndex !== (existing.columnIndex ?? null);
+      const colOrdChanged =
+        input.columnOrder !== undefined && input.columnOrder !== (existing.columnOrder ?? null);
+      if (colIdxChanged || colOrdChanged) {
+        const ts = nowIso();
+        const nextColIdx = input.columnIndex !== undefined ? input.columnIndex : (existing.columnIndex ?? null);
+        const nextColOrd = input.columnOrder !== undefined ? input.columnOrder : (existing.columnOrder ?? null);
+        this.db
+          .prepare(`UPDATE sections SET column_index = ?, column_order = ?, updated_at = ? WHERE id = ?`)
+          .run(nextColIdx, nextColOrd, ts, existing.id);
+        return this.getSection(existing.id)!;
+      }
+      return existing;
     }
 
     const existingSections = this.listSections(input.pageId);
@@ -822,8 +877,8 @@ export class PinboardDB {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO sections (id, page_id, slug, title, description, color, x, y, width, height, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sections (id, page_id, slug, title, description, color, x, y, width, height, column_index, column_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -836,6 +891,8 @@ export class PinboardDB {
         input.y ?? defaultY,
         input.width ?? 960,
         input.height ?? 560,
+        input.columnIndex ?? null,
+        input.columnOrder ?? null,
         ts,
         ts
       );
@@ -865,9 +922,12 @@ export class PinboardDB {
       y?: number;
       width?: number;
       height?: number;
+      columnIndex?: number | null;
+      columnOrder?: number | null;
       moveChildrenBy?: { dx: number; dy: number };
       actor?: string;
       actorType?: ActorType;
+      silentHistory?: boolean;
     }
   ): Section | null {
     const existing = this.getSection(sectionId);
@@ -881,32 +941,36 @@ export class PinboardDB {
     const y = patch.y !== undefined ? patch.y : existing.y;
     const width = patch.width !== undefined ? Math.max(240, patch.width) : existing.width;
     const height = patch.height !== undefined ? Math.max(180, patch.height) : existing.height;
+    const columnIndex = patch.columnIndex !== undefined ? patch.columnIndex : (existing.columnIndex ?? null);
+    const columnOrder = patch.columnOrder !== undefined ? patch.columnOrder : (existing.columnOrder ?? null);
 
     this.db
       .prepare(
-        `UPDATE sections SET title = ?, description = ?, color = ?, x = ?, y = ?, width = ?, height = ?, updated_at = ?
+        `UPDATE sections SET title = ?, description = ?, color = ?, x = ?, y = ?, width = ?, height = ?, column_index = ?, column_order = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(title, description, color, x, y, width, height, ts, existing.id);
+      .run(title, description, color, x, y, width, height, columnIndex, columnOrder, ts, existing.id);
 
     if (patch.moveChildrenBy && (patch.moveChildrenBy.dx !== 0 || patch.moveChildrenBy.dy !== 0)) {
       this.db
-        .prepare(`UPDATE items SET x = x + ?, y = y + ?, updated_at = ? WHERE section_id = ?`)
+        .prepare(`UPDATE items SET x = x + ?, y = y + ?, updated_at = ? WHERE section_id = ? AND archived_at IS NULL`)
         .run(patch.moveChildrenBy.dx, patch.moveChildrenBy.dy, ts, existing.id);
     }
 
-    const action = patch.x !== undefined || patch.y !== undefined ? "moved" : "updated";
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: existing.pageId,
-      entityType: "section",
-      entityId: existing.id,
-      action,
-      actor: patch.actor,
-      actorType: patch.actorType,
-      summary: action === "moved" ? `Moved section "${title}"` : `Updated section "${title}"`,
-      payload: { x, y, width, height, title },
-    });
+    if (!patch.silentHistory) {
+      const action = patch.x !== undefined || patch.y !== undefined ? "moved" : "updated";
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: existing.pageId,
+        entityType: "section",
+        entityId: existing.id,
+        action,
+        actor: patch.actor,
+        actorType: patch.actorType,
+        summary: action === "moved" ? `Moved section "${title}"` : `Updated section "${title}"`,
+        payload: { x, y, width, height, title },
+      });
+    }
 
     return this.getSection(existing.id);
   }
@@ -939,6 +1003,7 @@ export class PinboardDB {
       version: Number(row.version),
       assetFilename: filename,
       assetUrl: `/media/${filename}`,
+      contentHash: row.content_hash ? String(row.content_hash) : null,
       mimeType: String(row.mime_type),
       byteSize: Number(row.byte_size),
       naturalWidth: Number(row.natural_width),
@@ -950,10 +1015,11 @@ export class PinboardDB {
     };
   }
 
-  listItems(pageId: string): CanvasItem[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM items WHERE page_id = ? ORDER BY created_at ASC`)
-      .all(pageId) as Record<string, unknown>[];
+  listItems(pageId: string, opts?: { includeArchived?: boolean }): CanvasItem[] {
+    const sql = opts?.includeArchived
+      ? `SELECT * FROM items WHERE page_id = ? ORDER BY created_at ASC, rowid ASC`
+      : `SELECT * FROM items WHERE page_id = ? AND archived_at IS NULL ORDER BY created_at ASC, rowid ASC`;
+    const rows = this.db.prepare(sql).all(pageId) as Record<string, unknown>[];
     if (!rows.length) return [];
 
     const revRows = this.db
@@ -973,28 +1039,43 @@ export class PinboardDB {
       revMap.set(rev.itemId, list);
     }
 
-    return rows.map((r) => ({
-      id: String(r.id),
-      pageId: String(r.page_id),
-      sectionId: r.section_id ? String(r.section_id) : null,
-      slotKey: r.slot_key ? String(r.slot_key) : null,
-      kind: String(r.kind) as ItemKind,
-      title: String(r.title),
-      caption: r.caption ? String(r.caption) : null,
-      sourcePath: r.source_path ? String(r.source_path) : null,
-      badge: r.badge ? String(r.badge) : null,
-      pairGroup: r.pair_group ? String(r.pair_group) : null,
-      x: Number(r.x),
-      y: Number(r.y),
-      width: Number(r.width),
-      height: Number(r.height),
-      currentRevisionId: r.current_revision_id ? String(r.current_revision_id) : null,
-      noteBody: r.note_body ? String(r.note_body) : null,
-      noteColor: r.note_color ? String(r.note_color) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-      revisions: revMap.get(String(r.id)) || [],
-    }));
+    const sectionTitleById = new Map<string, string>();
+    for (const sec of this.listSections(pageId)) {
+      sectionTitleById.set(sec.id, sec.title);
+    }
+
+    return rows.map((r) => {
+      const refSectionId = r.ref_section_id ? String(r.ref_section_id) : null;
+      return {
+        id: String(r.id),
+        pageId: String(r.page_id),
+        sectionId: r.section_id ? String(r.section_id) : null,
+        slotKey: r.slot_key ? String(r.slot_key) : null,
+        kind: String(r.kind) as ItemKind,
+        title: String(r.title),
+        caption: r.caption ? String(r.caption) : null,
+        sourcePath: r.source_path ? String(r.source_path) : null,
+        badge: r.badge ? String(r.badge) : null,
+        pairGroup: r.pair_group ? String(r.pair_group) : null,
+        x: Number(r.x),
+        y: Number(r.y),
+        width: Number(r.width),
+        height: Number(r.height),
+        currentRevisionId: r.current_revision_id ? String(r.current_revision_id) : null,
+        noteBody: r.note_body ? String(r.note_body) : null,
+        noteColor: r.note_color ? String(r.note_color) : null,
+        refItemId: r.ref_item_id ? String(r.ref_item_id) : null,
+        refSlotKey: r.ref_slot_key ? String(r.ref_slot_key) : null,
+        refSectionId,
+        refSectionTitle: refSectionId ? (sectionTitleById.get(refSectionId) ?? null) : null,
+        archivedAt: r.archived_at ? String(r.archived_at) : null,
+        archivedBy: r.archived_by ? String(r.archived_by) : null,
+        archivedReason: r.archived_reason ? String(r.archived_reason) : null,
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+        revisions: revMap.get(String(r.id)) || [],
+      };
+    });
   }
 
   getItem(itemId: string): CanvasItem | null {
@@ -1002,7 +1083,7 @@ export class PinboardDB {
       | { page_id: string }
       | undefined;
     if (!row) return null;
-    return this.listItems(row.page_id).find((i) => i.id === itemId) || null;
+    return this.listItems(row.page_id, { includeArchived: true }).find((i) => i.id === itemId) || null;
   }
 
   getItemBySlot(pageId: string, slotKey: string): CanvasItem | null {
@@ -1106,12 +1187,17 @@ export class PinboardDB {
               // ignore
             }
           }
-          // Still apply any non-null metadata updates (title/caption/sourcePath/badge/sectionId)
+          // Still apply any non-null metadata updates (title/caption/sourcePath/badge/pairGroup/sectionId)
+          // and unarchive if this slot had been archived previously
+          const wasArchived = Boolean(existing.archivedAt);
           this.db
             .prepare(
               `UPDATE items
                SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
-                   badge = COALESCE(?, badge), section_id = COALESCE(?, section_id), updated_at = ?
+                   badge = COALESCE(?, badge), pair_group = COALESCE(?, pair_group),
+                   section_id = COALESCE(?, section_id),
+                   archived_at = NULL, archived_by = NULL, archived_reason = NULL,
+                   updated_at = ?
                WHERE id = ?`
             )
             .run(
@@ -1119,15 +1205,29 @@ export class PinboardDB {
               input.caption ?? null,
               input.sourcePath ?? null,
               input.badge ?? null,
+              input.pairGroup ?? null,
               input.sectionId ?? null,
               ts,
               existing.id
             );
+          if (wasArchived) {
+            this.recordHistory({
+              projectId: page.projectId,
+              pageId: page.id,
+              entityType: "item",
+              entityId: existing.id,
+              action: "unarchived",
+              actor,
+              actorType,
+              summary: `Restored archived "${input.title || existing.title}"`,
+              payload: { slotKey: existing.slotKey },
+            });
+          }
           const updatedItem = this.getItem(existing.id)!;
           const activeRev =
             updatedItem.revisions.find((r) => r.id === updatedItem.currentRevisionId) ||
             updatedItem.revisions[updatedItem.revisions.length - 1];
-          return { item: updatedItem, revision: activeRev, created: false, deduped: true };
+          return { item: updatedItem, revision: activeRev, created: false, deduped: !wasArchived };
         }
       }
 
@@ -1167,8 +1267,11 @@ export class PinboardDB {
         .prepare(
           `UPDATE items
            SET title = ?, caption = COALESCE(?, caption), source_path = COALESCE(?, source_path),
-               badge = COALESCE(?, badge), section_id = COALESCE(?, section_id),
-               width = ?, height = ?, current_revision_id = ?, updated_at = ?
+               badge = COALESCE(?, badge), pair_group = COALESCE(?, pair_group),
+               section_id = COALESCE(?, section_id),
+               width = ?, height = ?, current_revision_id = ?,
+               archived_at = NULL, archived_by = NULL, archived_reason = NULL,
+               updated_at = ?
            WHERE id = ?`
         )
         .run(
@@ -1176,6 +1279,7 @@ export class PinboardDB {
           input.caption ?? null,
           input.sourcePath ?? null,
           input.badge ?? null,
+          input.pairGroup ?? null,
           input.sectionId ?? null,
           newWidth,
           newHeight,
@@ -1321,6 +1425,8 @@ export class PinboardDB {
           title: input.title,
           noteBody: input.body,
           noteColor: input.color ?? existing.noteColor ?? "#FEF9C3",
+          sectionId: input.sectionId !== undefined ? input.sectionId : existing.sectionId,
+          archived: false,
           actor: input.actor,
           actorType: input.actorType,
         })!;
@@ -1365,6 +1471,140 @@ export class PinboardDB {
     return this.getItem(id)!;
   }
 
+  createOrUpdateReferenceItem(input: {
+    pageId: string;
+    sectionId?: string | null;
+    slotKey?: string | null;
+    title: string;
+    caption?: string | null;
+    badge?: string | null;
+    pairGroup?: string | null;
+    refItemId?: string | null;
+    refSlotKey?: string | null;
+    refSectionId?: string | null;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    actor?: string;
+    actorType?: ActorType;
+  }): { item: CanvasItem; created: boolean } {
+    const page = this.getPageById(input.pageId);
+    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    if (input.sectionId) {
+      const sec = this.getSection(input.sectionId);
+      if (!sec || sec.pageId !== input.pageId) {
+        throw new Error(`Section ${input.sectionId} does not belong to page ${input.pageId}`);
+      }
+    }
+
+    let refItemId = input.refItemId ?? null;
+    let refSlotKey = input.refSlotKey ?? null;
+    let refSectionId = input.refSectionId ?? null;
+
+    if (refSlotKey) {
+      if (input.slotKey && refSlotKey === input.slotKey) {
+        throw new Error(`Reference slot "${input.slotKey}" cannot reference itself`);
+      }
+      const target = this.getItemBySlot(input.pageId, refSlotKey);
+      if (!target) {
+        throw new Error(`Referenced slot "${refSlotKey}" does not exist on page "${page.slug}"`);
+      }
+      refItemId = target.id;
+      if (!refSectionId && target.sectionId) {
+        refSectionId = target.sectionId;
+      }
+    } else if (refItemId) {
+      const target = this.getItem(refItemId);
+      if (!target || target.pageId !== input.pageId) {
+        throw new Error(`Referenced item ${refItemId} does not belong to page ${input.pageId}`);
+      }
+      refSlotKey = target.slotKey;
+      if (!refSectionId && target.sectionId) {
+        refSectionId = target.sectionId;
+      }
+    } else if (refSectionId) {
+      const sec = this.getSection(refSectionId);
+      if (!sec || sec.pageId !== input.pageId) {
+        throw new Error(`Referenced section ${refSectionId} does not belong to page ${input.pageId}`);
+      }
+    } else {
+      throw new Error("Reference item requires refSlotKey, refItemId, or refSectionId");
+    }
+
+    const ts = nowIso();
+    const actor = input.actor || "AI";
+    const actorType: ActorType = input.actorType || "ai";
+
+    if (input.slotKey) {
+      const existing = this.getItemBySlot(input.pageId, input.slotKey);
+      if (existing) {
+        if (existing.kind !== "reference") {
+          throw new Error(`Slot "${input.slotKey}" already exists as kind "${existing.kind}"`);
+        }
+        const updated = this.updateItem(existing.id, {
+          title: input.title,
+          caption: input.caption !== undefined ? input.caption : existing.caption,
+          badge: input.badge !== undefined ? input.badge : existing.badge,
+          pairGroup: input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup,
+          sectionId: input.sectionId !== undefined ? input.sectionId : existing.sectionId,
+          refItemId,
+          refSlotKey,
+          refSectionId,
+          archived: false,
+          actor,
+          actorType,
+        })!;
+        return { item: updated, created: false };
+      }
+    }
+
+    const id = makeId("item");
+    this.db
+      .prepare(
+        `INSERT INTO items
+         (id, page_id, section_id, slot_key, kind, title, caption, badge, pair_group,
+          x, y, width, height, ref_item_id, ref_slot_key, ref_section_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'reference', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.pageId,
+        input.sectionId ?? null,
+        input.slotKey ?? null,
+        input.title.trim(),
+        input.caption ?? null,
+        input.badge ?? null,
+        input.pairGroup ?? null,
+        input.x ?? 80,
+        input.y ?? 140,
+        input.width ?? 380,
+        input.height ?? 150,
+        refItemId,
+        refSlotKey,
+        refSectionId,
+        ts,
+        ts
+      );
+
+    this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+    this.recordHistory({
+      projectId: page.projectId,
+      pageId: page.id,
+      entityType: "item",
+      entityId: id,
+      action: "created",
+      actor,
+      actorType,
+      summary: `Added reference "${input.title.trim()}"`,
+      payload: { kind: "reference", refItemId, refSlotKey, refSectionId },
+    });
+
+    return { item: this.getItem(id)!, created: true };
+  }
+
   updateItem(
     itemId: string,
     patch: {
@@ -1372,6 +1612,7 @@ export class PinboardDB {
       caption?: string | null;
       sourcePath?: string | null;
       badge?: string | null;
+      pairGroup?: string | null;
       sectionId?: string | null;
       x?: number;
       y?: number;
@@ -1380,6 +1621,11 @@ export class PinboardDB {
       currentRevisionId?: string | null;
       noteBody?: string | null;
       noteColor?: string | null;
+      refItemId?: string | null;
+      refSlotKey?: string | null;
+      refSectionId?: string | null;
+      archived?: boolean;
+      archivedReason?: string | null;
       actor?: string;
       actorType?: ActorType;
       silentHistory?: boolean;
@@ -1389,11 +1635,14 @@ export class PinboardDB {
     if (!existing) return null;
     const page = this.getPageById(existing.pageId);
     const ts = nowIso();
+    const actor = patch.actor || "You";
+    const actorType: ActorType = patch.actorType || "human";
 
     const title = patch.title !== undefined ? patch.title.trim() : existing.title;
     const caption = patch.caption !== undefined ? patch.caption : existing.caption;
     const sourcePath = patch.sourcePath !== undefined ? patch.sourcePath : existing.sourcePath;
     const badge = patch.badge !== undefined ? patch.badge : existing.badge;
+    const pairGroup = patch.pairGroup !== undefined ? patch.pairGroup : existing.pairGroup;
     const sectionId = patch.sectionId !== undefined ? patch.sectionId : existing.sectionId;
     if (sectionId && sectionId !== existing.sectionId) {
       const sec = this.getSection(sectionId);
@@ -1424,13 +1673,39 @@ export class PinboardDB {
     }
     const noteBody = patch.noteBody !== undefined ? patch.noteBody : existing.noteBody;
     const noteColor = patch.noteColor !== undefined ? patch.noteColor : existing.noteColor;
+    const refItemId = patch.refItemId !== undefined ? patch.refItemId : (existing.refItemId ?? null);
+    const refSlotKey = patch.refSlotKey !== undefined ? patch.refSlotKey : (existing.refSlotKey ?? null);
+    const refSectionId =
+      patch.refSectionId !== undefined ? patch.refSectionId : (existing.refSectionId ?? null);
+
+    let archivedAt = existing.archivedAt ?? null;
+    let archivedBy = existing.archivedBy ?? null;
+    let archivedReason = existing.archivedReason ?? null;
+    let archiveAction: "archived" | "unarchived" | null = null;
+
+    if (patch.archived === true && !existing.archivedAt) {
+      archivedAt = ts;
+      archivedBy = actor;
+      archivedReason = patch.archivedReason ?? null;
+      archiveAction = "archived";
+    } else if (patch.archived === true && existing.archivedAt && patch.archivedReason !== undefined) {
+      archivedReason = patch.archivedReason;
+    } else if (patch.archived === false && existing.archivedAt) {
+      archivedAt = null;
+      archivedBy = null;
+      archivedReason = null;
+      archiveAction = "unarchived";
+    }
 
     this.db
       .prepare(
         `UPDATE items
-         SET title = ?, caption = ?, source_path = ?, badge = ?, section_id = ?,
+         SET title = ?, caption = ?, source_path = ?, badge = ?, pair_group = ?, section_id = ?,
              x = ?, y = ?, width = ?, height = ?, current_revision_id = ?,
-             note_body = ?, note_color = ?, updated_at = ?
+             note_body = ?, note_color = ?,
+             ref_item_id = ?, ref_slot_key = ?, ref_section_id = ?,
+             archived_at = ?, archived_by = ?, archived_reason = ?,
+             updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -1438,6 +1713,7 @@ export class PinboardDB {
         caption,
         sourcePath,
         badge,
+        pairGroup,
         sectionId,
         x,
         y,
@@ -1446,25 +1722,43 @@ export class PinboardDB {
         currentRevisionId,
         noteBody,
         noteColor,
+        refItemId,
+        refSlotKey,
+        refSectionId,
+        archivedAt,
+        archivedBy,
+        archivedReason,
         ts,
         existing.id
       );
 
     if (!patch.silentHistory) {
       const movedOnly =
+        !archiveAction &&
         (patch.x !== undefined || patch.y !== undefined) &&
         patch.title === undefined &&
         patch.noteBody === undefined;
+      const action = archiveAction ?? (movedOnly ? "moved" : "updated");
+      const summary =
+        archiveAction === "archived"
+          ? `Archived "${title}"${archivedReason ? ` (${archivedReason})` : ""}`
+          : archiveAction === "unarchived"
+            ? `Unarchived "${title}"`
+            : movedOnly
+              ? `Moved "${title}"`
+              : `Updated "${title}"`;
       this.recordHistory({
         projectId: page?.projectId ?? null,
         pageId: existing.pageId,
         entityType: "item",
         entityId: existing.id,
-        action: movedOnly ? "moved" : "updated",
-        actor: patch.actor,
-        actorType: patch.actorType,
-        summary: movedOnly ? `Moved "${title}"` : `Updated "${title}"`,
-        payload: { x, y, width, height },
+        action,
+        actor,
+        actorType,
+        summary,
+        payload: archiveAction
+          ? { slotKey: existing.slotKey, archivedReason }
+          : { x, y, width, height },
       });
     }
 
@@ -1528,8 +1822,10 @@ export class PinboardDB {
     opts?: { status?: CommentStatus | "all"; itemId?: string; includeCrops?: boolean }
   ): CommentThread[] {
     const status = opts?.status || "all";
-    const items = this.listItems(pageId);
+    const items = this.listItems(pageId, { includeArchived: true });
     const itemMap = new Map<string, CanvasItem>(items.map((i) => [i.id, i]));
+    const sections = this.listSections(pageId);
+    const sectionMap = new Map<string, Section>(sections.map((s) => [s.id, s]));
 
     let sql = `SELECT * FROM comments WHERE page_id = ?`;
     const params: (string | number)[] = [pageId];
@@ -1592,11 +1888,14 @@ export class PinboardDB {
     return rows.map((r) => {
       const itemId = r.item_id ? String(r.item_id) : null;
       const item = itemId ? itemMap.get(itemId) : undefined;
+      const section = item?.sectionId ? sectionMap.get(item.sectionId) : undefined;
       const revId = r.revision_id ? String(r.revision_id) : null;
-      const rev =
-        item?.revisions.find((rv) => rv.id === revId) ||
+      const currentRev =
         item?.revisions.find((rv) => rv.id === item.currentRevisionId) ||
         item?.revisions[item.revisions.length - 1];
+      const rev =
+        (revId ? item?.revisions.find((rv) => rv.id === revId) : undefined) ||
+        currentRev;
 
       const x = Number(r.x);
       const y = Number(r.y);
@@ -1609,7 +1908,7 @@ export class PinboardDB {
 
       const crop =
         opts?.includeCrops && rev
-          ? ensureCommentCropFile({
+          ? resolveCommentCrop({
               assetsDir: this.config.assetsDir,
               cropsDir: this.config.cropsDir,
               assetFilename: rev.assetFilename,
@@ -1623,11 +1922,21 @@ export class PinboardDB {
             })
           : null;
 
+      const pinnedRevisionId = rev?.id ?? revId;
+      const currentRevisionId = currentRev?.id ?? item?.currentRevisionId ?? null;
+
       return {
         id: String(r.id),
         pageId: String(r.page_id),
         itemId,
         revisionId: revId,
+        pinnedRevisionId,
+        pinnedRevisionVersion: rev?.version ?? null,
+        pinnedRevisionMimeType: rev?.mimeType ?? null,
+        currentRevisionId,
+        currentRevisionVersion: currentRev?.version ?? null,
+        isOnCurrentRevision:
+          item && pinnedRevisionId && currentRevisionId ? pinnedRevisionId === currentRevisionId : null,
         number: Number(r.number),
         x,
         y,
@@ -1641,11 +1950,17 @@ export class PinboardDB {
           ? {
               cropFilePath: crop?.cropFilePath ?? null,
               cropBounds: crop?.cropBounds ?? null,
+              cropUnavailableReason: crop?.cropUnavailableReason ?? null,
             }
           : {}),
         itemTitle: item?.title ?? null,
+        itemSlotKey: item?.slotKey ?? null,
+        itemPairGroup: item?.pairGroup ?? null,
+        itemSectionId: item?.sectionId ?? null,
+        itemSectionTitle: section?.title ?? null,
         itemSourcePath: item?.sourcePath ?? null,
         itemBadge: item?.badge ?? null,
+        itemArchived: Boolean(item?.archivedAt),
         author: String(r.author),
         authorType: String(r.author_type) as ActorType,
         body: String(r.body),
@@ -2477,6 +2792,9 @@ export class PinboardDB {
     }
 
     const children = allPages.filter((p) => p.parentId === page.id);
+    const allItems = this.listItems(page.id, { includeArchived: true });
+    const items = allItems.filter((i) => !i.archivedAt);
+    const archivedItems = allItems.filter((i) => Boolean(i.archivedAt));
 
     return {
       project,
@@ -2484,7 +2802,8 @@ export class PinboardDB {
       ancestors,
       children,
       sections: this.listSections(page.id),
-      items: this.listItems(page.id),
+      items,
+      archivedItems,
       comments: this.listComments(page.id),
       rounds: this.listRounds(page.id),
       watchers: [],

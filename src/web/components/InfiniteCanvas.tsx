@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import {
+  ArrowUpRight,
   ChevronDown,
   Loader2,
   Maximize2,
@@ -1187,6 +1188,105 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
             const g = displayLayout.items.get(item.id);
             const baseX = g?.x ?? item.x;
             const baseY = g?.y ?? item.y;
+
+            if (item.kind === "reference") {
+              const targetItem =
+                (item.refItemId ? itemMap.get(item.refItemId) : undefined) ||
+                (item.refSlotKey ? items.find((candidate) => candidate.slotKey === item.refSlotKey) : undefined);
+              const targetSection = item.refSectionId
+                ? sections.find((sec) => sec.id === item.refSectionId)
+                : undefined;
+              const targetLabel = targetItem
+                ? targetItem.title
+                : item.refSectionTitle || targetSection?.title || item.refSlotKey || "Shared destination";
+              const canJump = Boolean(targetItem || targetSection);
+              const jumpToTarget = () => {
+                if (targetItem) {
+                  focusItem(targetItem);
+                } else if (targetSection) {
+                  const secItemIds = items
+                    .filter((it) => it.sectionId === targetSection.id)
+                    .map((it) => it.id);
+                  if (secItemIds.length > 0) {
+                    focusItems(secItemIds);
+                  } else {
+                    const el = stageRef.current;
+                    const w = el?.clientWidth || stageSize.w;
+                    const h = el?.clientHeight || stageSize.h;
+                    const sg = displayLayout.sections.get(targetSection.id);
+                    const sx = sg?.x ?? targetSection.x;
+                    const sy = sg?.y ?? targetSection.y;
+                    const sw = sg?.width ?? targetSection.width;
+                    const sh = sg?.height ?? targetSection.height;
+                    const zoom = clamp(Math.min((w - 160) / Math.max(1, sw), (h - 160) / Math.max(1, sh), 1.1), 0.25, 1.5);
+                    setCam({
+                      zoom,
+                      x: (w - sw * zoom) / 2 - sx * zoom,
+                      y: (h - sh * zoom) / 2 - sy * zoom,
+                    });
+                  }
+                }
+              };
+              return (
+                <div
+                  key={item.id}
+                  className={`ref-card ${selectedItemId === item.id ? "selected" : ""}`}
+                  style={{
+                    left: baseX + dx,
+                    top: baseY + dy,
+                    width: item.width,
+                    minHeight: item.height,
+                  }}
+                  onPointerDown={(e) => startItemDrag(e, item)}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelectedItemId(item.id);
+                    setContextMenu({
+                      kind: "note",
+                      screenX: e.clientX,
+                      screenY: e.clientY,
+                      item,
+                    });
+                  }}
+                >
+                  <div className="ref-header">
+                    <span className="ref-eyebrow">
+                      <ArrowUpRight size={13} />
+                      {item.badge || "Shared destination"}
+                    </span>
+                    <button
+                      className="mini-icon-btn"
+                      title="Delete reference"
+                      aria-label={`Delete reference ${item.title}`}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteItem(item.id);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                  <div className="ref-title">{item.title}</div>
+                  {item.caption && <div className="ref-caption">{item.caption}</div>}
+                  <button
+                    type="button"
+                    className="ref-jump-btn"
+                    disabled={!canJump}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      jumpToTarget();
+                    }}
+                  >
+                    <span>Jump to {targetLabel}</span>
+                    <ArrowUpRight size={13} />
+                  </button>
+                </div>
+              );
+            }
 
             if (item.kind === "note") {
               const isDefaultYellow = !item.noteColor || item.noteColor.toUpperCase() === "#FEF9C3";
