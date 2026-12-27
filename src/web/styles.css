@@ -1195,7 +1195,7 @@ select {
   padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: var(--subtle);
+  background: var(--surface-subtle);
   color: var(--ink);
   font-size: 12px;
   font-weight: 600;

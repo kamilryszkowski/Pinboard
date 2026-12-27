@@ -22,7 +22,7 @@ import type {
 } from "../shared/types.js";
 import { computeDisplaySize, slugify } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
-import { resolveCommentCrop } from "./image-crop.js";
+import { type DecodedJpegFrame, resolveCommentCrop } from "./image-crop.js";
 
 export { computeDisplaySize, slugify };
 
@@ -1156,6 +1156,16 @@ export class PinboardDB {
     }
 
     if (existing) {
+      if (existing.kind !== "image") {
+        try {
+          fs.unlinkSync(path.join(this.config.assetsDir, input.assetFilename));
+        } catch {
+          // ignore
+        }
+        throw new Error(
+          `Slot "${existing.slotKey || existing.id}" already exists as kind "${existing.kind}" and cannot be updated as an image`
+        );
+      }
       if (input.seedIfEmpty) {
         // Slot already exists — skip re-seeding the initial "Before" revision (idempotent before/after upload)
         try {
@@ -1421,6 +1431,11 @@ export class PinboardDB {
     if (input.slotKey) {
       const existing = this.getItemBySlot(input.pageId, input.slotKey);
       if (existing) {
+        if (existing.kind !== "note") {
+          throw new Error(
+            `Slot "${input.slotKey}" already exists as kind "${existing.kind}" and cannot be updated as a note`
+          );
+        }
         return this.updateItem(existing.id, {
           title: input.title,
           noteBody: input.body,
@@ -1471,6 +1486,85 @@ export class PinboardDB {
     return this.getItem(id)!;
   }
 
+  private assertValidReferenceTarget(
+    pageId: string,
+    selfItemId: string | null,
+    selfSlotKey: string | null,
+    refItemId: string | null,
+    refSlotKey: string | null,
+    refSectionId: string | null
+  ): { refItemId: string | null; refSlotKey: string | null; refSectionId: string | null } {
+    let resolvedItemId = refItemId;
+    let resolvedSlotKey = refSlotKey;
+    let resolvedSectionId = refSectionId;
+
+    if (resolvedSlotKey) {
+      if (selfSlotKey && resolvedSlotKey === selfSlotKey) {
+        throw new Error(`Reference slot "${selfSlotKey}" cannot reference itself`);
+      }
+      const target = this.getItemBySlot(pageId, resolvedSlotKey);
+      if (!target) {
+        throw new Error(`Referenced slot "${resolvedSlotKey}" does not exist on this page`);
+      }
+      if (target.archivedAt) {
+        throw new Error(`Referenced slot "${resolvedSlotKey}" is archived and cannot be targeted`);
+      }
+      if (selfItemId && target.id === selfItemId) {
+        throw new Error("Reference item cannot reference itself");
+      }
+      resolvedItemId = target.id;
+      if (!resolvedSectionId && target.sectionId) {
+        resolvedSectionId = target.sectionId;
+      }
+    } else if (resolvedItemId) {
+      if (selfItemId && resolvedItemId === selfItemId) {
+        throw new Error("Reference item cannot reference itself");
+      }
+      const target = this.getItem(resolvedItemId);
+      if (!target || target.pageId !== pageId) {
+        throw new Error(`Referenced item ${resolvedItemId} does not belong to page ${pageId}`);
+      }
+      if (target.archivedAt) {
+        throw new Error(`Referenced item "${target.title}" is archived and cannot be targeted`);
+      }
+      resolvedSlotKey = target.slotKey;
+      if (!resolvedSectionId && target.sectionId) {
+        resolvedSectionId = target.sectionId;
+      }
+    } else if (resolvedSectionId) {
+      const sec = this.getSection(resolvedSectionId);
+      if (!sec || sec.pageId !== pageId) {
+        throw new Error(`Referenced section ${resolvedSectionId} does not belong to page ${pageId}`);
+      }
+    } else {
+      throw new Error("Reference item requires refSlotKey, refItemId, or refSectionId");
+    }
+
+    // Detect reference cycles (e.g., A -> B -> A)
+    if (resolvedItemId) {
+      const allItems = this.listItems(pageId, { includeArchived: true });
+      const byId = new Map(allItems.map((it) => [it.id, it]));
+      const visited = new Set<string>();
+      if (selfItemId) visited.add(selfItemId);
+      let curId: string | null = resolvedItemId;
+      while (curId) {
+        if (visited.has(curId)) {
+          throw new Error("Circular reference detected between items");
+        }
+        visited.add(curId);
+        const cur = byId.get(curId);
+        if (cur?.kind !== "reference") break;
+        curId = cur.refItemId ?? null;
+      }
+    }
+
+    return {
+      refItemId: resolvedItemId,
+      refSlotKey: resolvedSlotKey,
+      refSectionId: resolvedSectionId,
+    };
+  }
+
   createOrUpdateReferenceItem(input: {
     pageId: string;
     sectionId?: string | null;
@@ -1498,65 +1592,40 @@ export class PinboardDB {
       }
     }
 
-    let refItemId = input.refItemId ?? null;
-    let refSlotKey = input.refSlotKey ?? null;
-    let refSectionId = input.refSectionId ?? null;
-
-    if (refSlotKey) {
-      if (input.slotKey && refSlotKey === input.slotKey) {
-        throw new Error(`Reference slot "${input.slotKey}" cannot reference itself`);
-      }
-      const target = this.getItemBySlot(input.pageId, refSlotKey);
-      if (!target) {
-        throw new Error(`Referenced slot "${refSlotKey}" does not exist on page "${page.slug}"`);
-      }
-      refItemId = target.id;
-      if (!refSectionId && target.sectionId) {
-        refSectionId = target.sectionId;
-      }
-    } else if (refItemId) {
-      const target = this.getItem(refItemId);
-      if (!target || target.pageId !== input.pageId) {
-        throw new Error(`Referenced item ${refItemId} does not belong to page ${input.pageId}`);
-      }
-      refSlotKey = target.slotKey;
-      if (!refSectionId && target.sectionId) {
-        refSectionId = target.sectionId;
-      }
-    } else if (refSectionId) {
-      const sec = this.getSection(refSectionId);
-      if (!sec || sec.pageId !== input.pageId) {
-        throw new Error(`Referenced section ${refSectionId} does not belong to page ${input.pageId}`);
-      }
-    } else {
-      throw new Error("Reference item requires refSlotKey, refItemId, or refSectionId");
+    const existing = input.slotKey ? this.getItemBySlot(input.pageId, input.slotKey) : null;
+    if (existing && existing.kind !== "reference") {
+      throw new Error(`Slot "${input.slotKey}" already exists as kind "${existing.kind}"`);
     }
+
+    const resolvedRef = this.assertValidReferenceTarget(
+      input.pageId,
+      existing?.id ?? null,
+      input.slotKey ?? null,
+      input.refItemId ?? null,
+      input.refSlotKey ?? null,
+      input.refSectionId ?? null
+    );
+    const { refItemId, refSlotKey, refSectionId } = resolvedRef;
 
     const ts = nowIso();
     const actor = input.actor || "AI";
     const actorType: ActorType = input.actorType || "ai";
 
-    if (input.slotKey) {
-      const existing = this.getItemBySlot(input.pageId, input.slotKey);
-      if (existing) {
-        if (existing.kind !== "reference") {
-          throw new Error(`Slot "${input.slotKey}" already exists as kind "${existing.kind}"`);
-        }
-        const updated = this.updateItem(existing.id, {
-          title: input.title,
-          caption: input.caption !== undefined ? input.caption : existing.caption,
-          badge: input.badge !== undefined ? input.badge : existing.badge,
-          pairGroup: input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup,
-          sectionId: input.sectionId !== undefined ? input.sectionId : existing.sectionId,
-          refItemId,
-          refSlotKey,
-          refSectionId,
-          archived: false,
-          actor,
-          actorType,
-        })!;
-        return { item: updated, created: false };
-      }
+    if (existing) {
+      const updated = this.updateItem(existing.id, {
+        title: input.title,
+        caption: input.caption !== undefined ? input.caption : existing.caption,
+        badge: input.badge !== undefined ? input.badge : existing.badge,
+        pairGroup: input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup,
+        sectionId: input.sectionId !== undefined ? input.sectionId : existing.sectionId,
+        refItemId,
+        refSlotKey,
+        refSectionId,
+        archived: false,
+        actor,
+        actorType,
+      })!;
+      return { item: updated, created: false };
     }
 
     const id = makeId("item");
@@ -1626,6 +1695,7 @@ export class PinboardDB {
       refSectionId?: string | null;
       archived?: boolean;
       archivedReason?: string | null;
+      expectedPageId?: string;
       actor?: string;
       actorType?: ActorType;
       silentHistory?: boolean;
@@ -1633,6 +1703,9 @@ export class PinboardDB {
   ): CanvasItem | null {
     const existing = this.getItem(itemId);
     if (!existing) return null;
+    if (patch.expectedPageId && existing.pageId !== patch.expectedPageId) {
+      throw new Error(`Item ${existing.id} does not belong to page ${patch.expectedPageId}`);
+    }
     const page = this.getPageById(existing.pageId);
     const ts = nowIso();
     const actor = patch.actor || "You";
@@ -1673,10 +1746,29 @@ export class PinboardDB {
     }
     const noteBody = patch.noteBody !== undefined ? patch.noteBody : existing.noteBody;
     const noteColor = patch.noteColor !== undefined ? patch.noteColor : existing.noteColor;
-    const refItemId = patch.refItemId !== undefined ? patch.refItemId : (existing.refItemId ?? null);
-    const refSlotKey = patch.refSlotKey !== undefined ? patch.refSlotKey : (existing.refSlotKey ?? null);
-    const refSectionId =
+    let refItemId = patch.refItemId !== undefined ? patch.refItemId : (existing.refItemId ?? null);
+    let refSlotKey = patch.refSlotKey !== undefined ? patch.refSlotKey : (existing.refSlotKey ?? null);
+    let refSectionId =
       patch.refSectionId !== undefined ? patch.refSectionId : (existing.refSectionId ?? null);
+
+    const refChanged =
+      patch.refItemId !== undefined || patch.refSlotKey !== undefined || patch.refSectionId !== undefined;
+    if (refChanged) {
+      if (existing.kind !== "reference") {
+        throw new Error(`Cannot set reference target on item of kind "${existing.kind}"`);
+      }
+      const validatedRef = this.assertValidReferenceTarget(
+        existing.pageId,
+        existing.id,
+        existing.slotKey,
+        patch.refSlotKey !== undefined && patch.refItemId === undefined ? null : refItemId,
+        refSlotKey,
+        refSectionId
+      );
+      refItemId = validatedRef.refItemId;
+      refSlotKey = validatedRef.refSlotKey;
+      refSectionId = validatedRef.refSectionId;
+    }
 
     let archivedAt = existing.archivedAt ?? null;
     let archivedBy = existing.archivedBy ?? null;
@@ -1885,6 +1977,8 @@ export class PinboardDB {
       replyMap.set(rep.commentId, list);
     }
 
+    const decodedJpegCache = new Map<string, DecodedJpegFrame | null>();
+
     return rows.map((r) => {
       const itemId = r.item_id ? String(r.item_id) : null;
       const item = itemId ? itemMap.get(itemId) : undefined;
@@ -1919,6 +2013,7 @@ export class PinboardDB {
               y,
               width,
               height,
+              decodedJpegCache,
             })
           : null;
 

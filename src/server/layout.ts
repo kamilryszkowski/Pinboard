@@ -119,20 +119,20 @@ export function checkSectionOverflow(db: PinboardDB, sectionId: string): Section
     maxX = Math.max(maxX, itemRight);
     maxY = Math.max(maxY, itemBottom);
 
-    const overflowLeft = Math.max(0, Math.round(section.x - item.x));
-    const overflowTop = Math.max(0, Math.round(section.y - item.y));
-    const overflowRight = Math.max(0, Math.round(itemRight - secRight));
-    const overflowBottom = Math.max(0, Math.round(itemBottom - secBottom));
+    const rawLeft = section.x - item.x;
+    const rawTop = section.y - item.y;
+    const rawRight = itemRight - secRight;
+    const rawBottom = itemBottom - secBottom;
 
-    if (overflowLeft > 0 || overflowTop > 0 || overflowRight > 0 || overflowBottom > 0) {
+    if (rawLeft > 0 || rawTop > 0 || rawRight > 0 || rawBottom > 0) {
       overflowing.push({
         itemId: item.id,
         slotKey: item.slotKey,
         title: item.title,
-        overflowLeft,
-        overflowTop,
-        overflowRight,
-        overflowBottom,
+        overflowLeft: rawLeft > 0 ? Math.ceil(rawLeft) : 0,
+        overflowTop: rawTop > 0 ? Math.ceil(rawTop) : 0,
+        overflowRight: rawRight > 0 ? Math.ceil(rawRight) : 0,
+        overflowBottom: rawBottom > 0 ? Math.ceil(rawBottom) : 0,
       });
     }
   }
@@ -272,15 +272,16 @@ export function autoLayoutPage(
   }
 
   const orderItems = (list: CanvasItem[]): CanvasItem[] => {
-    if (itemOrderMap.size === 0) return list;
-    return [...list].sort((a, b) => {
-      const ia = itemOrderMap.get(a.id);
-      const ib = itemOrderMap.get(b.id);
-      if (ia !== undefined && ib !== undefined) return ia - ib;
-      if (ia !== undefined) return -1;
-      if (ib !== undefined) return 1;
-      return 0;
-    });
+    if (itemOrderMap.size === 0 || list.length === 0) return list;
+    // Apply manifest ordering ONLY when all active items in this container are included
+    // (full container publish). On partial revisions, preserve existing visual/pair ordering
+    // so revising a single card (e.g. a phone in a desktop+phone pair) never jumps ahead of
+    // earlier steps or reverses its pair!
+    const coversContainer = list.every((it) => itemOrderMap.has(it.id));
+    if (coversContainer) {
+      return [...list].sort((a, b) => (itemOrderMap.get(a.id) ?? 0) - (itemOrderMap.get(b.id) ?? 0));
+    }
+    return list;
   };
 
   let cursorY = 80;
@@ -464,6 +465,38 @@ function planItemRows(items: CanvasItem[]): PlannedRows {
     maxWidth,
     totalHeight: Math.max(0, relY - GAP_Y),
   };
+}
+
+export function findCollisionFreePlacement(
+  db: PinboardDB,
+  item: CanvasItem
+): { x: number; y: number; repositioned: boolean } {
+  const siblings = db
+    .listItems(item.pageId)
+    .filter((other) => other.id !== item.id && (other.sectionId ?? null) === (item.sectionId ?? null));
+  const itemChrome = getCardChromeHeight(item);
+  const overlapsAny = siblings.some((other) => {
+    const otherChrome = getCardChromeHeight(other);
+    return (
+      item.x < other.x + other.width &&
+      item.x + item.width > other.x &&
+      item.y < other.y + other.height + otherChrome &&
+      item.y + item.height + itemChrome > other.y
+    );
+  });
+  if (!overlapsAny) {
+    return { x: item.x, y: item.y, repositioned: false };
+  }
+  const next = computeNextPlacement(
+    db,
+    item.pageId,
+    item.sectionId,
+    item.width,
+    item.height,
+    "column",
+    item.pairGroup
+  );
+  return { x: next.x, y: next.y, repositioned: true };
 }
 
 function applyPlannedItems(

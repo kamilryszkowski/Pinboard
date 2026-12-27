@@ -543,6 +543,15 @@ describe("Shared utilities & image metadata unit tests", () => {
     // Section s1 expanded to contain both cards, and s2 pushed below s1 with >= 48px gap
     assert.ok(gs1.width >= g2.x + g2.width - gs1.x);
     assert.ok(gs2.y >= gs1.y + gs1.height + 48);
+
+    // Ordinary viewing mode (compareMode = false): custom section width & height are preserved when cards fit
+    const tallSections = [{ ...sections[0], width: 1262, height: 1400 }];
+    const ordinary = computeDisplayLayout(items, tallSections, (it) =>
+      resolveItemRevisions(it, false, {}, {})
+    );
+    const gsOrdinary = ordinary.sections.get("s1");
+    assert.equal(gsOrdinary.width, 1262);
+    assert.equal(gsOrdinary.height, 1400);
   });
 
   it("parseArgs & getActor handle boolean flags, repeated flags, short flags, and missing values", () => {
@@ -562,6 +571,14 @@ describe("Shared utilities & image metadata unit tests", () => {
     assert.equal(getBool(parsed.flags, "json"), true);
     assert.equal(getStr(parsed.flags, "project"), "acme");
     assert.deepEqual(getStrList(parsed.flags, "attach"), ["one.png", "two.png"]);
+
+    // Repeated boolean flags stay idempotent; conflicting or invalid boolean values throw
+    const repeatedDryRun = parseArgs(["batch", "--dry-run", "--dry-run", "--json"]);
+    assert.equal(getBool(repeatedDryRun.flags, "dry-run"), true);
+    const explicitFalse = parseArgs(["batch", "--dry-run=false"]);
+    assert.equal(getBool(explicitFalse.flags, "dry-run"), false);
+    assert.throws(() => parseArgs(["batch", "--dry-run=true", "--dry-run=false"]));
+    assert.throws(() => parseArgs(["batch", "--dry-run=maybe"]));
 
     assert.throws(() => parseArgs(["upload", "--page"]));
     assert.throws(() => parseArgs(["upload", "--page", "--json"]));
@@ -846,6 +863,203 @@ describe("Shared utilities & image metadata unit tests", () => {
       assert.equal(missingRes.cropFilePath, null);
       assert.deepEqual(missingRes.cropBounds, { x: 0, y: 0, width: 480, height: 480 });
       assert.ok(missingRes.cropUnavailableReason?.includes("not found"));
+
+      // Truncated JPEG (missing EOI / truncated entropy data) must be rejected, not cropped silently
+      const truncatedJpg = jpg.subarray(0, jpg.length - 12);
+      assert.equal(cropJpegBuffer(truncatedJpg, { x: 0, y: 0, width: 32, height: 32 }), null);
+
+      // Progressive (SOF2) JPEG: valid multi-scan (DC scan + AC scan + EOI) decodes accurately,
+      // while truncated progressive (DC scan only, missing EOI) is rejected cleanly!
+      const makeProgressiveJpeg = (width, height, color) => {
+        const seg = (marker, payload) => {
+          const out = Buffer.alloc(4 + payload.length);
+          out[0] = 0xff;
+          out[1] = marker;
+          out.writeUInt16BE(payload.length + 2, 2);
+          payload.copy(out, 4);
+          return out;
+        };
+        const dqt = Buffer.alloc(65, 1);
+        dqt[0] = 0;
+        const sof2 = Buffer.alloc(15);
+        sof2[0] = 8;
+        sof2.writeUInt16BE(height, 1);
+        sof2.writeUInt16BE(width, 3);
+        sof2[5] = 3;
+        for (let c = 0; c < 3; c++) {
+          sof2[6 + c * 3] = c + 1;
+          sof2[7 + c * 3] = 0x11;
+          sof2[8 + c * 3] = 0;
+        }
+        const dcCounts = Buffer.alloc(16, 0);
+        dcCounts[3] = 12;
+        const dhtDc = Buffer.concat([Buffer.from([0x00]), dcCounts, Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])]);
+        const acCounts = Buffer.alloc(16, 0);
+        acCounts[0] = 1;
+        const dhtAc = Buffer.concat([Buffer.from([0x10]), acCounts, Buffer.from([0x00])]);
+        // Scan 1: interleaved DC (Ss=0, Se=0, Ah=0, Al=0)
+        const sosDc = Buffer.from([3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 0, 0]);
+        const dcBytes = [];
+        let bitBuf = 0;
+        let bitCnt = 0;
+        const pushBits = (arr, val, len) => {
+          for (let i = len - 1; i >= 0; i--) {
+            bitBuf = (bitBuf << 1) | ((val >>> i) & 1);
+            bitCnt++;
+            if (bitCnt === 8) {
+              arr.push(bitBuf);
+              if (bitBuf === 0xff) arr.push(0x00);
+              bitBuf = 0;
+              bitCnt = 0;
+            }
+          }
+        };
+        const flushBits = (arr) => {
+          if (bitCnt > 0) {
+            bitBuf = (bitBuf << (8 - bitCnt)) | ((1 << (8 - bitCnt)) - 1);
+            arr.push(bitBuf);
+            if (bitBuf === 0xff) arr.push(0x00);
+            bitBuf = 0;
+            bitCnt = 0;
+          }
+        };
+        const encodeDiff = (arr, diff) => {
+          if (diff === 0) {
+            pushBits(arr, 0, 4);
+            return;
+          }
+          const abs = Math.abs(diff);
+          let cat = 0;
+          let tmp = abs;
+          while (tmp > 0) {
+            cat++;
+            tmp >>= 1;
+          }
+          pushBits(arr, cat, 4);
+          pushBits(arr, diff > 0 ? diff : diff + ((1 << cat) - 1), cat);
+        };
+        const [r, g, b] = color;
+        const Y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        const Cb = Math.round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b);
+        const Cr = Math.round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b);
+        const comps = [Y, Cb, Cr];
+        const pred = [0, 0, 0];
+        const blocks = Math.ceil(width / 8) * Math.ceil(height / 8);
+        for (let i = 0; i < blocks; i++) {
+          for (let c = 0; c < 3; c++) {
+            const dc = (comps[c] - 128) * 8;
+            encodeDiff(dcBytes, dc - pred[c]);
+            pred[c] = dc;
+          }
+        }
+        flushBits(dcBytes);
+
+        // Scans 2-4: per-component AC (Ss=1, Se=63, Ah=0, Al=0) with EOB per block
+        const acScans = [];
+        for (let c = 1; c <= 3; c++) {
+          const sosAc = Buffer.from([1, c, 0x00, 1, 63, 0]);
+          const acBytes = [];
+          for (let i = 0; i < blocks; i++) pushBits(acBytes, 0, 1);
+          flushBits(acBytes);
+          acScans.push(seg(0xda, sosAc), Buffer.from(acBytes));
+        }
+
+        const headerAndDc = Buffer.concat([
+          Buffer.from([0xff, 0xd8]),
+          seg(0xdb, dqt),
+          seg(0xc2, sof2),
+          seg(0xc4, dhtDc),
+          seg(0xc4, dhtAc),
+          seg(0xda, sosDc),
+          Buffer.from(dcBytes),
+        ]);
+        const full = Buffer.concat([headerAndDc, ...acScans, Buffer.from([0xff, 0xd9])]);
+        return { full, truncated: headerAndDc };
+      };
+
+      const prog = makeProgressiveJpeg(32, 32, [45, 190, 90]);
+      assert.equal(
+        cropJpegBuffer(prog.truncated, { x: 0, y: 0, width: 16, height: 16 }),
+        null,
+        "Truncated progressive JPEG without EOI must return null"
+      );
+      const progCrop = cropJpegBuffer(prog.full, { x: 4, y: 4, width: 16, height: 16 });
+      assert.ok(progCrop, "Complete progressive JPEG must decode cleanly");
+      let pOff = 8;
+      let pIdat = null;
+      while (pOff + 12 <= progCrop.length) {
+        const len = progCrop.readUInt32BE(pOff);
+        if (progCrop.toString("ascii", pOff + 4, pOff + 8) === "IDAT") {
+          pIdat = progCrop.subarray(pOff + 8, pOff + 8 + len);
+        }
+        pOff += 12 + len;
+      }
+      const pRaw = zlib.inflateSync(pIdat);
+      assert.ok(
+        Math.abs(pRaw[1] - 45) <= 4 && Math.abs(pRaw[2] - 190) <= 4 && Math.abs(pRaw[3] - 90) <= 4,
+        `Unexpected progressive pixel [${pRaw[1]},${pRaw[2]},${pRaw[3]}]`
+      );
+
+      // Truncated cached PNG on disk (missing IEND) must be rejected and regenerated cleanly
+      const cachedPath = okRes.cropFilePath;
+      const validCachedBytes = fs.readFileSync(cachedPath);
+      fs.writeFileSync(cachedPath, validCachedBytes.subarray(0, validCachedBytes.length - 12));
+      const regenerated = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "good.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 64,
+        naturalHeight: 64,
+        x: 75,
+        y: 75,
+        disableExternalDecoders: true,
+      });
+      assert.equal(regenerated.cropFilePath, cachedPath);
+      assert.equal(regenerated.cropUnavailableReason, null);
+      const regenBytes = fs.readFileSync(cachedPath);
+      assert.equal(regenBytes.length, validCachedBytes.length);
+
+      // EXIF Orientation 6 (90° CW): raw 64x32 image with red on raw left half becomes oriented 32x64 with red on top half
+      const rawLandscape = makeSolidBlockJpeg(64, 32, (bx) => (bx < 4 ? [220, 30, 30] : [30, 60, 220]));
+      // Inject APP1 EXIF segment with Orientation = 6 right after SOI
+      const exifBody = Buffer.alloc(6 + 8 + 2 + 12 + 4, 0);
+      exifBody.write("Exif\0\0", 0, "ascii");
+      exifBody.write("MM", 6, "ascii");
+      exifBody.writeUInt16BE(42, 8);
+      exifBody.writeUInt32BE(8, 10);
+      exifBody.writeUInt16BE(1, 14); // 1 IFD entry
+      exifBody.writeUInt16BE(0x0112, 16); // Orientation tag
+      exifBody.writeUInt16BE(3, 18); // SHORT
+      exifBody.writeUInt32BE(1, 20); // count
+      exifBody.writeUInt16BE(6, 24); // value = 6 (90° CW)
+      const app1 = Buffer.alloc(4 + exifBody.length);
+      app1[0] = 0xff;
+      app1[1] = 0xe1;
+      app1.writeUInt16BE(exifBody.length + 2, 2);
+      exifBody.copy(app1, 4);
+      const orientedJpg = Buffer.concat([rawLandscape.subarray(0, 2), app1, rawLandscape.subarray(2)]);
+
+      assert.deepEqual(parseImageMetadata(orientedJpg, "rotated.jpg"), {
+        width: 32,
+        height: 64,
+        mimeType: "image/jpeg",
+        ext: ".jpg",
+      });
+      const topOrientedCrop = cropJpegBuffer(orientedJpg, { x: 8, y: 4, width: 16, height: 16 });
+      assert.ok(topOrientedCrop, "Expected oriented JPEG crop to succeed");
+      let oOff = 8;
+      let oIdat = null;
+      while (oOff + 12 <= topOrientedCrop.length) {
+        const len = topOrientedCrop.readUInt32BE(oOff);
+        if (topOrientedCrop.toString("ascii", oOff + 4, oOff + 8) === "IDAT") {
+          oIdat = topOrientedCrop.subarray(oOff + 8, oOff + 8 + len);
+        }
+        oOff += 12 + len;
+      }
+      const oRaw = zlib.inflateSync(oIdat);
+      // In orientation 6 (90° CW), raw top-left (red) rotates to oriented top-right, and raw left half becomes top half -> red!
+      assert.ok(oRaw[1] > 190 && oRaw[2] < 60 && oRaw[3] < 60, `Expected red at top of 90° CW JPEG, got [${oRaw[1]},${oRaw[2]},${oRaw[3]}]`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

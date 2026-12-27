@@ -183,6 +183,8 @@ async function ensureProjectAndPage(
   return { project, page, autoCommitSha: matchesCurrentRepo ? ctx.commitSha : null, commitBinding };
 }
 
+class TargetNotFoundError extends Error {}
+
 /**
  * Read-only lookup for projects/pages — NEVER creates phantom empty projects or pages on typos!
  */
@@ -203,6 +205,8 @@ async function resolveExistingProjectAndPage(
 
   const flagProject = getStr(flags, "project");
   const flagPage = getStr(flags, "page");
+  const flagParent = getStr(flags, "parent");
+  const flagRepoPath = getStr(flags, "repo-path");
   if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
     throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
   }
@@ -213,12 +217,22 @@ async function resolveExistingProjectAndPage(
   const explicitProject = flagProject || urlParsed.project;
   const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
 
-  const project = findMatchingProjectInTree(ws, ctx, explicitProject);
+  let project: (Project & { pages: Page[] }) | null = null;
+  if (flagRepoPath) {
+    const resolvedRepo = path.resolve(flagRepoPath);
+    project =
+      ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo) || null;
+  }
+  if (!project && !flagRepoPath) {
+    project = findMatchingProjectInTree(ws, ctx, explicitProject);
+  } else if (!project && flagRepoPath && explicitProject) {
+    project = findMatchingProjectInTree(ws, ctx, explicitProject);
+  }
   if (!project) {
-    throw new Error(
+    throw new TargetNotFoundError(
       explicitProject
         ? `Project not found: ${explicitProject}`
-        : `No Pinboard project found for repository "${ctx.name}" (${ctx.repoPath}). Pass --project <slug>, --url <url>, or --all.`
+        : `No Pinboard project found for repository "${ctx.name}" (${flagRepoPath || ctx.repoPath}). Pass --project <slug>, --url <url>, or --all.`
     );
   }
 
@@ -243,14 +257,33 @@ async function resolveExistingProjectAndPage(
 
   const cleaned = pageInput.replace(/^\/+|\/+$/g, "");
   const normalizedSlug = slugify(cleaned.replace(/\//g, "-"));
-  const page =
+  let page: Page | undefined;
+
+  if (flagParent) {
+    const cleanedParent = flagParent.replace(/^\/+|\/+$/g, "");
+    const parentNormalized = slugify(cleanedParent.replace(/\//g, "-"));
+    const expectedPath = `${cleanedParent}/${normalizedSlug}`;
+    const expectedPathRaw = `${cleanedParent}/${cleaned}`;
+    const expectedPathFlatParent = `${parentNormalized}/${normalizedSlug}`;
+    page =
+      project.pages.find((p) => p.path === expectedPathRaw) ||
+      project.pages.find((p) => p.path === expectedPath) ||
+      project.pages.find((p) => p.path === expectedPathFlatParent);
+    if (!page) {
+      throw new TargetNotFoundError(`Page not found: ${project.slug}/${expectedPath}`);
+    }
+    return { project, page };
+  }
+
+  page =
     project.pages.find((p) => p.id === cleaned) ||
     project.pages.find((p) => p.path === cleaned) ||
+    project.pages.find((p) => p.parentId === null && p.slug === normalizedSlug) ||
     project.pages.find((p) => p.slug === cleaned) ||
     project.pages.find((p) => p.slug === normalizedSlug);
 
   if (!page) {
-    throw new Error(`Page not found: ${project.slug}/${pageInput}`);
+    throw new TargetNotFoundError(`Page not found: ${project.slug}/${pageInput}`);
   }
 
   return { project, page };
@@ -544,6 +577,16 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
   const seenSlots = new Set<string>();
   const normalizedArchiveSlots: BatchArchiveEntry[] = [];
   let normalizedColumns: string[][] | undefined;
+
+  if (manifest.autoLayout !== undefined && typeof manifest.autoLayout !== "boolean") {
+    errors.push('Manifest "autoLayout" must be a boolean (true or false).');
+  }
+  if (manifest.fitSections !== undefined && typeof manifest.fitSections !== "boolean") {
+    errors.push('Manifest "fitSections" must be a boolean (true or false).');
+  }
+  if (manifest.archiveOmitted !== undefined && typeof manifest.archiveOmitted !== "boolean") {
+    errors.push('Manifest "archiveOmitted" must be a boolean (true or false).');
+  }
 
   if (manifest.columns !== undefined) {
     if (!Array.isArray(manifest.columns)) {
@@ -839,8 +882,11 @@ async function tryLoadExistingPageDetail(
     const resolved = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
     if (!resolved.page) return null;
     return await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(resolved.page.id)}`);
-  } catch {
-    return null;
+  } catch (err) {
+    if (err instanceof TargetNotFoundError) {
+      return null;
+    }
+    throw err;
   }
 }
 
@@ -1629,10 +1675,10 @@ export async function main(argv: string[]): Promise<void> {
           explicitArchives.set(a.slotKey, a);
         }
       }
-      const archiveOmitted = Boolean(manifest.archiveOmitted || getBool(flags, "archive-omitted"));
-      const fitSections = Boolean(manifest.fitSections || getBool(flags, "fit-sections"));
+      const archiveOmitted = manifest.archiveOmitted === true || getBool(flags, "archive-omitted");
+      const fitSections = manifest.fitSections === true || getBool(flags, "fit-sections");
 
-      // Load existing page detail read-only for pre-flight reference validation, preview, and omitted-slot checks
+      // Load existing page detail read-only for pre-flight validation, preview, and omitted-slot checks
       const existingDetail = await tryLoadExistingPageDetail(config, mergedFlags);
       const existingActiveItems = existingDetail?.items || [];
       const existingArchivedItems = existingDetail?.archivedItems || [];
@@ -1643,6 +1689,9 @@ export async function main(argv: string[]): Promise<void> {
       }
       const existingSectionById = new Map<string, Section>(
         (existingDetail?.sections || []).map((s) => [s.id, s])
+      );
+      const existingSectionBySlug = new Map<string, Section>(
+        (existingDetail?.sections || []).map((s) => [s.slug, s])
       );
       const existingSectionSlugs = new Set((existingDetail?.sections || []).map((s) => s.slug));
 
@@ -1666,34 +1715,113 @@ export async function main(argv: string[]): Promise<void> {
         if (n.section) manifestSectionSlugs.add(slugify(n.section));
       }
 
-      // Validate all shared destination references up front before mutating Pinboard
-      const refErrors: string[] = [];
-      for (const entry of manifest.items || []) {
-        if (entry.refSlotKey) {
-          if (!manifestSlotKeys.has(entry.refSlotKey) && !existingBySlot.has(entry.refSlotKey)) {
-            refErrors.push(
-              `Reference item "${entry.title}" points to unknown refSlotKey "${entry.refSlotKey}" (not in batch or existing page).`
-            );
+      // Compute the exact final active slot set (after explicit archives & archiveOmitted)
+      const finalArchivedSlotKeys = new Set<string>(explicitArchives.keys());
+      if (archiveOmitted) {
+        for (const it of existingActiveItems) {
+          if (it.slotKey && !manifestSlotKeys.has(it.slotKey)) {
+            finalArchivedSlotKeys.add(it.slotKey);
           }
-          if (explicitArchives.has(entry.refSlotKey)) {
-            refErrors.push(
-              `Reference item "${entry.title}" points to refSlotKey "${entry.refSlotKey}" which is also scheduled for archiving.`
+        }
+      }
+      const finalActiveSlotKeys = new Set<string>();
+      for (const it of existingActiveItems) {
+        if (it.slotKey && !finalArchivedSlotKeys.has(it.slotKey)) {
+          finalActiveSlotKeys.add(it.slotKey);
+        }
+      }
+      for (const sk of manifestSlotKeys) {
+        if (!finalArchivedSlotKeys.has(sk)) {
+          finalActiveSlotKeys.add(sk);
+        }
+      }
+
+      // Validate slot kind compatibility, active reference destinations, and reference acyclicity up front
+      const preflightErrors: string[] = [];
+
+      for (const note of manifest.notes || []) {
+        if (note.slotKey) {
+          const existing = existingBySlot.get(note.slotKey);
+          if (existing && existing.kind !== "note") {
+            preflightErrors.push(
+              `Note slot "${note.slotKey}" already exists as kind "${existing.kind}" and cannot be replaced with a note.`
             );
           }
         }
+      }
+
+      const refEdgeBySlot = new Map<string, string>();
+      for (const it of existingActiveItems) {
+        if (it.kind === "reference" && it.slotKey && it.refSlotKey && !finalArchivedSlotKeys.has(it.slotKey)) {
+          refEdgeBySlot.set(it.slotKey, it.refSlotKey);
+        }
+      }
+
+      for (const entry of manifest.items || []) {
+        const isRef = Boolean(entry.refSlotKey || entry.refSection);
+        const expectedKind = isRef ? "reference" : "image";
+        if (entry.slotKey) {
+          const existing = existingBySlot.get(entry.slotKey);
+          if (existing && existing.kind !== expectedKind) {
+            preflightErrors.push(
+              `Slot "${entry.slotKey}" already exists as kind "${existing.kind}" and cannot be replaced with kind "${expectedKind}".`
+            );
+          }
+        }
+        if (entry.refSlotKey) {
+          if (finalArchivedSlotKeys.has(entry.refSlotKey)) {
+            preflightErrors.push(
+              `Reference item "${entry.title}" points to refSlotKey "${entry.refSlotKey}" which will be archived by this batch.`
+            );
+          } else if (!finalActiveSlotKeys.has(entry.refSlotKey)) {
+            const existingTarget = existingBySlot.get(entry.refSlotKey);
+            if (existingTarget?.archivedAt) {
+              preflightErrors.push(
+                `Reference item "${entry.title}" points to archived refSlotKey "${entry.refSlotKey}" (restore it first or include it in this batch).`
+              );
+            } else {
+              preflightErrors.push(
+                `Reference item "${entry.title}" points to unknown refSlotKey "${entry.refSlotKey}" (not in batch or active page).`
+              );
+            }
+          }
+          if (entry.slotKey) {
+            refEdgeBySlot.set(entry.slotKey, entry.refSlotKey);
+          }
+        } else if (entry.slotKey && refEdgeBySlot.has(entry.slotKey)) {
+          refEdgeBySlot.delete(entry.slotKey);
+        }
         if (entry.refSection && !manifestSectionSlugs.has(slugify(entry.refSection))) {
-          refErrors.push(
+          preflightErrors.push(
             `Reference item "${entry.title}" points to unknown refSection "${entry.refSection}" (not in batch or existing page).`
           );
         }
       }
-      for (const slotKey of explicitArchives.keys()) {
-        if (manifestSlotKeys.has(slotKey)) {
-          refErrors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
+
+      // Detect circular reference chains (e.g. A -> B -> A)
+      const cycleVisited = new Set<string>();
+      for (const startSlot of refEdgeBySlot.keys()) {
+        if (cycleVisited.has(startSlot)) continue;
+        const pathSet = new Set<string>();
+        let cur: string | undefined = startSlot;
+        while (cur && refEdgeBySlot.has(cur)) {
+          if (pathSet.has(cur)) {
+            preflightErrors.push(`Circular reference detected involving slot "${cur}".`);
+            break;
+          }
+          pathSet.add(cur);
+          cycleVisited.add(cur);
+          cur = refEdgeBySlot.get(cur);
         }
       }
-      if (refErrors.length > 0) {
-        throw new Error(`Batch aborted before modifying Pinboard:\n${refErrors.map((e) => `- ${e}`).join("\n")}`);
+
+      for (const slotKey of explicitArchives.keys()) {
+        if (manifestSlotKeys.has(slotKey)) {
+          preflightErrors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
+        }
+      }
+      if (preflightErrors.length > 0) {
+        throw new Error(`Batch aborted before modifying Pinboard:\n${preflightErrors.map((e) => `- ${e}`).join("\n")}`);
       }
 
       // Map open comments per item for omitted-slot & archive flagging
@@ -1706,7 +1834,7 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Build preview / diff analysis (used for both --dry-run and post-publish warnings)
+      // Build preview / diff analysis (shared model of final state for both --dry-run and post-publish warnings)
       const newSlots: Array<Record<string, unknown>> = [];
       const revisedSlots: Array<Record<string, unknown>> = [];
       const unchangedSlots: Array<Record<string, unknown>> = [];
@@ -1715,8 +1843,77 @@ export async function main(argv: string[]): Promise<void> {
       const previewWarnings: string[] = [];
       const predictedOverflows: SectionOverflowReport[] = [];
 
+      interface ProjectedItem {
+        id: string;
+        slotKey: string | null;
+        title: string;
+        kind: "image" | "note" | "reference";
+        sectionId: string | null;
+        pairGroup: string | null;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+      }
+
+      const resolveSectionIdByTitle = (title?: string | null): string | null => {
+        if (!title) return null;
+        return existingSectionBySlug.get(slugify(title))?.id ?? null;
+      };
+
+      const projectedById = new Map<string, ProjectedItem>();
+      for (const it of existingActiveItems) {
+        if (it.slotKey && finalArchivedSlotKeys.has(it.slotKey)) {
+          continue;
+        }
+        projectedById.set(it.id, {
+          id: it.id,
+          slotKey: it.slotKey,
+          title: it.title,
+          kind: it.kind,
+          sectionId: it.sectionId,
+          pairGroup: it.pairGroup,
+          x: it.x,
+          y: it.y,
+          width: it.width,
+          height: it.height,
+        });
+      }
+
+      const projectNextPos = (
+        sectionId: string | null,
+        pairGroup: string | null,
+        layoutMode: "column" | "row"
+      ): { x: number; y: number } => {
+        const sec = sectionId ? existingSectionById.get(sectionId) : null;
+        const originX = sec ? sec.x + 48 : 80;
+        const originY = sec ? sec.y + 88 : 80;
+        const siblings = Array.from(projectedById.values()).filter(
+          (p) => (p.sectionId ?? null) === (sectionId ?? null)
+        );
+        if (siblings.length === 0) return { x: originX, y: originY };
+        if (pairGroup) {
+          const groupSiblings = siblings.filter((p) => p.pairGroup === pairGroup);
+          if (groupSiblings.length > 0) {
+            return {
+              x: Math.max(...groupSiblings.map((p) => p.x + p.width)) + 56,
+              y: Math.min(...groupSiblings.map((p) => p.y)),
+            };
+          }
+        }
+        if (layoutMode === "row") {
+          return { x: Math.max(...siblings.map((p) => p.x + p.width)) + 56, y: originY };
+        }
+        const maxBottom = Math.max(
+          ...siblings.map((p) => p.y + p.height + (p.kind === "image" ? 76 : 24))
+        );
+        return { x: originX, y: maxBottom + 72 };
+      };
+
+      let syntheticIdx = 0;
       for (const note of manifest.notes || []) {
         const existing = note.slotKey ? existingBySlot.get(note.slotKey) : undefined;
+        const targetSecId = note.section !== undefined ? resolveSectionIdByTitle(note.section) : (existing?.sectionId ?? null);
         if (!existing) {
           newSlots.push({
             kind: "note",
@@ -1724,10 +1921,28 @@ export async function main(argv: string[]): Promise<void> {
             title: note.title,
             section: note.section ?? null,
           });
+          const pos = projectNextPos(targetSecId, null, "row");
+          const synthId = `new_note_${syntheticIdx++}`;
+          projectedById.set(synthId, {
+            id: synthId,
+            slotKey: note.slotKey ?? null,
+            title: note.title,
+            kind: "note",
+            sectionId: targetSecId,
+            pairGroup: null,
+            x: pos.x,
+            y: pos.y,
+            width: 380,
+            height: 220,
+          });
         } else {
           const wasArchived = Boolean(existing.archivedAt);
+          const existingSecTitle = existing.sectionId ? existingSectionById.get(existing.sectionId)?.title ?? null : null;
+          const sectionChanged =
+            note.section !== undefined && slugify(note.section) !== slugify(existingSecTitle || "");
           const changed =
             wasArchived ||
+            sectionChanged ||
             existing.title !== note.title ||
             (existing.noteBody ?? "") !== note.body ||
             (note.color !== undefined && existing.noteColor !== note.color);
@@ -1736,21 +1951,39 @@ export async function main(argv: string[]): Promise<void> {
             itemId: existing.id,
             slotKey: note.slotKey ?? null,
             title: note.title,
-            section: note.section ?? null,
+            section: note.section ?? existingSecTitle,
             ...(wasArchived ? { wasArchived: true } : {}),
           };
           if (changed) revisedSlots.push(entry);
           else unchangedSlots.push(entry);
+
+          const curPos = wasArchived
+            ? projectNextPos(targetSecId, null, "row")
+            : { x: existing.x, y: existing.y };
+          projectedById.set(existing.id, {
+            id: existing.id,
+            slotKey: existing.slotKey,
+            title: note.title,
+            kind: "note",
+            sectionId: targetSecId,
+            pairGroup: null,
+            x: curPos.x,
+            y: curPos.y,
+            width: existing.width,
+            height: existing.height,
+          });
         }
       }
-
-      const projectedItemDims = new Map<string, { width: number; height: number }>();
 
       for (const entry of manifest.items || []) {
         const existing = entry.slotKey ? existingBySlot.get(entry.slotKey) : undefined;
         const isRef = Boolean(entry.refSlotKey || entry.refSection);
+        const targetSecId =
+          entry.section !== undefined ? resolveSectionIdByTitle(entry.section) : (existing?.sectionId ?? null);
 
         if (isRef) {
+          const refW = entry.width ?? existing?.width ?? 380;
+          const refH = entry.height ?? existing?.height ?? 150;
           if (!existing) {
             newSlots.push({
               kind: "reference",
@@ -1760,15 +1993,40 @@ export async function main(argv: string[]): Promise<void> {
               refSlotKey: entry.refSlotKey ?? null,
               refSection: entry.refSection ?? null,
             });
+            const pos =
+              entry.x !== undefined && entry.y !== undefined
+                ? { x: entry.x, y: entry.y }
+                : projectNextPos(targetSecId, entry.group ?? null, "column");
+            const synthId = `new_ref_${syntheticIdx++}`;
+            projectedById.set(synthId, {
+              id: synthId,
+              slotKey: entry.slotKey ?? null,
+              title: entry.title,
+              kind: "reference",
+              sectionId: targetSecId,
+              pairGroup: entry.group ?? null,
+              x: pos.x,
+              y: pos.y,
+              width: refW,
+              height: refH,
+            });
           } else {
             const wasArchived = Boolean(existing.archivedAt);
+            const existingSecTitle = existing.sectionId
+              ? existingSectionById.get(existing.sectionId)?.title ?? null
+              : null;
+            const sectionChanged =
+              entry.section !== undefined && slugify(entry.section) !== slugify(existingSecTitle || "");
             const targetSecChanged =
               entry.refSection !== undefined &&
               slugify(entry.refSection) !== slugify(existing.refSectionTitle || "");
+            const targetSlotChanged =
+              entry.refSlotKey !== undefined && entry.refSlotKey !== (existing.refSlotKey ?? null);
             const changed =
               wasArchived ||
+              sectionChanged ||
               existing.title !== entry.title ||
-              (entry.refSlotKey ?? null) !== (existing.refSlotKey ?? null) ||
+              targetSlotChanged ||
               targetSecChanged ||
               (entry.caption !== undefined && (existing.caption ?? null) !== entry.caption) ||
               (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
@@ -1778,13 +2036,29 @@ export async function main(argv: string[]): Promise<void> {
               itemId: existing.id,
               slotKey: entry.slotKey ?? null,
               title: entry.title,
-              section: entry.section ?? null,
+              section: entry.section ?? existingSecTitle,
               refSlotKey: entry.refSlotKey ?? null,
               refSection: entry.refSection ?? null,
               ...(wasArchived ? { wasArchived: true } : {}),
             };
             if (changed) revisedSlots.push(info);
             else unchangedSlots.push(info);
+
+            const curPos = wasArchived
+              ? projectNextPos(targetSecId, entry.group ?? existing.pairGroup ?? null, "column")
+              : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
+            projectedById.set(existing.id, {
+              id: existing.id,
+              slotKey: existing.slotKey,
+              title: entry.title,
+              kind: "reference",
+              sectionId: targetSecId,
+              pairGroup: entry.group ?? existing.pairGroup ?? null,
+              x: curPos.x,
+              y: curPos.y,
+              width: refW,
+              height: refH,
+            });
           }
           continue;
         }
@@ -1806,8 +2080,24 @@ export async function main(argv: string[]): Promise<void> {
             pairGroup: entry.group ?? null,
             dimensions: { width: fileInfo.width, height: fileInfo.height },
           });
+          const pos =
+            entry.x !== undefined && entry.y !== undefined
+              ? { x: entry.x, y: entry.y }
+              : projectNextPos(targetSecId, entry.group ?? null, "column");
+          const synthId = `new_img_${syntheticIdx++}`;
+          projectedById.set(synthId, {
+            id: synthId,
+            slotKey: entry.slotKey ?? null,
+            title: entry.title,
+            kind: "image",
+            sectionId: targetSecId,
+            pairGroup: entry.group ?? null,
+            x: pos.x,
+            y: pos.y,
+            width: nextW,
+            height: nextH,
+          });
         } else {
-          projectedItemDims.set(existing.id, { width: nextW, height: nextH });
           const wasArchived = Boolean(existing.archivedAt);
           const sameContent = itemMatchesContentHash(existing, fileInfo.contentHash);
           const activeRev =
@@ -1836,15 +2126,32 @@ export async function main(argv: string[]): Promise<void> {
               ? { width: activeRev.naturalWidth, height: activeRev.naturalHeight }
               : null,
             nextDimensions: { width: fileInfo.width, height: fileInfo.height },
+            contentChanged: !sameContent,
             ...(wasArchived ? { wasArchived: true } : {}),
-            ...(sameContent && metadataChanged ? { metadataChanged: true } : {}),
+            ...(metadataChanged ? { metadataChanged: true } : {}),
           };
 
-          if (wasArchived || !sameContent) {
+          if (wasArchived || !sameContent || metadataChanged) {
             revisedSlots.push(info);
           } else {
             unchangedSlots.push(info);
           }
+
+          const curPos = wasArchived
+            ? projectNextPos(targetSecId, entry.group ?? existing.pairGroup ?? null, "column")
+            : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
+          projectedById.set(existing.id, {
+            id: existing.id,
+            slotKey: existing.slotKey,
+            title: entry.title || existing.title,
+            kind: "image",
+            sectionId: targetSecId,
+            pairGroup: entry.group ?? existing.pairGroup ?? null,
+            x: curPos.x,
+            y: curPos.y,
+            width: sameContent ? existing.width : nextW,
+            height: sameContent ? existing.height : nextH,
+          });
         }
       }
 
@@ -1912,13 +2219,11 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Predict section overflows when autoLayout is disabled
+      // Predict section overflows when autoLayout is disabled using the complete projected final state
       if (manifest.autoLayout === false && existingDetail) {
-        const archivingIds = new Set(toArchiveSlots.map((s) => String(s.itemId)));
+        const projectedList = Array.from(projectedById.values());
         for (const sec of existingDetail.sections) {
-          const secItems = existingActiveItems.filter(
-            (it) => it.sectionId === sec.id && !archivingIds.has(it.id)
-          );
+          const secItems = projectedList.filter((it) => it.sectionId === sec.id);
           if (secItems.length === 0) continue;
           const secRight = sec.x + sec.width;
           const secBottom = sec.y + sec.height;
@@ -1928,27 +2233,26 @@ export async function main(argv: string[]): Promise<void> {
           let maxX = -Infinity;
           let maxY = -Infinity;
           for (const it of secItems) {
-            const dims = projectedItemDims.get(it.id) || { width: it.width, height: it.height };
             const chrome = it.kind === "image" ? 76 : 24;
-            const r = it.x + dims.width;
-            const b = it.y + dims.height + chrome;
+            const r = it.x + it.width;
+            const b = it.y + it.height + chrome;
             minX = Math.min(minX, it.x);
             minY = Math.min(minY, it.y);
             maxX = Math.max(maxX, r);
             maxY = Math.max(maxY, b);
-            const oL = Math.max(0, Math.round(sec.x - it.x));
-            const oT = Math.max(0, Math.round(sec.y - it.y));
-            const oR = Math.max(0, Math.round(r - secRight));
-            const oB = Math.max(0, Math.round(b - secBottom));
-            if (oL > 0 || oT > 0 || oR > 0 || oB > 0) {
+            const rawL = sec.x - it.x;
+            const rawT = sec.y - it.y;
+            const rawR = r - secRight;
+            const rawB = b - secBottom;
+            if (rawL > 0 || rawT > 0 || rawR > 0 || rawB > 0) {
               overflowingItems.push({
                 itemId: it.id,
                 slotKey: it.slotKey,
                 title: it.title,
-                overflowLeft: oL,
-                overflowTop: oT,
-                overflowRight: oR,
-                overflowBottom: oB,
+                overflowLeft: rawL > 0 ? Math.ceil(rawL) : 0,
+                overflowTop: rawT > 0 ? Math.ceil(rawT) : 0,
+                overflowRight: rawR > 0 ? Math.ceil(rawR) : 0,
+                overflowBottom: rawB > 0 ? Math.ceil(rawB) : 0,
               });
             }
           }
@@ -2072,19 +2376,10 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      const overflowBySectionId = new Map<string, SectionOverflowReport>();
-      const recordOverflow = (overflow?: SectionOverflowReport) => {
-        if (overflow?.overflows) {
-          overflowBySectionId.set(overflow.sectionId, overflow);
-        } else if (overflow && !overflow.overflows) {
-          overflowBySectionId.delete(overflow.sectionId);
-        }
-      };
-
       // 2. Notes
       const createdItems: CanvasItem[] = [];
       for (const note of manifest.notes || []) {
-        const res = await apiRequest<{ item: CanvasItem; sectionOverflow?: SectionOverflowReport }>(
+        const res = await apiRequest<{ item: CanvasItem }>(
           config,
           `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
           {
@@ -2092,7 +2387,7 @@ export async function main(argv: string[]): Promise<void> {
             body: JSON.stringify({
               title: note.title,
               body: note.body,
-              sectionTitle: note.section ?? null,
+              sectionTitle: note.section,
               slotKey: note.slotKey ?? null,
               color: note.color,
               fitSection: !preserveSectionsOnWrite,
@@ -2102,10 +2397,9 @@ export async function main(argv: string[]): Promise<void> {
           }
         );
         createdItems.push(res.item);
-        recordOverflow(res.sectionOverflow);
       }
 
-      // 3. Visual items (Pass 1: images / before-after; Pass 2: shared references) preserving manifest order
+      // 3. Visual items (Pass 1: images / before-after; Pass 2: shared references in topological order)
       let hasManualCoords = false;
       const manifestItems = manifest.items || [];
       const itemSlotsInOrder: Array<CanvasItem | null> = new Array(manifestItems.length).fill(null);
@@ -2163,7 +2457,6 @@ export async function main(argv: string[]): Promise<void> {
             }
           );
           itemSlotsInOrder[i] = aRes.item;
-          recordOverflow(aRes.sectionOverflow);
         } else if (entry.file) {
           const res = await uploadSingleFile(config, page!.id, path.resolve(baseDir, entry.file), {
             title: entry.title,
@@ -2184,27 +2477,45 @@ export async function main(argv: string[]): Promise<void> {
             actorType,
           });
           itemSlotsInOrder[i] = res.item;
-          recordOverflow(res.sectionOverflow);
         }
       }
 
-      // Pass 2: shared destination references (target slots already exist now!)
+      // Pass 2: shared destination references sorted topologically so chained references publish target-first
+      const refIndices: number[] = [];
+      const refIndexBySlot = new Map<string, number>();
       for (let i = 0; i < manifestItems.length; i++) {
         const entry = manifestItems[i];
         if (!entry.refSlotKey && !entry.refSection) continue;
+        refIndices.push(i);
+        if (entry.slotKey) refIndexBySlot.set(entry.slotKey, i);
+      }
+      const orderedRefIndices: number[] = [];
+      const refVisited = new Set<number>();
+      const visitRef = (idx: number) => {
+        if (refVisited.has(idx)) return;
+        refVisited.add(idx);
+        const targetSlot = manifestItems[idx].refSlotKey;
+        if (targetSlot && refIndexBySlot.has(targetSlot)) {
+          visitRef(refIndexBySlot.get(targetSlot)!);
+        }
+        orderedRefIndices.push(idx);
+      };
+      for (const idx of refIndices) visitRef(idx);
+
+      for (const i of orderedRefIndices) {
+        const entry = manifestItems[i];
         const res = await apiRequest<{
           item: CanvasItem;
           created: boolean;
-          sectionOverflow?: SectionOverflowReport;
         }>(config, `/api/pages/${encodeURIComponent(page!.id)}/items/reference`, {
           method: "POST",
           body: JSON.stringify({
             title: entry.title,
-            caption: entry.caption ?? null,
-            badge: entry.badge ?? null,
-            pairGroup: entry.group ?? null,
+            ...(entry.caption !== undefined ? { caption: entry.caption } : {}),
+            ...(entry.badge !== undefined ? { badge: entry.badge } : {}),
+            ...(entry.group !== undefined ? { pairGroup: entry.group } : {}),
             slotKey: entry.slotKey ?? null,
-            sectionTitle: entry.section ?? null,
+            ...(entry.section !== undefined ? { sectionTitle: entry.section } : {}),
             refSlotKey: entry.refSlotKey ?? null,
             refSection: entry.refSection ?? null,
             fitSection: !preserveSectionsOnWrite,
@@ -2217,14 +2528,13 @@ export async function main(argv: string[]): Promise<void> {
           }),
         });
         itemSlotsInOrder[i] = res.item;
-        recordOverflow(res.sectionOverflow);
       }
 
       for (const it of itemSlotsInOrder) {
         if (it) createdItems.push(it);
       }
 
-      // 4. Explicit archiving (omitted slots are left untouched by default!)
+      // 4. Explicit archiving — ALWAYS verify page ownership against the resolved destination page!
       const archivedItemsResult: Array<{
         itemId: string;
         slotKey: string | null;
@@ -2236,38 +2546,72 @@ export async function main(argv: string[]): Promise<void> {
       const publishWarnings: string[] = [];
 
       if (explicitArchives.size > 0 || archiveOmitted) {
-        for (const target of toArchiveSlots) {
-          const itemId = String(target.itemId);
-          const reason = typeof target.reason === "string" ? target.reason : null;
-          await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(itemId)}`, {
+        const destDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+        const destOpenByItem = new Map<string, string[]>();
+        for (const c of destDetail.comments) {
+          if (c.status === "open" && c.itemId) {
+            const list = destOpenByItem.get(c.itemId) || [];
+            list.push(c.id);
+            destOpenByItem.set(c.itemId, list);
+          }
+        }
+        const destActiveBySlot = new Map<string, CanvasItem>();
+        for (const it of destDetail.items) {
+          if (it.slotKey) destActiveBySlot.set(it.slotKey, it);
+        }
+
+        const archiveTargets: Array<{ item: CanvasItem; reason: string | null }> = [];
+        const queuedArchiveIds = new Set<string>();
+        for (const [slotKey, spec] of explicitArchives.entries()) {
+          const item = destActiveBySlot.get(slotKey);
+          if (item && item.pageId === page!.id && !queuedArchiveIds.has(item.id)) {
+            queuedArchiveIds.add(item.id);
+            archiveTargets.push({ item, reason: spec.reason ?? null });
+          }
+        }
+        if (archiveOmitted) {
+          for (const item of destDetail.items) {
+            if (
+              item.pageId === page!.id &&
+              item.slotKey &&
+              !manifestSlotKeys.has(item.slotKey) &&
+              !queuedArchiveIds.has(item.id)
+            ) {
+              queuedArchiveIds.add(item.id);
+              archiveTargets.push({ item, reason: "Omitted from batch" });
+            }
+          }
+        }
+
+        for (const { item, reason } of archiveTargets) {
+          await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(item.id)}`, {
             method: "PATCH",
             body: JSON.stringify({
               archived: true,
               archivedReason: reason,
+              expectedPageId: page!.id,
               actor,
               actorType,
             }),
           });
-          const openIds = Array.isArray(target.openCommentIds)
-            ? (target.openCommentIds as string[])
-            : [];
+          const openIds = destOpenByItem.get(item.id) || [];
           archivedItemsResult.push({
-            itemId,
-            slotKey: (target.slotKey as string | null) ?? null,
-            title: String(target.title),
+            itemId: item.id,
+            slotKey: item.slotKey,
+            title: item.title,
             reason,
             openCommentCount: openIds.length,
             openCommentIds: openIds,
           });
           if (openIds.length > 0) {
             publishWarnings.push(
-              `Archived "${String(target.title)}" (slot: ${String(target.slotKey)}) with ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} preserved (${openIds.join(", ")}).`
+              `Archived "${item.title}" (slot: ${item.slotKey}) with ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} preserved (${openIds.join(", ")}).`
             );
           }
         }
       }
 
-      // 5. Layout or preserve section bounds (with optional explicit --fit-sections)
+      // 5. Layout or preserve section bounds (query exact post-mutation overflow state!)
       const remainingOverflows: SectionOverflowReport[] = [];
       if (manifest.autoLayout !== false && !hasManualCoords) {
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
@@ -2279,27 +2623,33 @@ export async function main(argv: string[]): Promise<void> {
             actorType,
           }),
         });
-      } else if (overflowBySectionId.size > 0) {
-        if (fitSections) {
-          for (const secId of overflowBySectionId.keys()) {
-            const fitRes = await apiRequest<{ section: Section; overflow?: SectionOverflowReport }>(
-              config,
-              `/api/sections/${encodeURIComponent(secId)}/fit`,
-              {
-                method: "POST",
-                body: JSON.stringify({ onlyIfOverflow: true, expandOnly: true, actor, actorType }),
+      } else {
+        const overflowRes = await apiRequest<{ overflows: SectionOverflowReport[] }>(
+          config,
+          `/api/pages/${encodeURIComponent(page!.id)}/sections/overflow`
+        );
+        if (overflowRes.overflows.length > 0) {
+          if (fitSections) {
+            for (const report of overflowRes.overflows) {
+              const fitRes = await apiRequest<{ section: Section; overflow?: SectionOverflowReport }>(
+                config,
+                `/api/sections/${encodeURIComponent(report.sectionId)}/fit`,
+                {
+                  method: "POST",
+                  body: JSON.stringify({ onlyIfOverflow: true, expandOnly: true, actor, actorType }),
+                }
+              );
+              if (fitRes.overflow?.overflows) {
+                remainingOverflows.push(fitRes.overflow);
               }
-            );
-            if (fitRes.overflow?.overflows) {
-              remainingOverflows.push(fitRes.overflow);
             }
-          }
-        } else {
-          for (const report of overflowBySectionId.values()) {
-            remainingOverflows.push(report);
-            publishWarnings.push(
-              `Section "${report.sectionTitle}" kept custom bounds (${report.currentBounds.width}x${report.currentBounds.height}) but overflows due to: ${report.items.map((i) => i.slotKey || i.title).join(", ")} (needs ${report.requiredBounds.width}x${report.requiredBounds.height}). Re-run with --fit-sections or "fitSections": true to expand.`
-            );
+          } else {
+            for (const report of overflowRes.overflows) {
+              remainingOverflows.push(report);
+              publishWarnings.push(
+                `Section "${report.sectionTitle}" kept custom bounds (${report.currentBounds.width}x${report.currentBounds.height}) but overflows due to: ${report.items.map((i) => i.slotKey || i.title).join(", ")} (needs ${report.requiredBounds.width}x${report.requiredBounds.height}). Re-run with --fit-sections or "fitSections": true to expand.`
+              );
+            }
           }
         }
       }
@@ -2334,9 +2684,11 @@ export async function main(argv: string[]): Promise<void> {
       if (sub === "archive" || sub === "unarchive") {
         const isArchive = sub === "archive";
         let targetId = positionals[2] || getStr(flags, "id");
+        let expectedPageId: string | undefined;
         const slotKey = getStr(flags, "slot");
         if (!targetId && slotKey) {
           const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          expectedPageId = page!.id;
           const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
           const all = [...detail.items, ...(detail.archivedItems || [])];
           const match = all.find((it) => it.slotKey === slotKey);
@@ -2349,7 +2701,11 @@ export async function main(argv: string[]): Promise<void> {
           throw new Error(`Provide an item ID or --slot <slotKey> --page <slug> to ${sub}`);
         }
         const { actor, actorType } = getActor(flags);
-        const res = await apiRequest<{ item: CanvasItem }>(
+        const res = await apiRequest<{
+          item: CanvasItem;
+          repositioned?: boolean;
+          sectionOverflow?: SectionOverflowReport;
+        }>(
           config,
           `/api/items/${encodeURIComponent(targetId)}`,
           {
@@ -2357,15 +2713,19 @@ export async function main(argv: string[]): Promise<void> {
             body: JSON.stringify({
               archived: isArchive,
               archivedReason: isArchive ? (getStr(flags, "reason") ?? null) : null,
+              ...(expectedPageId ? { expectedPageId } : {}),
               actor,
               actorType,
             }),
           }
         );
+        const movedNote = res.repositioned
+          ? ` (repositioned to ${res.item.x},${res.item.y} to avoid overlap)`
+          : "";
         output(
           asJson,
           res,
-          `${isArchive ? "Archived" : "Unarchived"} "${res.item.title}" (${res.item.id}${res.item.slotKey ? `, slot: ${res.item.slotKey}` : ""})`
+          `${isArchive ? "Archived" : "Unarchived"} "${res.item.title}" (${res.item.id}${res.item.slotKey ? `, slot: ${res.item.slotKey}` : ""})${movedNote}`
         );
         return;
       }

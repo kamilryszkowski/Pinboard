@@ -1682,7 +1682,17 @@ export const App: React.FC = () => {
               dismissActiveDraft();
               if (c.itemId) {
                 const targetItem = pageDetail.items.find((i) => i.id === c.itemId);
-                if (targetItem && targetItem.revisions.length > 1) {
+                if (!targetItem) {
+                  setActiveCommentId(c.id);
+                  setPopoverAnchor(null);
+                  toast(
+                    c.itemArchived
+                      ? `Comment #${c.number} is on an archived card ("${c.itemTitle || "Item"}")`
+                      : `Target card for comment #${c.number} is not on the active canvas`
+                  );
+                  return;
+                }
+                if (targetItem.revisions.length > 1) {
                   const targetRevId = c.revisionId || targetItem.revisions[0]?.id;
                   const latestRev = targetItem.revisions[targetItem.revisions.length - 1];
                   const shownAfterId = viewRevisionOverrides[targetItem.id] || latestRev?.id;

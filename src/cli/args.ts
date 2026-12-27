@@ -35,7 +35,15 @@ export function parseArgs(argv: string[]): ParsedArgs {
       let val: string | boolean;
       if (eq !== -1) {
         key = token.slice(2, eq);
-        val = token.slice(eq + 1);
+        const rawVal = token.slice(eq + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          const lower = rawVal.trim().toLowerCase();
+          if (lower === "true") val = true;
+          else if (lower === "false") val = false;
+          else throw new Error(`Flag --${key} must be "true" or "false" (got "${rawVal}")`);
+        } else {
+          val = rawVal;
+        }
       } else {
         key = token.slice(2);
         if (BOOLEAN_FLAGS.has(key)) {
@@ -50,7 +58,12 @@ export function parseArgs(argv: string[]): ParsedArgs {
           }
         }
       }
-      if (key in flags) {
+      if (BOOLEAN_FLAGS.has(key)) {
+        if (key in flags && flags[key] !== val) {
+          throw new Error(`Conflicting values for boolean flag --${key}`);
+        }
+        flags[key] = val;
+      } else if (key in flags) {
         const existing = flags[key];
         if (Array.isArray(existing)) existing.push(String(val));
         else flags[key] = [String(existing), String(val)];
@@ -108,7 +121,12 @@ export function getStrList(flags: ParsedArgs["flags"], ...keys: string[]): strin
 }
 
 export function getBool(flags: ParsedArgs["flags"], ...keys: string[]): boolean {
-  return keys.some((k) => flags[k] === true || flags[k] === "true");
+  return keys.some((k) => {
+    const v = flags[k];
+    if (v === true || v === "true") return true;
+    if (Array.isArray(v)) return v.some((item) => item === "true");
+    return false;
+  });
 }
 
 export function getActor(flags: ParsedArgs["flags"]): { actor: string; actorType: ActorType } {

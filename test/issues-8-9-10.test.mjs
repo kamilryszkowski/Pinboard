@@ -638,7 +638,9 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(r2Preview.slots.omitted[0].action, "keep");
     assert.ok(r2Preview.warnings.some((w) => w.includes("path-a-step-2-desktop") && w.includes("1 open comment")));
 
-    // Verify partial batch without archiveSlots leaves omitted slot untouched!
+    // Verify partial batch without archiveSlots leaves omitted slots untouched (positions, pair order, metadata, revisions)
+    const beforePartial = runJson(["export", "--page", "issue-9-journeys", "--format", "json"]);
+    const beforePartialBySlot = new Map(beforePartial.items.map((it) => [it.slotKey, it]));
     const partialManifestPath = path.join(tmpRoot, "partial.json");
     fs.writeFileSync(
       partialManifestPath,
@@ -657,6 +659,15 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     runJson(["batch", "--manifest", partialManifestPath]);
     const afterPartial = runJson(["export", "--page", "issue-9-journeys", "--format", "json"]);
     assert.equal(afterPartial.items.length, 9, "Partial batch must leave other active slots alone by default");
+    for (const it of afterPartial.items) {
+      const prev = beforePartialBySlot.get(it.slotKey);
+      assert.ok(prev, `Expected slot ${it.slotKey} to exist before partial batch`);
+      assert.equal(it.x, prev.x, `Omitted slot ${it.slotKey} x must remain intact`);
+      assert.equal(it.y, prev.y, `Omitted slot ${it.slotKey} y must remain intact`);
+      assert.equal(it.title, prev.title);
+      assert.equal(it.pairGroup, prev.pairGroup);
+      assert.equal(it.currentRevisionId, prev.currentRevisionId);
+    }
 
     // Now publish Round 2 with explicit archiveSlots retiring path-a-step-2-desktop
     const round2WithArchive = {
@@ -923,5 +934,236 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
       beforeBounds.get("Column Right"),
       "Non-overflowing sibling section must remain untouched"
     );
+  });
+
+  it("Review regressions: page-scoped archive, repeated --dry-run, partial pair ordering, collision-free unarchive, reference & kind invariants, and overflow parity", async () => {
+    const imgA = path.join(tmpRoot, "reg-a.png");
+    const imgB = path.join(tmpRoot, "reg-b.png");
+    const imgC = path.join(tmpRoot, "reg-c.png");
+    const imgD = path.join(tmpRoot, "reg-d.png");
+    const imgPhoneV2 = path.join(tmpRoot, "reg-phone-v2.png");
+    const imgBig = path.join(tmpRoot, "reg-big.png");
+
+    fs.writeFileSync(imgA, makeSolidPng(800, 600, () => [210, 120, 120]));
+    fs.writeFileSync(imgB, makeSolidPng(800, 600, () => [120, 210, 120]));
+    fs.writeFileSync(imgC, makeSolidPng(390, 600, () => [120, 120, 210]));
+    fs.writeFileSync(imgD, makeSolidPng(800, 600, () => [210, 210, 120]));
+    fs.writeFileSync(imgPhoneV2, makeSolidPng(390, 900, () => [90, 190, 220]));
+    fs.writeFileSync(imgBig, makeSolidPng(800, 2000, () => [180, 90, 200]));
+
+    // C1: Root page "review" vs nested page parent="path2", page="review" must NEVER archive across pages!
+    runJson(["upload", imgA, "--page", "review", "--slot", "slot-a", "--title", "Root Slot A"]);
+    const nestedManifest = path.join(tmpRoot, "nested-review.json");
+    fs.writeFileSync(
+      nestedManifest,
+      JSON.stringify({
+        parent: "path2",
+        page: "review",
+        items: [{ file: imgB, slotKey: "slot-b", title: "Nested Slot B" }],
+        archiveSlots: ["slot-a"],
+      })
+    );
+    const nestedPub = runJson(["batch", "--manifest", nestedManifest]);
+    assert.equal(nestedPub.archived, undefined, "Nested page must not archive slot-a from root page");
+    const rootAfterNested = runJson(["export", "--page", "review", "--format", "json"]);
+    assert.equal(rootAfterNested.items.some((i) => i.slotKey === "slot-a"), true, "Root slot-a must remain active");
+    assert.equal(rootAfterNested.archivedItems.length, 0);
+
+    // C2: Repeated --dry-run --dry-run must NOT publish, and string "false" for boolean fields must be rejected!
+    const dryRunOnlyManifest = path.join(tmpRoot, "dryrun-twice.json");
+    fs.writeFileSync(
+      dryRunOnlyManifest,
+      JSON.stringify({
+        page: "never-created-by-dry-run",
+        items: [{ file: imgA, slotKey: "x", title: "Should Not Publish" }],
+      })
+    );
+    const doubleDry = runJson(["batch", "--manifest", dryRunOnlyManifest, "--dry-run", "--dry-run"]);
+    assert.equal(doubleDry.dryRun, true);
+    const pagesAfterDry = runJson(["page", "list"]);
+    assert.ok(!pagesAfterDry.pages.some((p) => p.slug === "never-created-by-dry-run"));
+
+    const badBoolManifest = path.join(tmpRoot, "bad-bool.json");
+    fs.writeFileSync(
+      badBoolManifest,
+      JSON.stringify({
+        page: "review",
+        archiveOmitted: "false",
+        items: [{ file: imgB, slotKey: "slot-c", title: "Bad Bool" }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", badBoolManifest, "--json"]));
+
+    // M1: Partial revision of ONLY phone in [step1, (desktop, phone), step3] preserves row & pair order!
+    const journeyManifest = path.join(tmpRoot, "m1-journey.json");
+    fs.writeFileSync(
+      journeyManifest,
+      JSON.stringify({
+        page: "m1-order-page",
+        sections: [{ title: "Journey" }],
+        items: [
+          { file: imgA, section: "Journey", slotKey: "step-1", title: "Step 1" },
+          { file: imgB, section: "Journey", slotKey: "mid-desktop", title: "Mid Desktop", group: "mid-pair" },
+          { file: imgC, section: "Journey", slotKey: "mid-phone", title: "Mid Phone", group: "mid-pair" },
+          { file: imgD, section: "Journey", slotKey: "step-3", title: "Step 3" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", journeyManifest]);
+
+    const phoneOnlyManifest = path.join(tmpRoot, "m1-phone-only.json");
+    fs.writeFileSync(
+      phoneOnlyManifest,
+      JSON.stringify({
+        page: "m1-order-page",
+        items: [
+          { file: imgPhoneV2, section: "Journey", slotKey: "mid-phone", title: "Mid Phone", group: "mid-pair" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", phoneOnlyManifest]);
+    const afterPhoneOnly = runJson(["export", "--page", "m1-order-page", "--format", "json"]);
+    const s1 = afterPhoneOnly.items.find((i) => i.slotKey === "step-1");
+    const mDesk = afterPhoneOnly.items.find((i) => i.slotKey === "mid-desktop");
+    const mPhone = afterPhoneOnly.items.find((i) => i.slotKey === "mid-phone");
+    const s3 = afterPhoneOnly.items.find((i) => i.slotKey === "step-3");
+
+    assert.ok(s1.y < mDesk.y, "Step 1 must remain above the mid pair");
+    assert.equal(mDesk.y, mPhone.y, "Desktop and phone must stay on the same row");
+    assert.ok(mDesk.x < mPhone.x, "Desktop must stay to the left of phone");
+    assert.ok(s3.y > mPhone.y + mPhone.height, "Step 3 must remain below the taller phone");
+
+    // M2: Archiving, re-laying out, and standalone unarchiving must NOT create overlapping coordinates!
+    runJson(["item", "archive", "--page", "m1-order-page", "--slot", "step-1", "--reason", "Temp retire"]);
+    runJson(["page", "auto-layout", "--page", "m1-order-page"]);
+    const unarch = runJson(["item", "unarchive", "--page", "m1-order-page", "--slot", "step-1"]);
+    assert.equal(unarch.repositioned, true, "Unarchived item colliding with another card must be repositioned");
+    const afterUnarch = runJson(["export", "--page", "m1-order-page", "--format", "json"]);
+    const unarchBoxes = afterUnarch.items.map((it) => ({
+      id: it.slotKey,
+      x: it.x,
+      y: it.y,
+      width: it.width,
+      height: it.height + (it.kind === "image" ? 76 : 24),
+    }));
+    for (let i = 0; i < unarchBoxes.length; i++) {
+      for (let j = i + 1; j < unarchBoxes.length; j++) {
+        assert.equal(
+          boxesOverlap(unarchBoxes[i], unarchBoxes[j]),
+          false,
+          `Unarchived layout must have no overlap (${unarchBoxes[i].id} vs ${unarchBoxes[j].id})`
+        );
+      }
+    }
+
+    // M3 & M4: Chained references succeed via topological sort; cycles, archived targets, and kind mismatches fail atomically!
+    const chainedManifest = path.join(tmpRoot, "m3-chained.json");
+    fs.writeFileSync(
+      chainedManifest,
+      JSON.stringify({
+        page: "m3-refs-page",
+        notes: [{ slotKey: "dest-note", title: "Destination", body: "Shared note" }],
+        items: [
+          { refSlotKey: "link-2", slotKey: "link-1", title: "Link 1", caption: "Keep this caption" },
+          { refSlotKey: "dest-note", slotKey: "link-2", title: "Link 2" },
+        ],
+      })
+    );
+    const chainedOut = runJson(["batch", "--manifest", chainedManifest]);
+    assert.equal(chainedOut.count, 3);
+
+    // M5: Updating link-1 without caption preserves existing caption
+    const updateRefNoCaption = path.join(tmpRoot, "m5-ref-update.json");
+    fs.writeFileSync(
+      updateRefNoCaption,
+      JSON.stringify({
+        page: "m3-refs-page",
+        items: [{ refSlotKey: "link-2", slotKey: "link-1", title: "Link 1" }],
+      })
+    );
+    const refPrev = runJson(["batch", "--manifest", updateRefNoCaption, "--dry-run"]);
+    assert.equal(refPrev.summary.unchanged, 1);
+    runJson(["batch", "--manifest", updateRefNoCaption]);
+    const refExport = runJson(["export", "--page", "m3-refs-page", "--format", "json"]);
+    assert.equal(refExport.items.find((i) => i.slotKey === "link-1").caption, "Keep this caption");
+
+    // Cycle rejected before modifying Pinboard
+    const cycleManifest = path.join(tmpRoot, "m3-cycle.json");
+    fs.writeFileSync(
+      cycleManifest,
+      JSON.stringify({
+        page: "m3-cycle-page",
+        items: [
+          { refSlotKey: "cyc-b", slotKey: "cyc-a", title: "A" },
+          { refSlotKey: "cyc-a", slotKey: "cyc-b", title: "B" },
+        ],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", cycleManifest, "--json"]));
+
+    // Reference targeting slot implicitly retired by archiveOmitted must fail atomically
+    const omittedTargetManifest = path.join(tmpRoot, "m3-omitted-target.json");
+    fs.writeFileSync(
+      omittedTargetManifest,
+      JSON.stringify({
+        page: "m3-refs-page",
+        archiveOmitted: true,
+        items: [{ refSlotKey: "dest-note", slotKey: "link-2", title: "Link 2" }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", omittedTargetManifest, "--json"]));
+
+    // M4: Uploading an image into an existing reference slot must be rejected!
+    const badKindManifest = path.join(tmpRoot, "m4-bad-kind.json");
+    fs.writeFileSync(
+      badKindManifest,
+      JSON.stringify({
+        page: "m3-refs-page",
+        items: [{ file: imgA, slotKey: "link-1", title: "Wrong Kind" }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", badKindManifest, "--json"]));
+    assert.throws(() => runCli(["upload", imgA, "--page", "m3-refs-page", "--slot", "link-1", "--json"]));
+
+    // M5: Preview predicts overflow on NEW oversized item & publish clears stale overflow when shrinking!
+    const m5Init = path.join(tmpRoot, "m5-init.json");
+    fs.writeFileSync(
+      m5Init,
+      JSON.stringify({
+        page: "m5-overflow-page",
+        sections: [{ title: "Fixed Box" }],
+        items: [{ file: imgA, section: "Fixed Box", slotKey: "card-1", title: "Card 1" }],
+      })
+    );
+    runJson(["batch", "--manifest", m5Init]);
+
+    const m5NewOversized = path.join(tmpRoot, "m5-new-big.json");
+    fs.writeFileSync(
+      m5NewOversized,
+      JSON.stringify({
+        page: "m5-overflow-page",
+        autoLayout: false,
+        items: [{ file: imgBig, section: "Fixed Box", slotKey: "card-big", title: "Card Big" }],
+      })
+    );
+    const m5Preview = runJson(["batch", "--manifest", m5NewOversized, "--dry-run"]);
+    assert.equal(m5Preview.sectionOverflows.length, 1, "Preview must predict overflow for newly added oversized item");
+
+    // Publish oversized card -> overflows, then shrink it back -> zero stale overflow!
+    const m5PubBig = runJson(["batch", "--manifest", m5NewOversized]);
+    assert.equal(m5PubBig.sectionOverflows.length, 1);
+
+    const m5Shrink = path.join(tmpRoot, "m5-shrink.json");
+    fs.writeFileSync(
+      m5Shrink,
+      JSON.stringify({
+        page: "m5-overflow-page",
+        autoLayout: false,
+        archiveSlots: ["card-big"],
+        items: [{ file: imgB, section: "Fixed Box", slotKey: "card-1", title: "Card 1" }],
+      })
+    );
+    const m5PubShrink = runJson(["batch", "--manifest", m5Shrink]);
+    assert.equal(m5PubShrink.sectionOverflows, undefined, "Publish must not report stale overflow once resolved");
   });
 });

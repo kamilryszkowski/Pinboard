@@ -286,8 +286,14 @@ export function computeDisplayLayout(
     let displayH = sec.height;
     if (secItems.length > 0) {
       const { maxRight, maxBottom } = layoutBucket(secItems, secShiftX, secShiftY);
-      displayW = Math.max(sec.width, maxRight - secDisplayX + SECTION_PAD_X);
-      displayH = Math.max(240, maxBottom - secDisplayY + SECTION_PAD_BOTTOM);
+      const needsWidthExpand = maxRight > secDisplayX + sec.width;
+      const needsHeightExpand = maxBottom > secDisplayY + sec.height;
+      displayW = needsWidthExpand
+        ? Math.max(sec.width, maxRight - secDisplayX + SECTION_PAD_X)
+        : sec.width;
+      displayH = needsHeightExpand
+        ? Math.max(sec.height, maxBottom - secDisplayY + SECTION_PAD_BOTTOM)
+        : sec.height;
     }
 
     sectionGeom.set(sec.id, { x: secDisplayX, y: secDisplayY, width: displayW, height: displayH });

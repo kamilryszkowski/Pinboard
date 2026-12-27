@@ -236,16 +236,26 @@ export function buildPageSnapshotHtml(detail: PageDetail, assetsDir: string): st
   const rootItems = detail.items.filter((it) => !it.sectionId);
   const freeComments = detail.comments.filter((c) => !c.itemId);
 
+  const referencedSectionIds = new Set(
+    detail.items
+      .filter((it) => it.kind === "reference" && it.refSectionId)
+      .map((it) => it.refSectionId as string)
+  );
+
   const sectionsHtml = detail.sections
     .map((sec) => {
       const secItems = detail.items.filter((it) => it.sectionId === sec.id);
-      if (secItems.length === 0) return "";
+      if (secItems.length === 0 && !referencedSectionIds.has(sec.id)) return "";
+      const cardsHtml =
+        secItems.length > 0
+          ? `<div class="cards">${secItems.map((it) => renderItemCard(it, detail.comments, assetsDir)).join("")}</div>`
+          : `<div class="missing">Empty section</div>`;
       return `<section id="section-${escapeHtml(sec.id)}" class="board-section">
         <div class="sec-head">
           <span class="sec-pill">${escapeHtml(sec.title)}</span>
           ${sec.description ? `<span class="sec-desc">${escapeHtml(sec.description)}</span>` : ""}
         </div>
-        <div class="cards">${secItems.map((it) => renderItemCard(it, detail.comments, assetsDir)).join("")}</div>
+        ${cardsHtml}
       </section>`;
     })
     .join("");

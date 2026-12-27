@@ -6,7 +6,14 @@ import zlib from "node:zlib";
 import type { CropBounds } from "../shared/types.js";
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const MAX_JPEG_DECODE_PIXELS = 64_000_000;
+const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+const MAX_JPEG_DECODE_PIXELS = 25_000_000;
+const MAX_JPEG_TOTAL_COEFFS = 32_000_000; // <= 64 MB aggregate Int16Array budget
+const MAX_JPEG_SCANS = 32;
+const MAX_FAILURE_CACHE_ENTRIES = 256;
+
+const FAILED_CROP_CACHE = new Map<string, string>();
+let cachedExternalDecoders: Array<{ cmd: string; kind: "sips" | "ffmpeg" | "magick" | "convert" }> | null = null;
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -167,7 +174,6 @@ class JpegBitReader {
   private bitsData = 0;
   private bitsCount = 0;
   private eof = false;
-  private overrunBits = 0;
 
   constructor(buf: Buffer, offset: number) {
     this.buf = buf;
@@ -186,18 +192,13 @@ class JpegBitReader {
     }
     if (this.eof || this.offset >= this.buf.length) {
       this.eof = true;
-      this.overrunBits++;
-      if (this.overrunBits > 16) {
-        throw new Error("Truncated JPEG entropy stream");
-      }
-      return 0;
+      throw new Error("Truncated JPEG entropy stream");
     }
     const b = this.buf[this.offset++];
     if (b === 0xff) {
       if (this.offset >= this.buf.length) {
         this.eof = true;
-        this.overrunBits++;
-        return 0;
+        throw new Error("Truncated JPEG marker in entropy stream");
       }
       const next = this.buf[this.offset++];
       if (next === 0x00) {
@@ -207,8 +208,7 @@ class JpegBitReader {
       }
       this.offset -= 2;
       this.eof = true;
-      this.overrunBits++;
-      return 0;
+      throw new Error("Unexpected JPEG marker in entropy stream");
     }
     this.bitsData = b;
     this.bitsCount = 7;
@@ -284,14 +284,51 @@ class JpegBitReader {
   }
 }
 
+function parseExifOrientation(buf: Buffer, segStart: number, segEnd: number): number | null {
+  if (segEnd - segStart < 14 || buf.toString("ascii", segStart, segStart + 6) !== "Exif\0\0") {
+    return null;
+  }
+  const tiffStart = segStart + 6;
+  const byteOrder = buf.toString("ascii", tiffStart, tiffStart + 2);
+  const le = byteOrder === "II";
+  const be = byteOrder === "MM";
+  if (!le && !be) return null;
+  const readU16 = (pos: number) => (le ? buf.readUInt16LE(pos) : buf.readUInt16BE(pos));
+  const readU32 = (pos: number) => (le ? buf.readUInt32LE(pos) : buf.readUInt32BE(pos));
+  const ifdOffset = readU32(tiffStart + 4);
+  const ifdPos = tiffStart + ifdOffset;
+  if (ifdPos < tiffStart || ifdPos + 2 > segEnd) return null;
+  const entryCount = readU16(ifdPos);
+  for (let i = 0; i < entryCount; i++) {
+    const ePos = ifdPos + 2 + i * 12;
+    if (ePos + 12 > segEnd) break;
+    if (readU16(ePos) === 0x0112 && readU16(ePos + 2) === 3) {
+      const val = readU16(ePos + 8);
+      return val >= 1 && val <= 8 ? val : null;
+    }
+  }
+  return null;
+}
+
+export interface DecodedJpegFrame {
+  rawWidth: number;
+  rawHeight: number;
+  width: number;
+  height: number;
+  orientation: number;
+  maxH: number;
+  maxV: number;
+  adobeTransform: number | null;
+  components: JpegFrameComponent[];
+  compQts: Int32Array[];
+}
+
 /**
- * Decodes a JPEG buffer and extracts only the requested pixel rectangle as packed 8-bit RGB.
- * Runs IDCT only on the 8x8 blocks overlapping `bounds`.
+ * Entropy-decodes a complete JPEG frame (requiring a valid EOI marker and complete scans)
+ * into DCT coefficient storage so multiple pins on the same revision can share one decode
+ * while running IDCT and color conversion only on the 8x8 blocks overlapping each crop.
  */
-export function decodeJpegRegionToRgb(
-  jpegBuffer: Buffer,
-  bounds: CropBounds
-): { width: number; height: number; rgb: Buffer } | null {
+export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
   if (jpegBuffer.length < 4 || jpegBuffer[0] !== 0xff || jpegBuffer[1] !== 0xd8) {
     return null;
   }
@@ -309,9 +346,11 @@ export function decodeJpegRegionToRgb(
   let mcusPerColumn = 0;
   let resetInterval = 0;
   let adobeTransform: number | null = null;
+  let orientation = 1;
   let components: JpegFrameComponent[] = [];
   const componentById = new Map<number, JpegFrameComponent>();
   let scanCount = 0;
+  let sawEoi = false;
 
   let offset = 2;
 
@@ -322,7 +361,10 @@ export function decodeJpegRegionToRgb(
       if (offset >= jpegBuffer.length) break;
 
       const marker = jpegBuffer[offset++];
-      if (marker === 0xd9) break; // EOI
+      if (marker === 0xd9) {
+        sawEoi = true;
+        break;
+      }
       if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
 
       if (offset + 2 > jpegBuffer.length) return null;
@@ -392,13 +434,15 @@ export function decodeJpegRegionToRgb(
         components = [];
         componentById.clear();
 
+        let totalCoeffInts = 0;
         for (const rc of rawComps) {
           const blocksPerLine = Math.ceil((Math.ceil(width / 8) * rc.h) / maxH);
           const blocksPerColumn = Math.ceil((Math.ceil(height / 8) * rc.v) / maxV);
           const blocksPerLineForMcu = mcusPerLine * rc.h;
           const blocksPerColumnForMcu = mcusPerColumn * rc.v;
-          const totalBlocks = blocksPerLineForMcu * blocksPerColumnForMcu;
-          if (totalBlocks * 64 > 256_000_000) return null;
+          const coeffCount = blocksPerLineForMcu * blocksPerColumnForMcu * 64;
+          totalCoeffInts += coeffCount;
+          if (totalCoeffInts > MAX_JPEG_TOTAL_COEFFS) return null;
           const comp: JpegFrameComponent = {
             id: rc.id,
             h: rc.h,
@@ -408,7 +452,7 @@ export function decodeJpegRegionToRgb(
             blocksPerColumn,
             blocksPerLineForMcu,
             blocksPerColumnForMcu,
-            coeffs: new Int16Array(totalBlocks * 64),
+            coeffs: new Int16Array(coeffCount),
             pred: 0,
           };
           components.push(comp);
@@ -438,12 +482,16 @@ export function decodeJpegRegionToRgb(
       } else if (marker === 0xdd) {
         if (segEnd - segStart < 2) return null;
         resetInterval = jpegBuffer.readUInt16BE(segStart);
+      } else if (marker === 0xe1) {
+        const parsedOrientation = parseExifOrientation(jpegBuffer, segStart, segEnd);
+        if (parsedOrientation !== null) orientation = parsedOrientation;
       } else if (marker === 0xee) {
         if (segEnd - segStart >= 12 && jpegBuffer.toString("ascii", segStart, segStart + 5) === "Adobe") {
           adobeTransform = jpegBuffer[segStart + 11];
         }
       } else if (marker === 0xda) {
         if (components.length === 0 || segEnd - segStart < 4) return null;
+        if (scanCount >= MAX_JPEG_SCANS) return null;
         const ns = jpegBuffer[segStart];
         if (ns < 1 || ns > components.length || segEnd - segStart < 1 + ns * 2 + 3) return null;
 
@@ -623,12 +671,21 @@ export function decodeJpegRegionToRgb(
         };
 
         let mcusUntilRestart = resetInterval;
+        const totalUnits =
+          ns === 1
+            ? scanComps[0].comp.blocksPerColumn * scanComps[0].comp.blocksPerLine
+            : mcusPerColumn * mcusPerLine;
+        let unitsDecoded = 0;
+
         const handleRestart = () => {
-          if (resetInterval <= 0) return;
+          unitsDecoded++;
+          if (resetInterval <= 0 || unitsDecoded >= totalUnits) return;
           mcusUntilRestart--;
           if (mcusUntilRestart === 0) {
             mcusUntilRestart = resetInterval;
-            reader.consumeRestartMarker();
+            if (!reader.consumeRestartMarker()) {
+              throw new Error("Missing expected JPEG restart marker");
+            }
             for (const sc of scanComps) sc.comp.pred = 0;
             eobrun = 0;
           }
@@ -665,13 +722,14 @@ export function decodeJpegRegionToRgb(
 
         scanCount++;
         offset = reader.advanceToNextMarker();
+        if (offset >= jpegBuffer.length) return null;
       }
     }
   } catch {
     return null;
   }
 
-  if (width < 1 || height < 1 || components.length === 0 || scanCount === 0) {
+  if (!sawEoi || width < 1 || height < 1 || components.length === 0 || scanCount === 0) {
     return null;
   }
 
@@ -682,6 +740,57 @@ export function decodeJpegRegionToRgb(
     compQts.push(qt);
   }
 
+  const swap = orientation >= 5 && orientation <= 8;
+  return {
+    rawWidth: width,
+    rawHeight: height,
+    width: swap ? height : width,
+    height: swap ? width : height,
+    orientation,
+    maxH,
+    maxV,
+    adobeTransform,
+    components,
+    compQts,
+  };
+}
+
+function mapOrientedToRaw(
+  x: number,
+  y: number,
+  rawW: number,
+  rawH: number,
+  orientation: number
+): [number, number] {
+  switch (orientation) {
+    case 2:
+      return [rawW - 1 - x, y];
+    case 3:
+      return [rawW - 1 - x, rawH - 1 - y];
+    case 4:
+      return [x, rawH - 1 - y];
+    case 5:
+      return [y, x];
+    case 6:
+      return [y, rawH - 1 - x];
+    case 7:
+      return [rawW - 1 - y, rawH - 1 - x];
+    case 8:
+      return [rawW - 1 - y, x];
+    default:
+      return [x, y];
+  }
+}
+
+/**
+ * Extracts only the requested pixel rectangle from an already-decoded JPEG frame,
+ * running IDCT and color conversion only on the 8x8 blocks overlapping `bounds`.
+ */
+export function cropDecodedJpegFrameToRgb(
+  frame: DecodedJpegFrame,
+  bounds: CropBounds
+): { width: number; height: number; rgb: Buffer } {
+  const { rawWidth, rawHeight, width, height, orientation, maxH, maxV, adobeTransform, components, compQts } = frame;
   const cx = Math.max(0, Math.min(width - 1, Math.round(bounds.x)));
   const cy = Math.max(0, Math.min(height - 1, Math.round(bounds.y)));
   const cw = Math.max(1, Math.min(width - cx, Math.round(bounds.width)));
@@ -716,29 +825,31 @@ export function decodeJpegRegionToRgb(
 
   for (let y = cy; y < cy + ch; y++) {
     for (let x = cx; x < cx + cw; x++) {
+      const [rx, ry] =
+        orientation === 1 ? [x, y] : mapOrientedToRaw(x, y, rawWidth, rawHeight, orientation);
       if (components.length === 1) {
-        const g = getSample(0, x, y);
+        const g = getSample(0, rx, ry);
         rgb[outPos++] = g;
         rgb[outPos++] = g;
         rgb[outPos++] = g;
       } else if (components.length === 3) {
         if (isRgb3) {
-          rgb[outPos++] = getSample(0, x, y);
-          rgb[outPos++] = getSample(1, x, y);
-          rgb[outPos++] = getSample(2, x, y);
+          rgb[outPos++] = getSample(0, rx, ry);
+          rgb[outPos++] = getSample(1, rx, ry);
+          rgb[outPos++] = getSample(2, rx, ry);
         } else {
-          const Y = getSample(0, x, y);
-          const Cb = getSample(1, x, y) - 128;
-          const Cr = getSample(2, x, y) - 128;
+          const Y = getSample(0, rx, ry);
+          const Cb = getSample(1, rx, ry) - 128;
+          const Cr = getSample(2, rx, ry) - 128;
           rgb[outPos++] = clampByte(Math.round(Y + 1.402 * Cr));
           rgb[outPos++] = clampByte(Math.round(Y - 0.344136 * Cb - 0.714136 * Cr));
           rgb[outPos++] = clampByte(Math.round(Y + 1.772 * Cb));
         }
       } else {
-        let c = getSample(0, x, y);
-        let m = getSample(1, x, y);
-        let ye = getSample(2, x, y);
-        const k = getSample(3, x, y);
+        let c = getSample(0, rx, ry);
+        let m = getSample(1, rx, ry);
+        let ye = getSample(2, rx, ry);
+        const k = getSample(3, rx, ry);
         if (adobeTransform === 2) {
           const Y = c;
           const Cb = m - 128;
@@ -755,6 +866,19 @@ export function decodeJpegRegionToRgb(
   }
 
   return { width: cw, height: ch, rgb };
+}
+
+/**
+ * Decodes a JPEG frame (entropy decoding covers the full frame) and runs IDCT / color
+ * conversion only on the 8x8 blocks overlapping `bounds`, returning packed 8-bit RGB.
+ */
+export function decodeJpegRegionToRgb(
+  jpegBuffer: Buffer,
+  bounds: CropBounds
+): { width: number; height: number; rgb: Buffer } | null {
+  const frame = decodeJpegFrame(jpegBuffer);
+  if (!frame) return null;
+  return cropDecodedJpegFrameToRgb(frame, bounds);
 }
 
 /**
@@ -981,8 +1105,9 @@ export function cropPngBuffer(pngBuffer: Buffer, bounds: CropBounds): Buffer | n
 }
 
 /**
- * Pure-JS zero-dependency JPEG cropper: decodes only the overlapping 8x8 DCT blocks
- * and writes a PNG close-up buffer. Works identically on Linux, macOS, and Windows.
+ * Pure-JS zero-dependency JPEG cropper: entropy-decodes the full frame (requiring valid EOI)
+ * and runs IDCT / RGB conversion only on the 8x8 DCT blocks overlapping `bounds`, writing a
+ * PNG close-up buffer. Works identically on Linux, macOS, and Windows.
  */
 export function cropJpegBuffer(jpegBuffer: Buffer, bounds: CropBounds): Buffer | null {
   const decoded = decodeJpegRegionToRgb(jpegBuffer, bounds);
@@ -990,15 +1115,25 @@ export function cropJpegBuffer(jpegBuffer: Buffer, bounds: CropBounds): Buffer |
   return encodeRgbToPng(decoded.rgb, decoded.width, decoded.height);
 }
 
-function isValidPngFile(filePath: string): boolean {
+function isValidPngFile(filePath: string, expectedBounds?: CropBounds): boolean {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size < 33) return false;
+    if (!stat.isFile() || stat.size < 45) return false;
     const fd = fs.openSync(filePath, "r");
     try {
-      const head = Buffer.alloc(8);
-      const read = fs.readSync(fd, head, 0, 8, 0);
-      return read === 8 && head.equals(PNG_SIG);
+      const head = Buffer.alloc(33);
+      if (fs.readSync(fd, head, 0, 33, 0) !== 33) return false;
+      if (!head.subarray(0, 8).equals(PNG_SIG)) return false;
+      if (head.readUInt32BE(8) !== 13 || head.toString("ascii", 12, 16) !== "IHDR") return false;
+      const w = head.readUInt32BE(16);
+      const h = head.readUInt32BE(20);
+      if (w < 1 || h < 1) return false;
+      if (expectedBounds && (w !== expectedBounds.width || h !== expectedBounds.height)) {
+        return false;
+      }
+      const tail = Buffer.alloc(12);
+      if (fs.readSync(fd, tail, 0, 12, stat.size - 12) !== 12) return false;
+      return tail.equals(PNG_IEND_CHUNK);
     } finally {
       fs.closeSync(fd);
     }
@@ -1022,13 +1157,43 @@ function writeBufferAtomically(targetPath: string, data: Buffer): void {
   }
 }
 
-function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds: CropBounds): boolean {
-  const attempts: Array<{ cmd: string; args: (tmpPath: string) => string[] }> = [];
+function isCommandOnPath(cmd: string): boolean {
+  if (path.isAbsolute(cmd)) return fs.existsSync(cmd);
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const full = path.join(dir, cmd);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      return true;
+    } catch {
+      // continue
+    }
+  }
+  return false;
+}
 
+function getAvailableExternalDecoders(): Array<{ cmd: string; kind: "sips" | "ffmpeg" | "magick" | "convert" }> {
+  if (cachedExternalDecoders) return cachedExternalDecoders;
+  const list: Array<{ cmd: string; kind: "sips" | "ffmpeg" | "magick" | "convert" }> = [];
   if (process.platform === "darwin" && fs.existsSync("/usr/bin/sips")) {
-    attempts.push({
-      cmd: "/usr/bin/sips",
-      args: (tmpPath) => [
+    list.push({ cmd: "/usr/bin/sips", kind: "sips" });
+  }
+  for (const kind of ["ffmpeg", "magick", "convert"] as const) {
+    if (isCommandOnPath(kind)) {
+      list.push({ cmd: kind, kind });
+    }
+  }
+  cachedExternalDecoders = list;
+  return list;
+}
+
+function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds: CropBounds): boolean {
+  const decoders = getAvailableExternalDecoders();
+  for (const dec of decoders) {
+    const tmpPath = `${cropFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.png`;
+    let args: string[];
+    if (dec.kind === "sips") {
+      args = [
         "-c",
         String(bounds.height),
         String(bounds.width),
@@ -1041,14 +1206,9 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
         sourcePath,
         "--out",
         tmpPath,
-      ],
-    });
-  }
-
-  attempts.push(
-    {
-      cmd: "ffmpeg",
-      args: (tmpPath) => [
+      ];
+    } else if (dec.kind === "ffmpeg") {
+      args = [
         "-v",
         "error",
         "-y",
@@ -1061,35 +1221,21 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
         "-c:v",
         "png",
         tmpPath,
-      ],
-    },
-    {
-      cmd: "magick",
-      args: (tmpPath) => [
+      ];
+    } else {
+      args = [
         `${sourcePath}[0]`,
+        "-auto-orient",
         "-crop",
         `${bounds.width}x${bounds.height}+${bounds.x}+${bounds.y}`,
         "+repage",
         `png:${tmpPath}`,
-      ],
-    },
-    {
-      cmd: "convert",
-      args: (tmpPath) => [
-        `${sourcePath}[0]`,
-        "-crop",
-        `${bounds.width}x${bounds.height}+${bounds.x}+${bounds.y}`,
-        "+repage",
-        `png:${tmpPath}`,
-      ],
+      ];
     }
-  );
 
-  for (const attempt of attempts) {
-    const tmpPath = `${cropFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.png`;
     try {
-      execFileSync(attempt.cmd, attempt.args(tmpPath), { stdio: "ignore", timeout: 5000 });
-      if (isValidPngFile(tmpPath)) {
+      execFileSync(dec.cmd, args, { stdio: "ignore", timeout: 5000 });
+      if (isValidPngFile(tmpPath, bounds)) {
         try {
           fs.chmodSync(tmpPath, 0o600);
         } catch {
@@ -1099,7 +1245,7 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
         return true;
       }
     } catch {
-      // Tool missing or failed to decode — try next fallback
+      // Tool failed to decode — try next available fallback
     }
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -1109,6 +1255,14 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
   }
 
   return false;
+}
+
+function recordFailureCache(key: string, reason: string): void {
+  if (FAILED_CROP_CACHE.size >= MAX_FAILURE_CACHE_ENTRIES) {
+    const oldest = FAILED_CROP_CACHE.keys().next().value;
+    if (oldest !== undefined) FAILED_CROP_CACHE.delete(oldest);
+  }
+  FAILED_CROP_CACHE.set(key, reason);
 }
 
 export interface CommentCropOptions {
@@ -1123,6 +1277,8 @@ export interface CommentCropOptions {
   width?: number | null;
   height?: number | null;
   disableExternalDecoders?: boolean;
+  /** Optional request-scoped cache so multiple pins on the same JPEG revision decode once. */
+  decodedJpegCache?: Map<string, DecodedJpegFrame | null>;
 }
 
 export interface CommentCropResult {
@@ -1175,17 +1331,33 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     .digest("hex")
     .slice(0, 16);
   const cropFilePath = path.join(opts.cropsDir, `crop-${key}.png`);
-  if (isValidPngFile(cropFilePath)) {
+  if (isValidPngFile(cropFilePath, bounds)) {
     return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
   }
 
   const sourcePath = path.join(opts.assetsDir, path.basename(opts.assetFilename));
-  if (!fs.existsSync(sourcePath)) {
+  let srcStat: fs.Stats;
+  try {
+    srcStat = fs.statSync(sourcePath);
+    if (!srcStat.isFile()) {
+      return {
+        cropFilePath: null,
+        cropBounds: bounds,
+        cropUnavailableReason: "Source image file not found on disk",
+      };
+    }
+  } catch {
     return {
       cropFilePath: null,
       cropBounds: bounds,
       cropUnavailableReason: "Source image file not found on disk",
     };
+  }
+
+  const failureKey = `${sourcePath}:${srcStat.mtimeMs}:${srcStat.size}:${mime}:${opts.disableExternalDecoders ? "noext" : "ext"}`;
+  const cachedFailure = FAILED_CROP_CACHE.get(failureKey);
+  if (cachedFailure) {
+    return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: cachedFailure };
   }
 
   try {
@@ -1201,39 +1373,41 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
-      return {
-        cropFilePath: null,
-        cropBounds: bounds,
-        cropUnavailableReason: "Failed to decode PNG image",
-      };
+      const reason = "Failed to decode PNG image";
+      recordFailureCache(failureKey, reason);
+      return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
     }
 
     if (mime === "image/jpeg") {
-      const buf = fs.readFileSync(sourcePath);
-      const cropped = cropJpegBuffer(buf, bounds);
-      if (cropped) {
+      let frame: DecodedJpegFrame | null;
+      if (opts.decodedJpegCache?.has(sourcePath)) {
+        frame = opts.decodedJpegCache.get(sourcePath) ?? null;
+      } else {
+        const buf = fs.readFileSync(sourcePath);
+        frame = decodeJpegFrame(buf);
+        opts.decodedJpegCache?.set(sourcePath, frame);
+      }
+      if (frame) {
+        const decoded = cropDecodedJpegFrameToRgb(frame, bounds);
+        const cropped = encodeRgbToPng(decoded.rgb, decoded.width, decoded.height);
         writeBufferAtomically(cropFilePath, cropped);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
-      return {
-        cropFilePath: null,
-        cropBounds: bounds,
-        cropUnavailableReason: "Failed to decode JPEG image",
-      };
+      const reason = "Failed to decode JPEG image";
+      recordFailureCache(failureKey, reason);
+      return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
     }
 
     if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
       return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
     }
 
-    return {
-      cropFilePath: null,
-      cropBounds: bounds,
-      cropUnavailableReason: `No local image decoder available for ${mime || "unknown format"} on ${process.platform}`,
-    };
+    const reason = `No local image decoder available for ${mime || "unknown format"} on ${process.platform}`;
+    recordFailureCache(failureKey, reason);
+    return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
   } catch (err) {
     return {
       cropFilePath: null,

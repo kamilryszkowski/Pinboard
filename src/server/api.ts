@@ -25,6 +25,7 @@ import {
   autoLayoutPage,
   checkSectionOverflow,
   computeNextPlacement,
+  findCollisionFreePlacement,
   fitSectionBounds,
   type LayoutMode,
 } from "./layout.js";
@@ -665,6 +666,19 @@ async function handleRequest(
     }
   }
 
+  const pageSectionsOverflowMatch = pathname.match(/^\/api\/pages\/([^/]+)\/sections\/overflow$/);
+  if (pageSectionsOverflowMatch && method === "GET") {
+    const pageId = safeDecode(pageSectionsOverflowMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const overflows = db
+      .listSections(pageId)
+      .map((sec) => checkSectionOverflow(db, sec.id))
+      .filter((r): r is NonNullable<typeof r> => Boolean(r?.overflows));
+    sendJson(res, 200, { overflows });
+    return;
+  }
+
   const sectionFitMatch = pathname.match(/^\/api\/sections\/([^/]+)\/fit$/);
   if (sectionFitMatch && method === "POST") {
     const sectionId = safeDecode(sectionFitMatch[1]);
@@ -851,32 +865,51 @@ async function handleRequest(
       existingForSlot?.title ||
       (body.filename ? path.basename(body.filename, path.extname(body.filename)) : "Visual");
 
-    const result = db.createOrUpdateImageItem({
-      pageId,
-      sectionId,
-      slotKey: body.slotKey,
-      replaceItemId: body.replaceItemId,
-      title,
-      caption: body.caption,
-      sourcePath: body.sourcePath,
-      badge: body.badge,
-      pairGroup,
-      x,
-      y,
-      width,
-      height,
-      assetFilename,
-      contentHash,
-      mimeType: meta.mimeType,
-      byteSize: buffer.length,
-      naturalWidth: meta.width,
-      naturalHeight: meta.height,
-      revisionLabel: body.revisionLabel,
-      commitSha: body.commitSha,
-      seedIfEmpty: body.seedIfEmpty,
-      actor: body.actor,
-      actorType: body.actorType,
-    });
+    const wasArchivedBeforeUpload = Boolean(existingForSlot?.archivedAt);
+    let result: ReturnType<PinboardDB["createOrUpdateImageItem"]>;
+    try {
+      result = db.createOrUpdateImageItem({
+        pageId,
+        sectionId,
+        slotKey: body.slotKey,
+        replaceItemId: body.replaceItemId,
+        title,
+        caption: body.caption,
+        sourcePath: body.sourcePath,
+        badge: body.badge,
+        pairGroup,
+        x,
+        y,
+        width,
+        height,
+        assetFilename,
+        contentHash,
+        mimeType: meta.mimeType,
+        byteSize: buffer.length,
+        naturalWidth: meta.width,
+        naturalHeight: meta.height,
+        revisionLabel: body.revisionLabel,
+        commitSha: body.commitSha,
+        seedIfEmpty: body.seedIfEmpty,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : "Invalid image upload");
+    }
+
+    if (wasArchivedBeforeUpload && body.x === undefined && body.y === undefined) {
+      const placement = findCollisionFreePlacement(db, result.item);
+      if (placement.repositioned) {
+        result.item = db.updateItem(result.item.id, {
+          x: placement.x,
+          y: placement.y,
+          actor: body.actor,
+          actorType: body.actorType,
+          silentHistory: true,
+        })!;
+      }
+    }
 
     let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
     const effectiveSectionId = result.item.sectionId ?? sectionId;
@@ -976,20 +1009,39 @@ async function handleRequest(
       y = y ?? pos.y;
     }
 
-    const item = db.createNoteItem({
-      pageId,
-      sectionId,
-      slotKey: body.slotKey,
-      title: body.title || "Review Note",
-      body: body.body || "",
-      color: body.color,
-      x,
-      y,
-      width,
-      height,
-      actor: body.actor,
-      actorType: body.actorType,
-    });
+    const wasArchivedNote = Boolean(existingNote?.archivedAt);
+    let item: ReturnType<PinboardDB["createNoteItem"]>;
+    try {
+      item = db.createNoteItem({
+        pageId,
+        sectionId,
+        slotKey: body.slotKey,
+        title: body.title || "Review Note",
+        body: body.body || "",
+        color: body.color,
+        x,
+        y,
+        width,
+        height,
+        actor: body.actor,
+        actorType: body.actorType,
+      });
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : "Invalid note item");
+    }
+
+    if (wasArchivedNote && body.x === undefined && body.y === undefined) {
+      const placement = findCollisionFreePlacement(db, item);
+      if (placement.repositioned) {
+        item = db.updateItem(item.id, {
+          x: placement.x,
+          y: placement.y,
+          actor: body.actor,
+          actorType: body.actorType,
+          silentHistory: true,
+        })!;
+      }
+    }
 
     let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
     const effectiveSectionId = item.sectionId ?? sectionId;
@@ -1100,6 +1152,7 @@ async function handleRequest(
       y = y ?? pos.y;
     }
 
+    const wasArchivedRef = Boolean(existingRef?.archivedAt);
     let result: ReturnType<PinboardDB["createOrUpdateReferenceItem"]>;
     try {
       result = db.createOrUpdateReferenceItem({
@@ -1122,6 +1175,19 @@ async function handleRequest(
       });
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : "Invalid reference item");
+    }
+
+    if (wasArchivedRef && body.x === undefined && body.y === undefined) {
+      const placement = findCollisionFreePlacement(db, result.item);
+      if (placement.repositioned) {
+        result.item = db.updateItem(result.item.id, {
+          x: placement.x,
+          y: placement.y,
+          actor: body.actor,
+          actorType: body.actorType,
+          silentHistory: true,
+        })!;
+      }
     }
 
     let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
@@ -1180,6 +1246,8 @@ async function handleRequest(
         refSectionId?: string | null;
         archived?: boolean;
         archivedReason?: string | null;
+        expectedPageId?: string;
+        fitSection?: boolean;
         actor?: string;
         actorType?: ActorType;
       }>(req);
@@ -1187,6 +1255,8 @@ async function handleRequest(
       assertFiniteOptional(body.y, "y");
       assertFiniteOptional(body.width, "width");
       assertFiniteOptional(body.height, "height");
+      const beforeItem = db.getItem(itemId);
+      const wasArchived = Boolean(beforeItem?.archivedAt);
       let item: ReturnType<PinboardDB["updateItem"]>;
       try {
         item = db.updateItem(itemId, body);
@@ -1194,8 +1264,37 @@ async function handleRequest(
         throw new HttpError(400, err instanceof Error ? err.message : "Invalid item update");
       }
       if (!item) throw new HttpError(404, "Item not found");
+
+      let repositioned = false;
+      let sectionOverflow: ReturnType<typeof checkSectionOverflow> = null;
+      if (wasArchived && body.archived === false && body.x === undefined && body.y === undefined) {
+        const placement = findCollisionFreePlacement(db, item);
+        if (placement.repositioned) {
+          repositioned = true;
+          item = db.updateItem(item.id, {
+            x: placement.x,
+            y: placement.y,
+            actor: body.actor,
+            actorType: body.actorType,
+            silentHistory: true,
+          })!;
+        }
+        if (item.sectionId) {
+          if (body.fitSection === false) {
+            const report = checkSectionOverflow(db, item.sectionId);
+            if (report?.overflows) sectionOverflow = report;
+          } else {
+            fitSectionBounds(db, item.sectionId, { expandOnly: true, onlyIfOverflow: true });
+          }
+        }
+      }
+
       events.broadcast({ type: "page:changed", pageId: item.pageId });
-      sendJson(res, 200, { item });
+      sendJson(res, 200, {
+        item,
+        ...(repositioned ? { repositioned: true } : {}),
+        ...(sectionOverflow ? { sectionOverflow } : {}),
+      });
       return;
     }
     if (method === "DELETE") {
