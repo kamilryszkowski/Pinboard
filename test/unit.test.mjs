@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -922,6 +923,52 @@ describe("Shared utilities & image metadata unit tests", () => {
       assert.equal(largeTruncRes.cropFilePath, null);
       assert.ok(largeTruncRes.cropBounds);
       assert.ok(largeTruncRes.cropUnavailableReason?.includes("truncated"));
+
+      // Large valid 4:2:0 JPEG exceeding built-in coefficient budget (2000x5600) with odd-width crop (301x320):
+      // when ffmpeg is installed, `exact=1` must produce exact 301x320 PNG instead of rounding to 300x320.
+      const hasFfmpeg =
+        spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
+      if (hasFfmpeg) {
+        const bigValidPath = path.join(assetsDir, "big-valid-420.jpg");
+        const gen = spawnSync(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e64c8:s=2000x5600",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj420p",
+            bigValidPath,
+          ],
+          { stdio: "ignore" }
+        );
+        if (gen.status === 0 && fs.existsSync(bigValidPath)) {
+          const oddCropRes = resolveCommentCrop({
+            assetsDir,
+            cropsDir,
+            assetFilename: "big-valid-420.jpg",
+            mimeType: "image/jpeg",
+            naturalWidth: 2000,
+            naturalHeight: 5600,
+            x: 10,
+            y: 10,
+            width: 15.05, // 2000 * 0.1505 = 301 (odd width!)
+            height: 5.72, // ~320
+            disableExternalDecoders: false,
+          });
+          assert.ok(oddCropRes.cropFilePath && fs.existsSync(oddCropRes.cropFilePath), "Expected exact odd-width ffmpeg crop to succeed");
+          assert.equal(oddCropRes.cropUnavailableReason, null);
+          const oddPngMeta = parseImageMetadata(fs.readFileSync(oddCropRes.cropFilePath), "crop.png");
+          assert.equal(oddPngMeta.width, oddCropRes.cropBounds.width);
+          assert.equal(oddPngMeta.height, oddCropRes.cropBounds.height);
+        }
+      }
 
       // Progressive (SOF2) JPEG: valid multi-scan (DC scan + AC scan + EOI) decodes accurately,
       // while truncated progressive (DC scan only, missing EOI) is rejected cleanly!

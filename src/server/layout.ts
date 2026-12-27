@@ -222,50 +222,107 @@ export function fitSectionBounds(
 }
 
 /**
- * When a section grows downward (e.g. after restoring a card), shifts any sections
- * stacked below it in the same horizontal span downward (along with their child items)
- * so sections and their contents never overlap.
+ * When a section grows rightward and/or downward (e.g. after restoring a card or pair),
+ * shifts any overlapping neighboring sections (along with their child items) right and/or
+ * down so sections and their contents never overlap.
  */
-export function pushOverlappingSectionsDown(
+export function pushOverlappingSections(
   db: PinboardDB,
   expandedSectionId: string,
+  prevBounds: { x: number; y: number; width: number; height: number },
   actor = "System",
   actorType: "human" | "ai" = "ai"
 ): void {
-  const sections = db.listSections(db.getSection(expandedSectionId)?.pageId || "");
+  const expanded = db.getSection(expandedSectionId);
+  if (!expanded) return;
+  const grewRight = expanded.x + expanded.width > prevBounds.x + prevBounds.width;
+  const grewDown = expanded.y + expanded.height > prevBounds.y + prevBounds.height;
+  if (!grewRight && !grewDown) return;
+
+  const sections = db.listSections(expanded.pageId);
   if (sections.length < 2) return;
   const byId = new Map(sections.map((s) => [s.id, { ...s }]));
-  const queue = [expandedSectionId];
+
+  interface PushStep {
+    id: string;
+    axis: "right" | "down" | "both";
+    prevRight: number;
+    prevBottom: number;
+  }
+  const queue: PushStep[] = [
+    {
+      id: expandedSectionId,
+      axis: grewRight && grewDown ? "both" : grewRight ? "right" : "down",
+      prevRight: prevBounds.x + prevBounds.width,
+      prevBottom: prevBounds.y + prevBounds.height,
+    },
+  ];
 
   while (queue.length > 0) {
-    const curId = queue.shift()!;
-    const cur = byId.get(curId);
+    const step = queue.shift()!;
+    const cur = byId.get(step.id);
     if (!cur) continue;
+    const curRight = cur.x + cur.width;
     const curBottom = cur.y + cur.height;
 
-    const candidates = Array.from(byId.values())
-      .filter(
-        (other) =>
-          other.id !== cur.id &&
-          other.y >= cur.y &&
-          other.x < cur.x + cur.width &&
-          other.x + other.width > cur.x
-      )
-      .sort((a, b) => a.y - b.y);
+    if (step.axis === "right" || step.axis === "both") {
+      const rightCandidates = Array.from(byId.values())
+        .filter(
+          (other) =>
+            other.id !== cur.id &&
+            other.y < curBottom &&
+            other.y + other.height > cur.y &&
+            (step.axis === "both" ? other.x >= step.prevRight - 1 || other.y < step.prevBottom : other.x >= cur.x)
+        )
+        .sort((a, b) => a.x - b.x);
 
-    for (const other of candidates) {
-      const minY = curBottom + SECTION_GAP_Y;
-      if (other.y < minY) {
-        const dy = minY - other.y;
-        db.updateSection(other.id, {
-          y: minY,
-          moveChildrenBy: { dx: 0, dy },
-          actor,
-          actorType,
-          silentHistory: true,
-        });
-        other.y = minY;
-        queue.push(other.id);
+      for (const other of rightCandidates) {
+        const minX = curRight + SECTION_GAP_X;
+        if (other.x < minX) {
+          const dx = minX - other.x;
+          const prevRight = other.x + other.width;
+          const prevBottom = other.y + other.height;
+          db.updateSection(other.id, {
+            x: minX,
+            moveChildrenBy: { dx, dy: 0 },
+            actor,
+            actorType,
+            silentHistory: true,
+          });
+          other.x = minX;
+          queue.push({ id: other.id, axis: "right", prevRight, prevBottom });
+        }
+      }
+    }
+
+    if (step.axis === "down" || step.axis === "both") {
+      const downCandidates = Array.from(byId.values())
+        .filter(
+          (other) =>
+            other.id !== cur.id &&
+            other.x < curRight &&
+            other.x + other.width > cur.x &&
+            other.y >= cur.y &&
+            (step.axis === "both" ? other.y >= step.prevBottom - 1 || other.x < step.prevRight : true)
+        )
+        .sort((a, b) => a.y - b.y);
+
+      for (const other of downCandidates) {
+        const minY = curBottom + SECTION_GAP_Y;
+        if (other.y < minY) {
+          const dy = minY - other.y;
+          const prevRight = other.x + other.width;
+          const prevBottom = other.y + other.height;
+          db.updateSection(other.id, {
+            y: minY,
+            moveChildrenBy: { dx: 0, dy },
+            actor,
+            actorType,
+            silentHistory: true,
+          });
+          other.y = minY;
+          queue.push({ id: other.id, axis: "down", prevRight, prevBottom });
+        }
       }
     }
   }

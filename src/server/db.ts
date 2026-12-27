@@ -1887,6 +1887,21 @@ export class PinboardDB {
   deleteItem(itemId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getItem(itemId);
     if (!existing) return false;
+    if (!existing.archivedAt) {
+      const activeReferrers = this.listItems(existing.pageId).filter(
+        (other) =>
+          other.id !== existing.id &&
+          other.kind === "reference" &&
+          (other.refItemId === existing.id ||
+            (existing.slotKey != null && other.refSlotKey === existing.slotKey))
+      );
+      if (activeReferrers.length > 0) {
+        const labels = activeReferrers.map((r) => r.slotKey || r.title).join(", ");
+        throw new Error(
+          `Cannot delete "${existing.title}" because active reference(s) still target it: ${labels}. Delete, archive, or retarget those references first.`
+        );
+      }
+    }
     const page = this.getPageById(existing.pageId);
     this.db.prepare(`DELETE FROM items WHERE id = ?`).run(existing.id);
     this.reconcileActiveRoundsForPage(existing.pageId);

@@ -1566,4 +1566,212 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     const sideRestorePub = runJson(["batch", "--manifest", restoreSide1]);
     assert.equal(sideRestorePub.sectionOverflows, undefined, "Publish must not report overflow for restored side-1");
   });
+
+  it("Round 4 review regressions: relative repoPath, unchanged-ref DAG retargeting, deferred/new-section overflow parity, horizontal pair restore, delete-item ref guard, slot-to-section ref diff", async () => {
+    const boxesOverlap = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+
+    // 1. Relative repoPath: "." must resolve against the CLI CWD, NOT the daemon CWD
+    const relAInit = path.join(tmpRoot, "r4-rel-a.json");
+    fs.writeFileSync(
+      relAInit,
+      JSON.stringify({
+        page: "r4-shared-rel",
+        notes: [{ slotKey: "repo-a-keep", title: "Repo A Card", body: "Belongs to repo A" }],
+      })
+    );
+    runJson(["batch", "--manifest", relAInit]);
+
+    const repoBDir = path.join(tmpRoot, "r4-repo-b");
+    fs.mkdirSync(repoBDir, { recursive: true });
+    const relBManifest = path.join(repoBDir, "r4-rel-b.json");
+    fs.writeFileSync(
+      relBManifest,
+      JSON.stringify({
+        repoPath: ".",
+        page: "r4-shared-rel",
+        archiveOmitted: true,
+        notes: [{ slotKey: "repo-b-card", title: "Repo B Card", body: "Belongs to repo B" }],
+      })
+    );
+    const relBPrev = runJson(["batch", "--manifest", relBManifest, "--dry-run"], repoBDir);
+    assert.equal(relBPrev.summary.toArchive, 0);
+    const relBPub = runJson(["batch", "--manifest", relBManifest], repoBDir);
+    assert.equal(relBPub.archived, undefined);
+    // Verify Repo A's card was NOT touched
+    const repoAAfter = runJson(["export", "--page", "r4-shared-rel", "--format", "json"]);
+    assert.equal(repoAAfter.items.some((i) => i.slotKey === "repo-a-keep"), true);
+
+    // 2. Unchanged intermediate ref DAG retargeting: C -> B -> A -> D, submit A -> C & B -> D while archiving E
+    const dagInit = path.join(tmpRoot, "r4-dag-init.json");
+    fs.writeFileSync(
+      dagInit,
+      JSON.stringify({
+        page: "r4-dag",
+        notes: [
+          { slotKey: "node-d", title: "D", body: "Root target" },
+          { slotKey: "node-e", title: "E", body: "Unrelated" },
+        ],
+        items: [
+          { refSlotKey: "node-d", slotKey: "node-a", title: "A" },
+          { refSlotKey: "node-a", slotKey: "node-b", title: "B" },
+          { refSlotKey: "node-b", slotKey: "node-c", title: "C" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", dagInit]);
+
+    const dagRetarget = path.join(tmpRoot, "r4-dag-retarget.json");
+    fs.writeFileSync(
+      dagRetarget,
+      JSON.stringify({
+        page: "r4-dag",
+        archiveSlots: ["node-e"],
+        items: [
+          { refSlotKey: "node-c", slotKey: "node-a", title: "A" },
+          { refSlotKey: "node-d", slotKey: "node-b", title: "B" },
+        ],
+      })
+    );
+    const dagPrev = runJson(["batch", "--manifest", dagRetarget, "--dry-run"]);
+    assert.equal(dagPrev.summary.toArchive, 1);
+    const dagPub = runJson(["batch", "--manifest", dagRetarget]);
+    assert.equal(dagPub.archived.length, 1);
+    const dagExport = runJson(["export", "--page", "r4-dag", "--format", "json"]);
+    assert.equal(dagExport.items.find((i) => i.slotKey === "node-a")?.refSlotKey, "node-c");
+    assert.equal(dagExport.items.find((i) => i.slotKey === "node-b")?.refSlotKey, "node-d");
+    assert.equal(dagExport.items.find((i) => i.slotKey === "node-c")?.refSlotKey, "node-b");
+
+    // 6. Deleting a referenced item must be rejected with HTTP 400 (no dangling refs left behind)
+    const nodeDId = dagExport.items.find((i) => i.slotKey === "node-d").id;
+    const delRes = await fetch(`http://127.0.0.1:${port}/api/items/${encodeURIComponent(nodeDId)}`, {
+      method: "DELETE",
+    });
+    assert.equal(delRes.status, 400);
+    const dagAfterDel = runJson(["export", "--page", "r4-dag", "--format", "json"]);
+    assert.equal(dagAfterDel.items.some((i) => i.slotKey === "node-d"), true);
+
+    // 3a. Deferred Stage C archive overflow parity
+    const defInit = path.join(tmpRoot, "r4-def-init.json");
+    fs.writeFileSync(
+      defInit,
+      JSON.stringify({
+        page: "r4-def-overflow",
+        sections: [{ title: "DefBox" }, { title: "RefBox" }],
+        notes: [{ slotKey: "def-old", section: "DefBox", title: "Old", body: "Old body" }],
+        items: [{ refSlotKey: "def-old", section: "RefBox", slotKey: "def-ref", title: "Ref" }],
+      })
+    );
+    runJson(["batch", "--manifest", defInit]);
+
+    const defReplace = path.join(tmpRoot, "r4-def-replace.json");
+    fs.writeFileSync(
+      defReplace,
+      JSON.stringify({
+        page: "r4-def-overflow",
+        autoLayout: false,
+        archiveSlots: ["def-old"],
+        notes: [{ slotKey: "def-new", section: "DefBox", title: "New", body: "New body" }],
+        items: [{ refSlotKey: "def-new", section: "RefBox", slotKey: "def-ref", title: "Ref" }],
+      })
+    );
+    const defPrev = runJson(["batch", "--manifest", defReplace, "--dry-run"]);
+    const defPub = runJson(["batch", "--manifest", defReplace]);
+    assert.equal(Boolean(defPrev.sectionOverflows?.length), Boolean(defPub.sectionOverflows?.length));
+    assert.equal(
+      defPrev.sectionOverflows?.[0]?.items?.[0]?.overflowRight,
+      defPub.sectionOverflows?.[0]?.items?.[0]?.overflowRight
+    );
+
+    // 3b. Newly created section overflow prediction with autoLayout: false
+    const newSecOverflow = path.join(tmpRoot, "r4-new-sec-overflow.json");
+    fs.writeFileSync(
+      newSecOverflow,
+      JSON.stringify({
+        page: "r4-new-sec-ovf",
+        autoLayout: false,
+        sections: [{ title: "FreshBox" }],
+        notes: [
+          { slotKey: "f1", section: "FreshBox", title: "N1", body: "One" },
+          { slotKey: "f2", section: "FreshBox", title: "N2", body: "Two" },
+          { slotKey: "f3", section: "FreshBox", title: "N3", body: "Three" },
+        ],
+      })
+    );
+    const newSecPrev = runJson(["batch", "--manifest", newSecOverflow, "--dry-run"]);
+    const newSecPub = runJson(["batch", "--manifest", newSecOverflow]);
+    assert.ok(newSecPrev.sectionOverflows?.length > 0, "Preview must predict overflow on newly created section");
+    assert.ok(newSecPub.sectionOverflows?.length > 0, "Publish must report overflow on newly created section");
+    assert.equal(
+      newSecPrev.sectionOverflows[0].items[0].overflowRight,
+      newSecPub.sectionOverflows[0].items[0].overflowRight
+    );
+
+    // 4. Restoring a wide pair card pushes adjacent column rightward (zero horizontal overlap)
+    const imgWideA = path.join(tmpRoot, "r4-wide-a.png");
+    const imgWideB = path.join(tmpRoot, "r4-wide-b.png");
+    fs.writeFileSync(imgWideA, makeSolidPng(1200, 600, () => [40, 120, 220]));
+    fs.writeFileSync(imgWideB, makeSolidPng(1200, 600, () => [220, 100, 40]));
+    const pairInit = path.join(tmpRoot, "r4-pair-cols.json");
+    fs.writeFileSync(
+      pairInit,
+      JSON.stringify({
+        page: "r4-pair-cols",
+        columns: [["Left Col"], ["Right Col"]],
+        items: [
+          { file: imgWideA, section: "Left Col", group: "wide-pair", slotKey: "wp-1", title: "Wide 1" },
+          { file: imgWideB, section: "Left Col", group: "wide-pair", slotKey: "wp-2", title: "Wide 2" },
+        ],
+        notes: [{ slotKey: "rc-note", section: "Right Col", title: "Right Note", body: "Neighbor" }],
+      })
+    );
+    runJson(["batch", "--manifest", pairInit]);
+    runJson(["item", "archive", "--page", "r4-pair-cols", "--slot", "wp-2"]);
+    runJson(["page", "auto-layout", "--page", "r4-pair-cols"]);
+    runJson(["item", "unarchive", "--page", "r4-pair-cols", "--slot", "wp-2"]);
+
+    const pairExport = runJson(["export", "--page", "r4-pair-cols", "--format", "json"]);
+    const leftSec = pairExport.sections.find((s) => s.title === "Left Col");
+    const rightSec = pairExport.sections.find((s) => s.title === "Right Col");
+    const wp2 = pairExport.items.find((i) => i.slotKey === "wp-2");
+    const rcNote = pairExport.items.find((i) => i.slotKey === "rc-note");
+    assert.equal(
+      boxesOverlap(leftSec, rightSec),
+      false,
+      `Left section (${leftSec.x}..${leftSec.x + leftSec.width}) must not overlap Right section (${rightSec.x}..${rightSec.x + rightSec.width})`
+    );
+    assert.equal(
+      boxesOverlap(
+        { x: wp2.x, y: wp2.y, width: wp2.width, height: wp2.height + 76 },
+        { x: rcNote.x, y: rcNote.y, width: rcNote.width, height: rcNote.height + 24 }
+      ),
+      false,
+      "Restored wide pair card must not overlap adjacent column card"
+    );
+
+    // 7. Changing a slot reference to its containing section must be classified as revised in preview
+    const switchInit = path.join(tmpRoot, "r4-switch-init.json");
+    fs.writeFileSync(
+      switchInit,
+      JSON.stringify({
+        page: "r4-switch-ref",
+        sections: [{ title: "TargetSec" }],
+        notes: [{ slotKey: "sec-item", section: "TargetSec", title: "Sec Item", body: "Inside TargetSec" }],
+        items: [{ refSlotKey: "sec-item", slotKey: "r-switch", title: "Jump" }],
+      })
+    );
+    runJson(["batch", "--manifest", switchInit]);
+
+    const switchToSec = path.join(tmpRoot, "r4-switch-to-sec.json");
+    fs.writeFileSync(
+      switchToSec,
+      JSON.stringify({
+        page: "r4-switch-ref",
+        items: [{ refSection: "TargetSec", slotKey: "r-switch", title: "Jump" }],
+      })
+    );
+    const switchPrev = runJson(["batch", "--manifest", switchToSec, "--dry-run"]);
+    assert.equal(switchPrev.summary.revised, 1);
+    assert.equal(switchPrev.summary.unchanged, 0);
+  });
 });

@@ -28,7 +28,7 @@ import {
   findCollisionFreePlacement,
   fitSectionBounds,
   type LayoutMode,
-  pushOverlappingSectionsDown,
+  pushOverlappingSections,
 } from "./layout.js";
 import { buildPageSnapshotHtml } from "./snapshot.js";
 
@@ -695,8 +695,12 @@ async function handleRequest(
       onlyIfOverflow: body.onlyIfOverflow !== false,
       expandOnly: body.expandOnly !== false,
     });
-    if (section && section.y + section.height > existing.y + existing.height) {
-      pushOverlappingSectionsDown(db, sectionId, body.actor || "System", body.actorType || "ai");
+    if (
+      section &&
+      (section.x + section.width > existing.x + existing.width ||
+        section.y + section.height > existing.y + existing.height)
+    ) {
+      pushOverlappingSections(db, sectionId, existing, body.actor || "System", body.actorType || "ai");
     }
     const changed =
       section &&
@@ -929,8 +933,13 @@ async function handleRequest(
           expandOnly: true,
           onlyIfOverflow: !result.created,
         });
-        if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
-          pushOverlappingSectionsDown(db, effectiveSectionId, body.actor || "AI", body.actorType || "ai");
+        if (
+          secBefore &&
+          secAfter &&
+          (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+            secAfter.y + secAfter.height > secBefore.y + secBefore.height)
+        ) {
+          pushOverlappingSections(db, effectiveSectionId, secBefore, body.actor || "AI", body.actorType || "ai");
         }
       }
     }
@@ -1064,8 +1073,13 @@ async function handleRequest(
           expandOnly: true,
           onlyIfOverflow: Boolean(existingNote),
         });
-        if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
-          pushOverlappingSectionsDown(db, effectiveSectionId, body.actor || "AI", body.actorType || "ai");
+        if (
+          secBefore &&
+          secAfter &&
+          (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+            secAfter.y + secAfter.height > secBefore.y + secBefore.height)
+        ) {
+          pushOverlappingSections(db, effectiveSectionId, secBefore, body.actor || "AI", body.actorType || "ai");
         }
       }
     }
@@ -1216,8 +1230,13 @@ async function handleRequest(
           expandOnly: true,
           onlyIfOverflow: !result.created,
         });
-        if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
-          pushOverlappingSectionsDown(db, effectiveSectionId, body.actor || "AI", body.actorType || "ai");
+        if (
+          secBefore &&
+          secAfter &&
+          (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+            secAfter.y + secAfter.height > secBefore.y + secBefore.height)
+        ) {
+          pushOverlappingSections(db, effectiveSectionId, secBefore, body.actor || "AI", body.actorType || "ai");
         }
       }
     }
@@ -1304,8 +1323,13 @@ async function handleRequest(
           } else {
             const secBefore = db.getSection(item.sectionId);
             const secAfter = fitSectionBounds(db, item.sectionId, { expandOnly: true, onlyIfOverflow: true });
-            if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
-              pushOverlappingSectionsDown(db, item.sectionId, body.actor || "System", body.actorType || "ai");
+            if (
+              secBefore &&
+              secAfter &&
+              (secAfter.x + secAfter.width > secBefore.x + secBefore.width ||
+                secAfter.y + secAfter.height > secBefore.y + secBefore.height)
+            ) {
+              pushOverlappingSections(db, item.sectionId, secBefore, body.actor || "System", body.actorType || "ai");
             }
           }
         }
@@ -1322,7 +1346,12 @@ async function handleRequest(
     if (method === "DELETE") {
       const existing = db.getItem(itemId);
       const { actor, actorType } = extractActorFromHeaders(req);
-      const ok = db.deleteItem(itemId, actor, actorType);
+      let ok: boolean;
+      try {
+        ok = db.deleteItem(itemId, actor, actorType);
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : "Cannot delete item");
+      }
       if (!ok) throw new HttpError(404, "Item not found");
       events.broadcast({ type: "page:changed", pageId: existing?.pageId });
       sendJson(res, 200, { ok: true });

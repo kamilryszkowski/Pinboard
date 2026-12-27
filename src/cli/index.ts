@@ -197,7 +197,8 @@ async function ensureProjectAndPage(
   // IMPORTANT: When the caller passes an explicit --url or --project (without --repo-path),
   // NEVER attach the current working directory's repoPath — otherwise a same-basename local repo
   // (e.g. client-b/dashboard) would hijack writes targeting client-a/dashboard's explicit URL!
-  const repoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
+  const rawRepoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
+  const repoPath = rawRepoPath ? path.resolve(rawRepoPath) : undefined;
   const { actor, actorType } = getActor(flags);
 
   const { project } = await apiRequest<{ project: Project }>(config, "/api/projects", {
@@ -1769,9 +1770,6 @@ export async function main(argv: string[]): Promise<void> {
       const existingSectionById = new Map<string, Section>(
         (existingDetail?.sections || []).map((s) => [s.id, s])
       );
-      const existingSectionBySlug = new Map<string, Section>(
-        (existingDetail?.sections || []).map((s) => [s.slug, s])
-      );
       const existingSectionSlugs = new Set((existingDetail?.sections || []).map((s) => s.slug));
 
       // Collect all slotKeys and section slugs that will exist once this batch runs
@@ -1954,14 +1952,92 @@ export async function main(argv: string[]): Promise<void> {
         height: number;
       }
 
+      // Project existing + newly ensured sections using the exact geometry of db.ensureSection
+      const projectedSections: Array<Pick<Section, "id" | "slug" | "title" | "x" | "y" | "width" | "height">> = (
+        existingDetail?.sections || []
+      ).map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        title: s.title,
+        x: s.x,
+        y: s.y,
+        width: s.width,
+        height: s.height,
+      }));
+      const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
+      const projectedSectionBySlug = new Map(projectedSections.map((s) => [s.slug, s]));
+      const ensureProjectedSection = (title: string) => {
+        const sSlug = slugify(title);
+        if (projectedSectionBySlug.has(sSlug)) return;
+        const bottoms: number[] = projectedSections.map((s) => s.y + s.height);
+        for (const it of existingActiveItems) {
+          if (!it.sectionId) bottoms.push(it.y + it.height + 76);
+        }
+        const defaultY = bottoms.length > 0 ? Math.max(...bottoms) + 120 : 80;
+        const synthSec = {
+          id: `new_sec_${projectedSections.length}`,
+          slug: sSlug,
+          title: title.trim(),
+          x: 80,
+          y: defaultY,
+          width: 960,
+          height: 560,
+        };
+        projectedSections.push(synthSec);
+        projectedSectionById.set(synthSec.id, synthSec);
+        projectedSectionBySlug.set(synthSec.slug, synthSec);
+      };
+      for (const sec of manifest.sections || []) ensureProjectedSection(sec.title);
+      for (const colNames of normalizedColumns || []) {
+        for (const name of colNames) ensureProjectedSection(name);
+      }
+      for (const n of manifest.notes || []) {
+        if (n.section) ensureProjectedSection(n.section);
+      }
+      for (const it of manifest.items || []) {
+        if (it.section) ensureProjectedSection(it.section);
+      }
+
       const resolveSectionIdByTitle = (title?: string | null): string | null => {
         if (!title) return null;
-        return existingSectionBySlug.get(slugify(title))?.id ?? null;
+        return projectedSectionBySlug.get(slugify(title))?.id ?? null;
       };
+
+      // Mirror Stage A vs Stage C archive deferral so placement during Stage B sees the exact
+      // same active items as the server (retiring items referenced by retargeted refs stay active
+      // during placement and are archived afterward before overflow calculation).
+      const previewRetiringItems = existingActiveItems.filter(
+        (it) => Boolean(it.slotKey && finalArchivedSlotKeys.has(it.slotKey))
+      );
+      const previewRetiringIds = new Set(previewRetiringItems.map((it) => it.id));
+      const previewDeferredArchiveIds = new Set<string>();
+      const previewActiveNonRetiringRefs = existingActiveItems.filter(
+        (it) => it.kind === "reference" && !previewRetiringIds.has(it.id)
+      );
+      const previewRefPointsTo = (ref: CanvasItem, target: CanvasItem): boolean =>
+        ref.refItemId === target.id || Boolean(target.slotKey && ref.refSlotKey === target.slotKey);
+      for (const item of previewRetiringItems) {
+        if (previewActiveNonRetiringRefs.some((r) => previewRefPointsTo(r, item))) {
+          previewDeferredArchiveIds.add(item.id);
+        }
+      }
+      let previewProp = true;
+      while (previewProp) {
+        previewProp = false;
+        for (const src of previewRetiringItems) {
+          if (!previewDeferredArchiveIds.has(src.id) || src.kind !== "reference") continue;
+          for (const dst of previewRetiringItems) {
+            if (!previewDeferredArchiveIds.has(dst.id) && previewRefPointsTo(src, dst)) {
+              previewDeferredArchiveIds.add(dst.id);
+              previewProp = true;
+            }
+          }
+        }
+      }
 
       const projectedById = new Map<string, ProjectedItem>();
       for (const it of existingActiveItems) {
-        if (it.slotKey && finalArchivedSlotKeys.has(it.slotKey)) {
+        if (previewRetiringIds.has(it.id) && !previewDeferredArchiveIds.has(it.id)) {
           continue;
         }
         projectedById.set(it.id, {
@@ -1983,7 +2059,7 @@ export async function main(argv: string[]): Promise<void> {
         pairGroup: string | null,
         layoutMode: "column" | "row"
       ): { x: number; y: number } => {
-        const sec = sectionId ? existingSectionById.get(sectionId) : null;
+        const sec = sectionId ? projectedSectionById.get(sectionId) : null;
         const originX = sec ? sec.x + 48 : 80;
         const originY = sec ? sec.y + 88 : 80;
         const siblings = Array.from(projectedById.values()).filter(
@@ -2066,7 +2142,7 @@ export async function main(argv: string[]): Promise<void> {
               return true;
             }
           }
-          for (const sec of existingDetail?.sections || []) {
+          for (const sec of projectedSections) {
             if (rectsOverlap(cx, cy, width, height + chrome, sec.x, sec.y, sec.width, sec.height)) {
               return true;
             }
@@ -2084,7 +2160,7 @@ export async function main(argv: string[]): Promise<void> {
         for (const other of others) {
           maxBottom = Math.max(maxBottom, other.y + other.height + (other.kind === "image" ? 76 : 24));
         }
-        for (const sec of existingDetail?.sections || []) {
+        for (const sec of projectedSections) {
           maxBottom = Math.max(maxBottom, sec.y + sec.height);
         }
         return { x: 80, y: maxBottom + 72 };
@@ -2197,11 +2273,13 @@ export async function main(argv: string[]): Promise<void> {
               : null;
             const sectionChanged =
               entry.section !== undefined && slugify(entry.section) !== slugify(existingSecTitle || "");
+            const nextRefSlotKey = entry.refSlotKey ?? null;
+            const targetSlotChanged = nextRefSlotKey !== (existing.refSlotKey ?? null);
+            const nextRefSectionSlug = entry.refSection ? slugify(entry.refSection) : "";
+            const existingRefSectionSlug = existing.refSectionTitle ? slugify(existing.refSectionTitle) : "";
             const targetSecChanged =
-              entry.refSection !== undefined &&
-              slugify(entry.refSection) !== slugify(existing.refSectionTitle || "");
-            const targetSlotChanged =
-              entry.refSlotKey !== undefined && entry.refSlotKey !== (existing.refSlotKey ?? null);
+              (!nextRefSlotKey && nextRefSectionSlug !== existingRefSectionSlug) ||
+              (entry.refSection !== undefined && nextRefSectionSlug !== existingRefSectionSlug);
             const changed =
               wasArchived ||
               sectionChanged ||
@@ -2419,10 +2497,16 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
+      // Remove Stage C deferred archives before computing final overflow state
+      for (const deferredId of previewDeferredArchiveIds) {
+        projectedById.delete(deferredId);
+      }
+
       // Predict section overflows when autoLayout is disabled using the complete projected final state
-      if (manifest.autoLayout === false && existingDetail) {
+      // (including newly created sections with default 960x560 bounds)
+      if (manifest.autoLayout === false && projectedSections.length > 0) {
         const projectedList = Array.from(projectedById.values());
-        for (const sec of existingDetail.sections) {
+        for (const sec of projectedSections) {
           const secItems = projectedList.filter((it) => it.sectionId === sec.id);
           if (secItems.length === 0) continue;
           const secRight = sec.x + sec.width;
@@ -2841,27 +2925,67 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Pass 2: shared destination references sorted topologically so chained references publish target-first
+      // Pass 2: shared destination references scheduled dynamically against the live reference graph
+      // so both new chains AND retargeting through unchanged intermediate references execute
+      // without ever forming a temporary cycle.
       const refIndices: number[] = [];
-      const refIndexBySlot = new Map<string, number>();
       for (let i = 0; i < manifestItems.length; i++) {
         const entry = manifestItems[i];
         if (!entry.refSlotKey && !entry.refSection) continue;
         refIndices.push(i);
-        if (entry.slotKey) refIndexBySlot.set(entry.slotKey, i);
       }
+
       const orderedRefIndices: number[] = [];
-      const refVisited = new Set<number>();
-      const visitRef = (idx: number) => {
-        if (refVisited.has(idx)) return;
-        refVisited.add(idx);
-        const targetSlot = manifestItems[idx].refSlotKey;
-        if (targetSlot && refIndexBySlot.has(targetSlot)) {
-          visitRef(refIndexBySlot.get(targetSlot)!);
+      if (refIndices.length > 0) {
+        const preRefDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+        const preItemById = new Map(preRefDetail.items.map((it) => [it.id, it]));
+        const availableSlots = new Set<string>();
+        const currentEdge = new Map<string, string>();
+        for (const it of preRefDetail.items) {
+          if (it.slotKey) availableSlots.add(it.slotKey);
+          if (it.kind === "reference" && it.slotKey) {
+            const tgtSlot =
+              it.refSlotKey || (it.refItemId ? preItemById.get(it.refItemId)?.slotKey ?? null : null);
+            if (tgtSlot) currentEdge.set(it.slotKey, tgtSlot);
+          }
         }
-        orderedRefIndices.push(idx);
-      };
-      for (const idx of refIndices) visitRef(idx);
+        const reachesInCurrentGraph = (startSlot: string, targetSlot: string): boolean => {
+          const seen = new Set<string>();
+          let cur: string | undefined = startSlot;
+          while (cur && !seen.has(cur)) {
+            if (cur === targetSlot) return true;
+            seen.add(cur);
+            cur = currentEdge.get(cur);
+          }
+          return false;
+        };
+
+        const pending = [...refIndices];
+        while (pending.length > 0) {
+          let pickedPos = -1;
+          for (let p = 0; p < pending.length; p++) {
+            const idx = pending[p];
+            const entry = manifestItems[idx];
+            const tgt = entry.refSlotKey;
+            if (tgt && !availableSlots.has(tgt)) continue;
+            if (tgt && entry.slotKey && reachesInCurrentGraph(tgt, entry.slotKey)) continue;
+            pickedPos = p;
+            break;
+          }
+          if (pickedPos === -1) pickedPos = 0;
+          const [idx] = pending.splice(pickedPos, 1);
+          orderedRefIndices.push(idx);
+          const entry = manifestItems[idx];
+          if (entry.slotKey) {
+            availableSlots.add(entry.slotKey);
+            if (entry.refSlotKey) {
+              currentEdge.set(entry.slotKey, entry.refSlotKey);
+            } else {
+              currentEdge.delete(entry.slotKey);
+            }
+          }
+        }
+      }
 
       for (const i of orderedRefIndices) {
         const entry = manifestItems[i];

@@ -1326,7 +1326,7 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
         "-i",
         sourcePath,
         "-vf",
-        `crop=${bounds.width}:${bounds.height}:${bounds.x}:${bounds.y}`,
+        `crop=${bounds.width}:${bounds.height}:${bounds.x}:${bounds.y}:exact=1`,
         "-frames:v",
         "1",
         "-c:v",
@@ -1465,8 +1465,9 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     };
   }
 
-  const failureKey = `${sourcePath}:${srcStat.mtimeMs}:${srcStat.size}:${mime}:${opts.disableExternalDecoders ? "noext" : "ext"}`;
-  const cachedFailure = FAILED_CROP_CACHE.get(failureKey);
+  const assetFailureKey = `${sourcePath}:${srcStat.mtimeMs}:${srcStat.size}:${mime}:${opts.disableExternalDecoders ? "noext" : "ext"}`;
+  const cropFailureKey = `${assetFailureKey}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
+  const cachedFailure = FAILED_CROP_CACHE.get(assetFailureKey) ?? FAILED_CROP_CACHE.get(cropFailureKey);
   if (cachedFailure) {
     return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: cachedFailure };
   }
@@ -1491,7 +1492,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = "Failed to decode PNG image";
-      recordFailureCache(failureKey, reason);
+      recordFailureCache(looksCompletePng && !opts.disableExternalDecoders ? cropFailureKey : assetFailureKey, reason);
       return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
     }
 
@@ -1520,7 +1521,12 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = decodedResult.reason || "Failed to decode JPEG image";
-      recordFailureCache(failureKey, reason);
+      // Malformed files fail for every crop; external fallback failures on valid images are cached per-bounds
+      // so one failing crop never suppresses different valid crops on the same asset.
+      recordFailureCache(
+        decodedResult.status === "unsupported" && !opts.disableExternalDecoders ? cropFailureKey : assetFailureKey,
+        reason
+      );
       return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
     }
 
@@ -1529,7 +1535,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     }
 
     const reason = `No local image decoder available for ${mime || "unknown format"} on ${process.platform}`;
-    recordFailureCache(failureKey, reason);
+    recordFailureCache(opts.disableExternalDecoders ? assetFailureKey : cropFailureKey, reason);
     return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
   } catch (err) {
     return {
