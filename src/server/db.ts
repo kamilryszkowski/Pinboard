@@ -1797,6 +1797,19 @@ export class PinboardDB {
     } else if (patch.archived === true && existing.archivedAt && patch.archivedReason !== undefined) {
       archivedReason = patch.archivedReason;
     } else if (patch.archived === false && existing.archivedAt) {
+      if (existing.kind === "reference" && !refChanged) {
+        const validated = this.assertValidReferenceTarget(
+          existing.pageId,
+          existing.id,
+          existing.slotKey,
+          refItemId,
+          refSlotKey,
+          refSectionId
+        );
+        refItemId = validated.refItemId;
+        refSlotKey = validated.refSlotKey;
+        refSectionId = validated.refSectionId;
+      }
       archivedAt = null;
       archivedBy = null;
       archivedReason = null;

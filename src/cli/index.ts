@@ -107,23 +107,28 @@ function parseCanonicalPageTarget(pageInput: string, parentInput?: string | null
   };
 }
 
-function findMatchingPageInProject(pages: Page[], target: CanonicalPageTarget): Page | undefined {
+function findMatchingPageInProject(
+  pages: Page[],
+  target: CanonicalPageTarget,
+  opts?: { strictPath?: boolean }
+): Page | undefined {
   if (target.parentPath) {
-    const flatParent = slugify(target.parentPath.replace(/\//g, "-"));
-    const candidates = new Set([
-      target.canonicalPath,
-      `${target.parentPath}/${target.cleaned}`,
-      `${flatParent}/${target.leafSlug}`,
-    ]);
-    return pages.find((p) => candidates.has(p.path));
+    const parentCleaned = target.parentPath;
+    const flatParent = slugify(parentCleaned.replace(/\//g, "-"));
+    const parentPage =
+      pages.find((p) => p.id === parentCleaned) ||
+      pages.find((p) => p.path === parentCleaned) ||
+      pages.find((p) => p.slug === parentCleaned) ||
+      pages.find((p) => p.parentId === null && p.slug === flatParent);
+    if (!parentPage) return undefined;
+    return pages.find((p) => p.parentId === parentPage.id && p.slug === target.leafSlug);
   }
-  return (
+  const exact =
     pages.find((p) => p.id === target.cleaned) ||
     pages.find((p) => p.path === target.canonicalPath) ||
-    pages.find((p) => p.parentId === null && p.slug === target.leafSlug) ||
-    pages.find((p) => p.slug === target.cleaned) ||
-    pages.find((p) => p.slug === target.leafSlug)
-  );
+    pages.find((p) => p.parentId === null && p.slug === target.leafSlug);
+  if (exact || opts?.strictPath) return exact;
+  return pages.find((p) => p.slug === target.cleaned) || pages.find((p) => p.slug === target.leafSlug);
 }
 
 function validateProjectRepoConflict(
@@ -276,7 +281,7 @@ class TargetNotFoundError extends Error {}
 async function resolveExistingProjectAndPage(
   config: PinboardConfig,
   flags: ParsedArgs["flags"],
-  opts?: { requirePage?: boolean }
+  opts?: { requirePage?: boolean; strictPath?: boolean }
 ): Promise<{ project: Project; page?: Page }> {
   const ctx = detectRepoContext();
   const binding = readWorktreeBinding(ctx);
@@ -303,13 +308,26 @@ async function resolveExistingProjectAndPage(
   const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
   validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
 
+  const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
+  const effectiveRepoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
   let project: (Project & { pages: Page[] }) | null = null;
-  if (flagRepoPath) {
-    const resolvedRepo = path.resolve(flagRepoPath);
+  if (effectiveRepoPath) {
+    const resolvedRepo = path.resolve(effectiveRepoPath);
     project =
       ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo) || null;
+    if (!project) {
+      const baseSlug = slugify(projectInput || ctx.name);
+      const bySlug =
+        ws.projects.find((p) => p.id === projectInput || p.slug === baseSlug) || null;
+      if (bySlug && (!bySlug.repoPath || path.resolve(bySlug.repoPath) === resolvedRepo)) {
+        project = bySlug;
+      } else if (bySlug?.repoPath && path.resolve(bySlug.repoPath) !== resolvedRepo) {
+        const suffix = crypto.createHash("sha256").update(resolvedRepo).digest("hex").slice(0, 6);
+        project = ws.projects.find((p) => p.slug === `${baseSlug}-${suffix}`) || null;
+      }
+    }
   } else {
-    project = findMatchingProjectInTree(ws, ctx, explicitProject);
+    project = findMatchingProjectInTree(ws, ctx, projectInput);
   }
   if (!project) {
     throw new TargetNotFoundError(
@@ -339,7 +357,7 @@ async function resolveExistingProjectAndPage(
   }
 
   const target = parseCanonicalPageTarget(pageInput, flagParent);
-  const page = findMatchingPageInProject(project.pages, target);
+  const page = findMatchingPageInProject(project.pages, target, { strictPath: opts?.strictPath });
   if (!page) {
     throw new TargetNotFoundError(`Page not found: ${project.slug}/${target.canonicalPath}`);
   }
@@ -937,7 +955,10 @@ async function tryLoadExistingPageDetail(
   flags: ParsedArgs["flags"]
 ): Promise<PageDetail | null> {
   try {
-    const resolved = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+    const resolved = await resolveExistingProjectAndPage(config, flags, {
+      requirePage: true,
+      strictPath: true,
+    });
     if (!resolved.page) return null;
     return await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(resolved.page.id)}`);
   } catch (err) {
@@ -1987,6 +2008,88 @@ export async function main(argv: string[]): Promise<void> {
         return { x: originX, y: maxBottom + 72 };
       };
 
+      const rectsOverlap = (
+        ax: number,
+        ay: number,
+        aw: number,
+        ah: number,
+        bx: number,
+        by: number,
+        bw: number,
+        bh: number
+      ) => ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+
+      // Mirror server findCollisionFreePlacement 1:1 so restored items predict exact coordinates & overflow
+      const projectRestoredPos = (
+        existing: CanvasItem,
+        targetSecId: string | null,
+        width: number,
+        height: number,
+        pairGroup: string | null,
+        layoutMode: "column" | "row"
+      ): { x: number; y: number } => {
+        const chrome = existing.kind === "image" ? 76 : 24;
+        const others = Array.from(projectedById.values()).filter((p) => p.id !== existing.id);
+        if (targetSecId) {
+          const siblings = others.filter((p) => p.sectionId === targetSecId);
+          const overlapsSibling = siblings.some((other) =>
+            rectsOverlap(
+              existing.x,
+              existing.y,
+              width,
+              height + chrome,
+              other.x,
+              other.y,
+              other.width,
+              other.height + (other.kind === "image" ? 76 : 24)
+            )
+          );
+          if (!overlapsSibling) {
+            return { x: existing.x, y: existing.y };
+          }
+          return projectNextPos(targetSecId, pairGroup, "column");
+        }
+        const collides = (cx: number, cy: number): boolean => {
+          for (const other of others) {
+            if (
+              rectsOverlap(
+                cx,
+                cy,
+                width,
+                height + chrome,
+                other.x,
+                other.y,
+                other.width,
+                other.height + (other.kind === "image" ? 76 : 24)
+              )
+            ) {
+              return true;
+            }
+          }
+          for (const sec of existingDetail?.sections || []) {
+            if (rectsOverlap(cx, cy, width, height + chrome, sec.x, sec.y, sec.width, sec.height)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!collides(existing.x, existing.y)) {
+          return { x: existing.x, y: existing.y };
+        }
+        const candidate = projectNextPos(null, pairGroup, layoutMode);
+        if (!collides(candidate.x, candidate.y)) {
+          return candidate;
+        }
+        let maxBottom = 80;
+        for (const other of others) {
+          maxBottom = Math.max(maxBottom, other.y + other.height + (other.kind === "image" ? 76 : 24));
+        }
+        for (const sec of existingDetail?.sections || []) {
+          maxBottom = Math.max(maxBottom, sec.y + sec.height);
+        }
+        return { x: 80, y: maxBottom + 72 };
+      };
+
       let syntheticIdx = 0;
       for (const note of manifest.notes || []) {
         const existing = note.slotKey ? existingBySlot.get(note.slotKey) : undefined;
@@ -2035,7 +2138,7 @@ export async function main(argv: string[]): Promise<void> {
           else unchangedSlots.push(entry);
 
           const curPos = wasArchived
-            ? projectNextPos(targetSecId, null, "row")
+            ? projectRestoredPos(existing, targetSecId, existing.width, existing.height, null, "row")
             : { x: existing.x, y: existing.y };
           projectedById.set(existing.id, {
             id: existing.id,
@@ -2121,9 +2224,19 @@ export async function main(argv: string[]): Promise<void> {
             if (changed) revisedSlots.push(info);
             else unchangedSlots.push(info);
 
-            const curPos = wasArchived
-              ? projectNextPos(targetSecId, entry.group ?? existing.pairGroup ?? null, "column")
-              : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
+            const curPos =
+              entry.x !== undefined && entry.y !== undefined
+                ? { x: entry.x, y: entry.y }
+                : wasArchived
+                  ? projectRestoredPos(
+                      existing,
+                      targetSecId,
+                      refW,
+                      refH,
+                      entry.group ?? existing.pairGroup ?? null,
+                      "column"
+                    )
+                  : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
             projectedById.set(existing.id, {
               id: existing.id,
               slotKey: existing.slotKey,
@@ -2214,9 +2327,19 @@ export async function main(argv: string[]): Promise<void> {
             unchangedSlots.push(info);
           }
 
-          const curPos = wasArchived
-            ? projectNextPos(targetSecId, entry.group ?? existing.pairGroup ?? null, "column")
-            : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
+          const curPos =
+            entry.x !== undefined && entry.y !== undefined
+              ? { x: entry.x, y: entry.y }
+              : wasArchived
+                ? projectRestoredPos(
+                    existing,
+                    targetSecId,
+                    sameContent ? existing.width : nextW,
+                    sameContent ? existing.height : nextH,
+                    entry.group ?? existing.pairGroup ?? null,
+                    "column"
+                  )
+                : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
           projectedById.set(existing.id, {
             id: existing.id,
             slotKey: existing.slotKey,
@@ -2462,8 +2585,10 @@ export async function main(argv: string[]): Promise<void> {
         });
       }
 
-      // 2. Explicit archiving BEFORE placing new notes/items/references (matches preview placement 1:1!)
-      // Archive reference items first so archiving a reference + its destination in one batch succeeds cleanly.
+      // 2. Plan archives in dependency order (referrers BEFORE targets) and split into:
+      //    - Stage A (pre-placement): retiring items NOT currently referenced by an active
+      //      reference being retargeted in this batch (matches preview placement 1:1).
+      //    - Stage C (post-retarget): retiring items whose active referrers are retargeted in Pass 2.
       const archivedItemsResult: Array<{
         itemId: string;
         slotKey: string | null;
@@ -2474,9 +2599,42 @@ export async function main(argv: string[]): Promise<void> {
       }> = [];
       const publishWarnings: string[] = [];
 
+      interface PlannedArchive {
+        item: CanvasItem;
+        reason: string | null;
+      }
+      const topoSortArchiveTargets = (targets: PlannedArchive[]): PlannedArchive[] => {
+        const ordered: PlannedArchive[] = [];
+        const visited = new Set<string>();
+        const visiting = new Set<string>();
+        const refMatches = (referrer: CanvasItem, target: CanvasItem): boolean =>
+          referrer.kind === "reference" &&
+          (referrer.refItemId === target.id ||
+            Boolean(target.slotKey && referrer.refSlotKey === target.slotKey));
+
+        const visit = (entry: PlannedArchive) => {
+          if (visited.has(entry.item.id) || visiting.has(entry.item.id)) return;
+          visiting.add(entry.item.id);
+          for (const other of targets) {
+            if (other.item.id !== entry.item.id && refMatches(other.item, entry.item)) {
+              visit(other);
+            }
+          }
+          visiting.delete(entry.item.id);
+          visited.add(entry.item.id);
+          ordered.push(entry);
+        };
+        for (const entry of targets) visit(entry);
+        return ordered;
+      };
+
+      let destOpenByItem = new Map<string, string[]>();
+      let stageAArchives: PlannedArchive[] = [];
+      let stageCArchives: PlannedArchive[] = [];
+
       if (explicitArchives.size > 0 || archiveOmitted) {
         const destDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
-        const destOpenByItem = new Map<string, string[]>();
+        destOpenByItem = new Map<string, string[]>();
         for (const c of destDetail.comments) {
           if (c.status === "open" && c.itemId) {
             const list = destOpenByItem.get(c.itemId) || [];
@@ -2489,7 +2647,7 @@ export async function main(argv: string[]): Promise<void> {
           if (it.slotKey) destActiveBySlot.set(it.slotKey, it);
         }
 
-        const archiveTargets: Array<{ item: CanvasItem; reason: string | null }> = [];
+        const archiveTargets: PlannedArchive[] = [];
         const queuedArchiveIds = new Set<string>();
         for (const [slotKey, spec] of explicitArchives.entries()) {
           const item = destActiveBySlot.get(slotKey);
@@ -2512,10 +2670,44 @@ export async function main(argv: string[]): Promise<void> {
           }
         }
 
-        // Archive references before non-references so combined retirements satisfy referential integrity
-        archiveTargets.sort((a, b) => (a.item.kind === "reference" ? 0 : 1) - (b.item.kind === "reference" ? 0 : 1));
+        // Identify items targeted (directly or transitively) by active non-archived references
+        // being retargeted in this batch; defer those to Stage C after Pass 2 completes.
+        const deferredIds = new Set<string>();
+        const nonArchivedActiveRefs = destDetail.items.filter(
+          (it) => it.kind === "reference" && !queuedArchiveIds.has(it.id)
+        );
+        const refPointsTo = (ref: CanvasItem, target: CanvasItem): boolean =>
+          ref.refItemId === target.id || Boolean(target.slotKey && ref.refSlotKey === target.slotKey);
 
-        for (const { item, reason } of archiveTargets) {
+        for (const entry of archiveTargets) {
+          if (nonArchivedActiveRefs.some((r) => refPointsTo(r, entry.item))) {
+            deferredIds.add(entry.item.id);
+          }
+        }
+        let propagated = true;
+        while (propagated) {
+          propagated = false;
+          for (const src of archiveTargets) {
+            if (!deferredIds.has(src.item.id) || src.item.kind !== "reference") continue;
+            for (const dst of archiveTargets) {
+              if (!deferredIds.has(dst.item.id) && refPointsTo(src.item, dst.item)) {
+                deferredIds.add(dst.item.id);
+                propagated = true;
+              }
+            }
+          }
+        }
+
+        stageAArchives = topoSortArchiveTargets(
+          archiveTargets.filter((entry) => !deferredIds.has(entry.item.id))
+        );
+        stageCArchives = topoSortArchiveTargets(
+          archiveTargets.filter((entry) => deferredIds.has(entry.item.id))
+        );
+      }
+
+      const executeArchiveBatch = async (entries: PlannedArchive[]) => {
+        for (const { item, reason } of entries) {
           await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(item.id)}`, {
             method: "PATCH",
             body: JSON.stringify({
@@ -2541,7 +2733,9 @@ export async function main(argv: string[]): Promise<void> {
             );
           }
         }
-      }
+      };
+
+      await executeArchiveBatch(stageAArchives);
 
       // 3. Notes
       const createdItems: CanvasItem[] = [];
@@ -2700,6 +2894,9 @@ export async function main(argv: string[]): Promise<void> {
       for (const it of itemSlotsInOrder) {
         if (it) createdItems.push(it);
       }
+
+      // Stage C: archive retiring items whose active referrers were just retargeted in Pass 2
+      await executeArchiveBatch(stageCArchives);
 
       // 5. Layout or preserve section bounds (query exact post-mutation overflow state!)
       const remainingOverflows: SectionOverflowReport[] = [];

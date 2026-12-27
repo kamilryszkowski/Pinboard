@@ -210,7 +210,7 @@ export function fitSectionBounds(
     return section;
   }
 
-  return db.updateSection(sectionId, {
+  const updated = db.updateSection(sectionId, {
     x,
     y,
     width,
@@ -218,6 +218,57 @@ export function fitSectionBounds(
     actor: "System",
     actorType: "ai",
   });
+  return updated;
+}
+
+/**
+ * When a section grows downward (e.g. after restoring a card), shifts any sections
+ * stacked below it in the same horizontal span downward (along with their child items)
+ * so sections and their contents never overlap.
+ */
+export function pushOverlappingSectionsDown(
+  db: PinboardDB,
+  expandedSectionId: string,
+  actor = "System",
+  actorType: "human" | "ai" = "ai"
+): void {
+  const sections = db.listSections(db.getSection(expandedSectionId)?.pageId || "");
+  if (sections.length < 2) return;
+  const byId = new Map(sections.map((s) => [s.id, { ...s }]));
+  const queue = [expandedSectionId];
+
+  while (queue.length > 0) {
+    const curId = queue.shift()!;
+    const cur = byId.get(curId);
+    if (!cur) continue;
+    const curBottom = cur.y + cur.height;
+
+    const candidates = Array.from(byId.values())
+      .filter(
+        (other) =>
+          other.id !== cur.id &&
+          other.y >= cur.y &&
+          other.x < cur.x + cur.width &&
+          other.x + other.width > cur.x
+      )
+      .sort((a, b) => a.y - b.y);
+
+    for (const other of candidates) {
+      const minY = curBottom + SECTION_GAP_Y;
+      if (other.y < minY) {
+        const dy = minY - other.y;
+        db.updateSection(other.id, {
+          y: minY,
+          moveChildrenBy: { dx: 0, dy },
+          actor,
+          actorType,
+          silentHistory: true,
+        });
+        other.y = minY;
+        queue.push(other.id);
+      }
+    }
+  }
 }
 
 export interface AutoLayoutOptions {

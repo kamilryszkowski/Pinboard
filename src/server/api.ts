@@ -28,6 +28,7 @@ import {
   findCollisionFreePlacement,
   fitSectionBounds,
   type LayoutMode,
+  pushOverlappingSectionsDown,
 } from "./layout.js";
 import { buildPageSnapshotHtml } from "./snapshot.js";
 
@@ -694,6 +695,9 @@ async function handleRequest(
       onlyIfOverflow: body.onlyIfOverflow !== false,
       expandOnly: body.expandOnly !== false,
     });
+    if (section && section.y + section.height > existing.y + existing.height) {
+      pushOverlappingSectionsDown(db, sectionId, body.actor || "System", body.actorType || "ai");
+    }
     const changed =
       section &&
       (section.x !== existing.x ||
@@ -920,10 +924,14 @@ async function handleRequest(
           sectionOverflow = report;
         }
       } else {
-        fitSectionBounds(db, effectiveSectionId, {
+        const secBefore = db.getSection(effectiveSectionId);
+        const secAfter = fitSectionBounds(db, effectiveSectionId, {
           expandOnly: true,
           onlyIfOverflow: !result.created,
         });
+        if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
+          pushOverlappingSectionsDown(db, effectiveSectionId, body.actor || "AI", body.actorType || "ai");
+        }
       }
     }
 
@@ -1051,10 +1059,14 @@ async function handleRequest(
         const report = checkSectionOverflow(db, effectiveSectionId);
         if (report?.overflows) sectionOverflow = report;
       } else {
-        fitSectionBounds(db, effectiveSectionId, {
+        const secBefore = db.getSection(effectiveSectionId);
+        const secAfter = fitSectionBounds(db, effectiveSectionId, {
           expandOnly: true,
           onlyIfOverflow: Boolean(existingNote),
         });
+        if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
+          pushOverlappingSectionsDown(db, effectiveSectionId, body.actor || "AI", body.actorType || "ai");
+        }
       }
     }
 
@@ -1199,10 +1211,14 @@ async function handleRequest(
         const report = checkSectionOverflow(db, effectiveSectionId);
         if (report?.overflows) sectionOverflow = report;
       } else {
-        fitSectionBounds(db, effectiveSectionId, {
+        const secBefore = db.getSection(effectiveSectionId);
+        const secAfter = fitSectionBounds(db, effectiveSectionId, {
           expandOnly: true,
           onlyIfOverflow: !result.created,
         });
+        if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
+          pushOverlappingSectionsDown(db, effectiveSectionId, body.actor || "AI", body.actorType || "ai");
+        }
       }
     }
 
@@ -1286,7 +1302,11 @@ async function handleRequest(
             const report = checkSectionOverflow(db, item.sectionId);
             if (report?.overflows) sectionOverflow = report;
           } else {
-            fitSectionBounds(db, item.sectionId, { expandOnly: true, onlyIfOverflow: true });
+            const secBefore = db.getSection(item.sectionId);
+            const secAfter = fitSectionBounds(db, item.sectionId, { expandOnly: true, onlyIfOverflow: true });
+            if (secBefore && secAfter && secAfter.y + secAfter.height > secBefore.y + secBefore.height) {
+              pushOverlappingSectionsDown(db, item.sectionId, body.actor || "System", body.actorType || "ai");
+            }
           }
         }
       }

@@ -885,6 +885,44 @@ describe("Shared utilities & image metadata unit tests", () => {
       assert.deepEqual(truncExternalRes.cropBounds, { x: 0, y: 0, width: 64, height: 64 });
       assert.ok(truncExternalRes.cropUnavailableReason?.includes("JPEG"));
 
+      // Large truncated JPEG exceeding the built-in coefficient budget (e.g. 2000x6000 truncated before EOI)
+      // must still be detected as malformed BEFORE fallback so ffmpeg never produces synthetic gray/green pixels
+      const largeTruncSof0 = Buffer.alloc(19);
+      largeTruncSof0[0] = 0xff;
+      largeTruncSof0[1] = 0xc0;
+      largeTruncSof0.writeUInt16BE(17, 2);
+      largeTruncSof0[4] = 8;
+      largeTruncSof0.writeUInt16BE(6000, 5);
+      largeTruncSof0.writeUInt16BE(2000, 7);
+      largeTruncSof0[9] = 3;
+      for (let c = 0; c < 3; c++) {
+        largeTruncSof0[10 + c * 3] = c + 1;
+        largeTruncSof0[11 + c * 3] = 0x11;
+        largeTruncSof0[12 + c * 3] = 0;
+      }
+      const largeTruncSos = Buffer.from([0xff, 0xda, 0x00, 0x0c, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+      const largeTruncJpg = Buffer.concat([
+        Buffer.from([0xff, 0xd8]),
+        largeTruncSof0,
+        largeTruncSos,
+        Buffer.alloc(256, 0x55), // partial entropy data, NO 0xFFD9 EOI
+      ]);
+      fs.writeFileSync(path.join(assetsDir, "large-trunc.jpg"), largeTruncJpg);
+      const largeTruncRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "large-trunc.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 2000,
+        naturalHeight: 6000,
+        x: 50,
+        y: 95,
+        disableExternalDecoders: false,
+      });
+      assert.equal(largeTruncRes.cropFilePath, null);
+      assert.ok(largeTruncRes.cropBounds);
+      assert.ok(largeTruncRes.cropUnavailableReason?.includes("truncated"));
+
       // Progressive (SOF2) JPEG: valid multi-scan (DC scan + AC scan + EOI) decodes accurately,
       // while truncated progressive (DC scan only, missing EOI) is rejected cleanly!
       const makeProgressiveJpeg = (width, height, color) => {

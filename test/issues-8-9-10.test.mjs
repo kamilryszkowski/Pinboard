@@ -1357,4 +1357,213 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     const m5RepPub = runJson(["batch", "--manifest", m5ReplaceNote]);
     assert.equal(m5RepPub.sectionOverflows, undefined);
   });
+
+  it("Round 3 review regressions: C1 target parity, M3 retarget/chain archives & unarchive guard, M2 section push-down, M5 restore overflow parity", () => {
+    const boxesOverlap = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+
+    // 1a. C1: Unbound project (repoPath: null) + --repo-path preview matches publish (no hidden archive)
+    const unboundInit = path.join(tmpRoot, "r3-unbound-init.json");
+    fs.writeFileSync(
+      unboundInit,
+      JSON.stringify({
+        project: "r3-unbound-proj",
+        page: "review",
+        notes: [{ slotKey: "existing-slot", title: "Existing", body: "Created without repoPath" }],
+      })
+    );
+    runJson(["batch", "--manifest", unboundInit]);
+
+    const fakeRepoDir = path.join(tmpRoot, "r3-fake-repo");
+    fs.mkdirSync(fakeRepoDir, { recursive: true });
+    const unboundNext = path.join(tmpRoot, "r3-unbound-next.json");
+    fs.writeFileSync(
+      unboundNext,
+      JSON.stringify({
+        project: "r3-unbound-proj",
+        repoPath: fakeRepoDir,
+        page: "review",
+        archiveOmitted: true,
+        notes: [{ slotKey: "new-slot", title: "New", body: "Added with repoPath" }],
+      })
+    );
+    const unboundPrev = runJson(["batch", "--manifest", unboundNext, "--dry-run"]);
+    assert.equal(unboundPrev.page.slug, "review");
+    assert.equal(unboundPrev.summary.toArchive, 1);
+    assert.equal(unboundPrev.slots.toArchive[0].slotKey, "existing-slot");
+    const unboundPub = runJson(["batch", "--manifest", unboundNext]);
+    assert.equal(unboundPub.archived.length, 1);
+    assert.equal(unboundPub.archived[0].slotKey, "existing-slot");
+
+    // 1b. C1: When only parent/leaf exists, previewing --page leaf must NOT target parent/leaf
+    const nestedOnlyInit = path.join(tmpRoot, "r3-nested-only.json");
+    fs.writeFileSync(
+      nestedOnlyInit,
+      JSON.stringify({
+        page: "r3-parent/r3-leaf",
+        notes: [{ slotKey: "nested-only-slot", title: "Nested", body: "Inside parent" }],
+      })
+    );
+    runJson(["batch", "--manifest", nestedOnlyInit]);
+
+    const rootLeafCheck = path.join(tmpRoot, "r3-root-leaf.json");
+    fs.writeFileSync(
+      rootLeafCheck,
+      JSON.stringify({
+        page: "r3-leaf",
+        archiveOmitted: true,
+        notes: [{ slotKey: "root-only-slot", title: "Root", body: "At root" }],
+      })
+    );
+    const rootLeafPrev = runJson(["batch", "--manifest", rootLeafCheck, "--dry-run"]);
+    assert.equal(rootLeafPrev.page.exists, false);
+    assert.equal(rootLeafPrev.summary.toArchive, 0);
+    const rootLeafPub = runJson(["batch", "--manifest", rootLeafCheck]);
+    assert.equal(rootLeafPub.archived, undefined);
+    const nestedAfter = runJson(["export", "--page", "r3-parent/r3-leaf", "--format", "json"]);
+    assert.equal(nestedAfter.items.some((i) => i.slotKey === "nested-only-slot"), true);
+
+    // 2a. M3: Retargeting reference `r` from `old` to `new` while archiving `extra` and `old` succeeds atomically
+    const retargetInit = path.join(tmpRoot, "r3-retarget-init.json");
+    fs.writeFileSync(
+      retargetInit,
+      JSON.stringify({
+        page: "r3-retarget",
+        notes: [
+          { slotKey: "old", title: "Old Dest", body: "To be retired" },
+          { slotKey: "extra", title: "Extra", body: "Also retired" },
+        ],
+        items: [{ refSlotKey: "old", slotKey: "r", title: "Pointer" }],
+      })
+    );
+    runJson(["batch", "--manifest", retargetInit]);
+
+    const retargetBatch = path.join(tmpRoot, "r3-retarget-run.json");
+    fs.writeFileSync(
+      retargetBatch,
+      JSON.stringify({
+        page: "r3-retarget",
+        archiveSlots: ["extra", "old"],
+        notes: [{ slotKey: "new", title: "New Dest", body: "Replacement target" }],
+        items: [{ refSlotKey: "new", slotKey: "r", title: "Pointer" }],
+      })
+    );
+    const retargetPrev = runJson(["batch", "--manifest", retargetBatch, "--dry-run"]);
+    assert.equal(retargetPrev.summary.toArchive, 2);
+    const retargetPub = runJson(["batch", "--manifest", retargetBatch]);
+    assert.equal(retargetPub.archived.length, 2);
+    const retargetExport = runJson(["export", "--page", "r3-retarget", "--format", "json"]);
+    assert.equal(retargetExport.items.find((i) => i.slotKey === "r")?.refSlotKey, "new");
+    assert.equal(retargetExport.items.some((i) => i.slotKey === "old" || i.slotKey === "extra"), false);
+
+    // 2b. M3: Archiving a C -> B -> A chain in arbitrary order succeeds cleanly
+    const chainInit = path.join(tmpRoot, "r3-chain-init.json");
+    fs.writeFileSync(
+      chainInit,
+      JSON.stringify({
+        page: "r3-chain",
+        notes: [{ slotKey: "ch-a", title: "Node A", body: "Root" }],
+        items: [
+          { refSlotKey: "ch-a", slotKey: "ch-b", title: "Node B" },
+          { refSlotKey: "ch-b", slotKey: "ch-c", title: "Node C" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", chainInit]);
+
+    const chainArchive = path.join(tmpRoot, "r3-chain-archive.json");
+    fs.writeFileSync(
+      chainArchive,
+      JSON.stringify({
+        page: "r3-chain",
+        archiveSlots: ["ch-b", "ch-a", "ch-c"],
+      })
+    );
+    const chainPub = runJson(["batch", "--manifest", chainArchive]);
+    assert.equal(chainPub.archived.length, 3);
+
+    // 3. M3: Unarchiving a reference whose target is still archived must be rejected
+    assert.throws(
+      () => runCli(["item", "unarchive", "--page", "r3-chain", "--slot", "ch-c"]),
+      /archived|not found|target/i
+    );
+    // Restoring in target-first order succeeds cleanly
+    runJson(["item", "unarchive", "--page", "r3-chain", "--slot", "ch-a"]);
+    runJson(["item", "unarchive", "--page", "r3-chain", "--slot", "ch-b"]);
+    runJson(["item", "unarchive", "--page", "r3-chain", "--slot", "ch-c"]);
+
+    // 4. M2: Sectioned restore after reflow pushes lower sections down so no sections/cards overlap
+    const secPushInit = path.join(tmpRoot, "r3-sec-push.json");
+    fs.writeFileSync(
+      secPushInit,
+      JSON.stringify({
+        page: "r3-sec-push",
+        columns: [["Top Sec", "Bottom Sec"]],
+        notes: [
+          { slotKey: "top-1", section: "Top Sec", title: "Top 1", body: "First" },
+          { slotKey: "top-2", section: "Top Sec", title: "Top 2", body: "Second" },
+          { slotKey: "bot-1", section: "Bottom Sec", title: "Bot 1", body: "Below" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", secPushInit]);
+    runJson(["item", "archive", "--page", "r3-sec-push", "--slot", "top-1"]);
+    runJson(["page", "auto-layout", "--page", "r3-sec-push"]);
+    runJson(["item", "unarchive", "--page", "r3-sec-push", "--slot", "top-1"]);
+
+    const secPushExport = runJson(["export", "--page", "r3-sec-push", "--format", "json"]);
+    const topSec = secPushExport.sections.find((s) => s.title === "Top Sec");
+    const botSec = secPushExport.sections.find((s) => s.title === "Bottom Sec");
+    const top1 = secPushExport.items.find((i) => i.slotKey === "top-1");
+    const bot1 = secPushExport.items.find((i) => i.slotKey === "bot-1");
+    assert.equal(
+      boxesOverlap(topSec, botSec),
+      false,
+      `Top section (${topSec.y}..${topSec.y + topSec.height}) must not overlap Bottom section (${botSec.y}..${botSec.y + botSec.height})`
+    );
+    assert.equal(
+      boxesOverlap(
+        { x: top1.x, y: top1.y, width: top1.width, height: top1.height + 24 },
+        { x: bot1.x, y: bot1.y, width: bot1.width, height: bot1.height + 24 }
+      ),
+      false,
+      "Restored top-1 card must not overlap bot-1 card"
+    );
+
+    // 5. M5: Restoring first of two side-by-side notes with autoLayout: false -> preview & publish both report 0 overflow
+    const sideInit = path.join(tmpRoot, "r3-side-notes.json");
+    fs.writeFileSync(
+      sideInit,
+      JSON.stringify({
+        page: "r3-side-notes",
+        autoLayout: false,
+        sections: [{ title: "Pair Box" }],
+        notes: [
+          { slotKey: "side-1", section: "Pair Box", title: "Side 1", body: "Left" },
+          { slotKey: "side-2", section: "Pair Box", title: "Side 2", body: "Right" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", sideInit]);
+    const sideInitExport = runJson(["export", "--page", "r3-side-notes", "--format", "json"]);
+    const pairBoxSec = sideInitExport.sections.find((s) => s.title === "Pair Box");
+    // Fit the section once to wrap both side-by-side notes cleanly
+    runJson(["batch", "--manifest", sideInit, "--fit-sections"]);
+    // Archive side-1 without reflowing
+    runJson(["item", "archive", "--page", "r3-side-notes", "--slot", "side-1"]);
+
+    const restoreSide1 = path.join(tmpRoot, "r3-side-restore.json");
+    fs.writeFileSync(
+      restoreSide1,
+      JSON.stringify({
+        page: "r3-side-notes",
+        autoLayout: false,
+        notes: [{ slotKey: "side-1", section: "Pair Box", title: "Side 1", body: "Restored" }],
+      })
+    );
+    const sideRestorePrev = runJson(["batch", "--manifest", restoreSide1, "--dry-run"]);
+    assert.equal(sideRestorePrev.sectionOverflows, undefined, `Preview must not report false overflow for restored side-1 (section ${pairBoxSec.id})`);
+    const sideRestorePub = runJson(["batch", "--manifest", restoreSide1]);
+    assert.equal(sideRestorePub.sectionOverflows, undefined, "Publish must not report overflow for restored side-1");
+  });
 });

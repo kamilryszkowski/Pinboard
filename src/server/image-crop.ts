@@ -328,6 +328,52 @@ export type DecodeJpegFrameResult =
   | { status: "unsupported"; reason: string }
   | { status: "malformed"; reason: string };
 
+function hasCompleteJpegEoi(buf: Buffer): boolean {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  // Walk marker segments and entropy scans to verify an actual EOI (0xFFD9) terminates the stream.
+  let offset = 2;
+  let sawSos = false;
+  while (offset < buf.length) {
+    if (buf[offset] !== 0xff) return false;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) return false;
+    const marker = buf[offset++];
+    if (marker === 0xd9) return sawSos;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > buf.length) return false;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) return false;
+    offset += segLen;
+    if (marker === 0xda) {
+      sawSos = true;
+      // Scan past entropy-coded data (0xFF 0x00 stuffed, 0xFF 0xD0..0xD7 restarts) to next marker
+      let foundNextMarker = false;
+      while (offset + 1 < buf.length) {
+        if (buf[offset] === 0xff) {
+          const next = buf[offset + 1];
+          if (next === 0x00) {
+            offset += 2;
+            continue;
+          }
+          if (next === 0xff) {
+            offset++;
+            continue;
+          }
+          if (next >= 0xd0 && next <= 0xd7) {
+            offset += 2;
+            continue;
+          }
+          foundNextMarker = true;
+          break;
+        }
+        offset++;
+      }
+      if (!foundNextMarker) return false;
+    }
+  }
+  return false;
+}
+
 /**
  * Entropy-decodes a complete JPEG frame (requiring a valid EOI marker and complete scans)
  * into DCT coefficient storage, distinguishing malformed/truncated streams (which must not
@@ -336,6 +382,11 @@ export type DecodeJpegFrameResult =
 export function decodeJpegFrameDetailed(jpegBuffer: Buffer): DecodeJpegFrameResult {
   if (jpegBuffer.length < 4 || jpegBuffer[0] !== 0xff || jpegBuffer[1] !== 0xd8) {
     return { status: "malformed", reason: "Failed to decode JPEG image: missing SOI header" };
+  }
+  // Always verify structural completeness & EOI BEFORE checking budget/encoding support so
+  // truncated large JPEGs are never passed to lenient external decoders like ffmpeg.
+  if (!hasCompleteJpegEoi(jpegBuffer)) {
+    return { status: "malformed", reason: "Failed to decode JPEG image: truncated or missing EOI" };
   }
 
   const quantTables = new Map<number, Int32Array>();
@@ -1268,6 +1319,9 @@ function tryExternalRasterCrop(sourcePath: string, cropFilePath: string, bounds:
       args = [
         "-v",
         "error",
+        "-err_detect",
+        "explode",
+        "-xerror",
         "-y",
         "-i",
         sourcePath,
