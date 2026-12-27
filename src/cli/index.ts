@@ -115,11 +115,19 @@ function findMatchingPageInProject(
   if (target.parentPath) {
     const parentCleaned = target.parentPath;
     const flatParent = slugify(parentCleaned.replace(/\//g, "-"));
-    const parentPage =
+    let parentPage =
       pages.find((p) => p.id === parentCleaned) ||
       pages.find((p) => p.path === parentCleaned) ||
-      pages.find((p) => p.slug === parentCleaned) ||
       pages.find((p) => p.parentId === null && p.slug === flatParent);
+    if (!parentPage) {
+      const slugMatches = pages.filter((p) => p.slug === parentCleaned);
+      if (slugMatches.length > 1) {
+        throw new Error(
+          `Ambiguous parent "${parentCleaned}" in --page "${target.canonicalPath}": matches multiple pages (${slugMatches.map((p) => p.path).join(", ")}). Pass the full path.`
+        );
+      }
+      parentPage = slugMatches[0];
+    }
     if (!parentPage) return undefined;
     return pages.find((p) => p.parentId === parentPage.id && p.slug === target.leafSlug);
   }
@@ -297,9 +305,16 @@ async function ensureProjectAndPage(
 
   const flagProject = getStr(flags, "project")?.trim() || undefined;
   const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
   const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
-  if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
-    throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const urlTarget = parseCanonicalPageTarget(urlParsed.page);
+    const flagTarget = parseCanonicalPageTarget(flagPage || urlParsed.page, flagParent);
+    if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+      throw new Error(
+        `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+      );
+    }
   }
 
   const explicitProject = flagProject || urlParsed.project;
@@ -415,8 +430,14 @@ async function resolveExistingProjectAndPage(
   const flagPage = getStr(flags, "page")?.trim() || undefined;
   const flagParent = getStr(flags, "parent")?.trim() || undefined;
   const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
-  if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
-    throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const urlTarget = parseCanonicalPageTarget(urlParsed.page);
+    const flagTarget = parseCanonicalPageTarget(flagPage || urlParsed.page, flagParent);
+    if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+      throw new Error(
+        `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+      );
+    }
   }
 
   const explicitProject = flagProject || urlParsed.project;
@@ -1087,6 +1108,27 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
     if (fileErrors.length > 0) {
       throw new Error(`Upload aborted before modifying Pinboard:\n- ${fileErrors.join("\n- ")}`);
     }
+  }
+
+  // Validate explicit image dimensions match natural aspect ratio so pins/highlights/crops stay 1:1 aligned
+  const aspectErrors: string[] = [];
+  for (const entry of manifest.items || []) {
+    if (entry.refSlotKey || entry.refSection) continue;
+    if (entry.width !== undefined && entry.height !== undefined) {
+      const primary = path.resolve(baseDir, entry.afterFile || entry.file!);
+      const info = fileInfoByPath.get(primary);
+      if (info && info.width > 0 && info.height > 0) {
+        const expectedH = Math.max(1, Math.round(entry.width * (info.height / info.width)));
+        if (Math.abs(entry.height - expectedH) > 2) {
+          aspectErrors.push(
+            `Batch item "${entry.title || entry.slotKey || path.basename(primary)}" explicit dimensions (${entry.width}x${entry.height}) do not match natural aspect ratio (${info.width}x${info.height}, expected height ~${expectedH}). Specify only "width" or "height", or aspect-matched dimensions.`
+          );
+        }
+      }
+    }
+  }
+  if (aspectErrors.length > 0) {
+    throw new Error(`Batch aborted before modifying Pinboard:\n${aspectErrors.map((e) => `- ${e}`).join("\n")}`);
   }
 
   return { manifest, files, fileInfoByPath, normalizedColumns, normalizedArchiveSlots };
@@ -2401,13 +2443,14 @@ export async function main(argv: string[]): Promise<void> {
           const wasArchived = Boolean(existing.archivedAt);
           const existingSecTitle = existing.sectionId ? existingSectionById.get(existing.sectionId)?.title ?? null : null;
           const sectionChanged =
-            note.section !== undefined && slugify(note.section) !== slugify(existingSecTitle || "");
+            note.section !== undefined && slugify(note.section || "") !== slugify(existingSecTitle || "");
+          const nextNoteColor = note.color || "#FEF9C3";
           const changed =
             wasArchived ||
             sectionChanged ||
             existing.title !== note.title ||
             (existing.noteBody ?? "") !== note.body ||
-            (note.color !== undefined && existing.noteColor !== note.color);
+            (note.color !== undefined && (existing.noteColor ?? "#FEF9C3") !== nextNoteColor);
           const entry = {
             kind: "note",
             itemId: existing.id,
@@ -2537,7 +2580,7 @@ export async function main(argv: string[]): Promise<void> {
               ? existingSectionById.get(existing.sectionId)?.title ?? null
               : null;
             const sectionChanged =
-              entry.section !== undefined && slugify(entry.section) !== slugify(existingSecTitle || "");
+              entry.section !== undefined && slugify(entry.section || "") !== slugify(existingSecTitle || "");
             const nextRefSlotKey = entry.refSlotKey ?? null;
             const targetSlotChanged = nextRefSlotKey !== (existing.refSlotKey ?? null);
             const nextRefSectionSlug = entry.refSection ? slugify(entry.refSection) : "";
@@ -2671,7 +2714,7 @@ export async function main(argv: string[]): Promise<void> {
             (entry.sourcePath !== undefined && (existing.sourcePath ?? null) !== entry.sourcePath) ||
             (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
             (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group) ||
-            (entry.section !== undefined && slugify(entry.section) !== slugify(existingSecTitle || ""));
+            (entry.section !== undefined && slugify(entry.section || "") !== slugify(existingSecTitle || ""));
 
           const info = {
             kind: "image",
@@ -2952,11 +2995,7 @@ export async function main(argv: string[]): Promise<void> {
         const colMeta = sectionColMeta.get(sSlug);
         const explicitColumnIndex = sec.column !== undefined ? sec.column : colMeta?.columnIndex;
         const explicitColumnOrder =
-          sec.columnOrder !== undefined
-            ? sec.columnOrder
-            : sec.column !== undefined
-              ? secIdx
-              : colMeta?.columnOrder;
+          sec.columnOrder !== undefined ? sec.columnOrder : colMeta?.columnOrder;
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
           method: "POST",
           body: JSON.stringify({
@@ -3381,10 +3420,33 @@ export async function main(argv: string[]): Promise<void> {
     if (cmd === "item" || cmd === "items") {
       if (sub === "archive" || sub === "unarchive") {
         const isArchive = sub === "archive";
-        let targetId = positionals[2] || getStr(flags, "id");
+        let targetId = (positionals[2] || getStr(flags, "id"))?.trim();
         let expectedPageId: string | undefined;
         const slotKey = getStr(flags, "slot")?.trim();
-        if (!targetId && slotKey) {
+        const hasTargetFlags = Boolean(
+          getStr(flags, "page") ||
+            getStr(flags, "project") ||
+            getStr(flags, "url") ||
+            getStr(flags, "parent") ||
+            getStr(flags, "repo-path")
+        );
+        if (targetId && (slotKey || hasTargetFlags)) {
+          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          expectedPageId = page!.id;
+          const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+          const all = [...detail.items, ...(detail.archivedItems || [])];
+          const match = all.find((it) => it.id === targetId);
+          if (!match) {
+            throw new Error(
+              `Conflicting targets: item "${targetId}" does not belong to page "${page!.path}"`
+            );
+          }
+          if (slotKey && match.slotKey !== slotKey) {
+            throw new Error(
+              `Conflicting targets: item "${targetId}" has slot "${match.slotKey ?? "(none)"}", not --slot "${slotKey}"`
+            );
+          }
+        } else if (!targetId && slotKey) {
           const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
           expectedPageId = page!.id;
           const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);

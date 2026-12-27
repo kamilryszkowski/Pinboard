@@ -336,7 +336,12 @@ async function handleRequest(
 
       let parentId = body.parentId ?? null;
       if (!parentId && body.parentPath) {
-        const parentResolved = db.resolvePage(project.id, body.parentPath);
+        let parentResolved: ReturnType<PinboardDB["resolvePage"]>;
+        try {
+          parentResolved = db.resolvePage(project.id, body.parentPath);
+        } catch (err) {
+          throw new HttpError(400, err instanceof Error ? err.message : "Ambiguous parent path");
+        }
         if (parentResolved) {
           parentId = parentResolved.page.id;
         } else {
@@ -858,6 +863,20 @@ async function handleRequest(
     }
 
     const displaySize = computeDisplaySize(meta.width, meta.height);
+    if (
+      body.width !== undefined &&
+      body.height !== undefined &&
+      meta.width > 0 &&
+      meta.height > 0
+    ) {
+      const expectedH = Math.max(1, Math.round(body.width * (meta.height / meta.width)));
+      if (Math.abs(body.height - expectedH) > 2) {
+        throw new HttpError(
+          400,
+          `Explicit image dimensions (${body.width}x${body.height}) do not match natural aspect ratio (${meta.width}x${meta.height}, expected height ~${expectedH}).`
+        );
+      }
+    }
     const explicitWidth =
       body.width ??
       (body.height !== undefined && meta.height > 0

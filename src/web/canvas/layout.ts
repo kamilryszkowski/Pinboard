@@ -178,17 +178,10 @@ export function computeDisplayLayout(
           continue;
         }
 
-        const { latest, beforeRev, afterRev, isCompare } = resolveRevisions(it);
+        const { beforeRev, afterRev, isCompare } = resolveRevisions(it);
         const baselineH = it.height;
-        const currentRevId = it.currentRevisionId || latest?.id;
-        const beforeH =
-          beforeRev && beforeRev.id === currentRevId
-            ? it.height
-            : getRevisionHeight(it.width, beforeRev, it.height);
-        const afterH =
-          !afterRev || afterRev.id === currentRevId
-            ? it.height
-            : getRevisionHeight(it.width, afterRev, it.height);
+        const beforeH = getRevisionHeight(it.width, beforeRev, it.height);
+        const afterH = getRevisionHeight(it.width, afterRev, it.height);
         const displayW = isCompare ? it.width * 2 + COMPARE_GAP : it.width;
         const displayH = isCompare
           ? Math.max(beforeH, afterH) + COMPARE_SUBHEADER_OFFSET

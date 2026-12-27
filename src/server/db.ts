@@ -290,6 +290,34 @@ export class PinboardDB {
     if (!itemCols.some((c) => c.name === "archived_reason")) {
       this.db.exec(`ALTER TABLE items ADD COLUMN archived_reason TEXT;`);
     }
+
+    // Collision-aware normalization of legacy whitespace-padded slot_key / ref_slot_key rows
+    const paddedRows = this.db
+      .prepare(
+        `SELECT id, page_id, slot_key, ref_slot_key FROM items
+         WHERE (slot_key IS NOT NULL AND slot_key != TRIM(slot_key))
+            OR (ref_slot_key IS NOT NULL AND ref_slot_key != TRIM(ref_slot_key))`
+      )
+      .all() as Array<{ id: string; page_id: string; slot_key: string | null; ref_slot_key: string | null }>;
+    for (const row of paddedRows) {
+      if (row.slot_key !== null && row.slot_key !== row.slot_key.trim()) {
+        const trimmed = row.slot_key.trim();
+        if (trimmed) {
+          const conflict = this.db
+            .prepare(`SELECT id FROM items WHERE page_id = ? AND slot_key = ? AND id != ?`)
+            .get(row.page_id, trimmed, row.id);
+          if (!conflict) {
+            this.db.prepare(`UPDATE items SET slot_key = ? WHERE id = ?`).run(trimmed, row.id);
+          }
+        }
+      }
+      if (row.ref_slot_key !== null && row.ref_slot_key !== row.ref_slot_key.trim()) {
+        const trimmedRef = row.ref_slot_key.trim();
+        if (trimmedRef) {
+          this.db.prepare(`UPDATE items SET ref_slot_key = ? WHERE id = ?`).run(trimmedRef, row.id);
+        }
+      }
+    }
   }
 
   // ---------- History ----------
@@ -643,11 +671,18 @@ export class PinboardDB {
     const project = this.getProject(projectIdOrSlug);
     if (!project) return null;
     const pages = this.listPages(project.id);
-    const cleaned = pageIdOrPath.replace(/^\/+|\/+$/g, "");
-    const page =
+    const cleaned = pageIdOrPath.trim().replace(/^\/+|\/+$/g, "");
+    const exact =
       pages.find((p) => p.id === cleaned) ||
-      pages.find((p) => p.path === cleaned) ||
-      pages.find((p) => p.slug === cleaned);
+      pages.find((p) => p.path === cleaned);
+    if (exact) return { project, page: exact };
+    const slugMatches = pages.filter((p) => p.slug === cleaned);
+    if (slugMatches.length > 1) {
+      throw new Error(
+        `Ambiguous page "${cleaned}": matches multiple pages (${slugMatches.map((p) => p.path).join(", ")}). Pass the full path.`
+      );
+    }
+    const page = slugMatches[0];
     if (!page) return null;
     return { project, page };
   }
@@ -847,9 +882,17 @@ export class PinboardDB {
     const existingRow = this.db
       .prepare(`SELECT * FROM sections WHERE page_id = ? AND slug = ?`)
       .get(input.pageId, slug) as Record<string, unknown> | undefined;
+    const existingSections = this.listSections(input.pageId);
+    const nextOrderInCol = (colIdx: number, excludeId?: string): number => {
+      const orders = existingSections
+        .filter((s) => s.id !== excludeId && s.columnIndex === colIdx && s.columnOrder != null)
+        .map((s) => s.columnOrder!);
+      return orders.length > 0 ? Math.max(...orders) + 1 : 0;
+    };
+
     if (existingRow) {
       const existing = this.mapSection(existingRow);
-      // Preserve existing geometry; only update column placement metadata if explicitly provided
+      // Preserve existing geometry and columnOrder unless explicitly provided (or moving to a new column)
       const colIdxChanged =
         input.columnIndex !== undefined && input.columnIndex !== (existing.columnIndex ?? null);
       const colOrdChanged =
@@ -857,7 +900,12 @@ export class PinboardDB {
       if (colIdxChanged || colOrdChanged) {
         const ts = nowIso();
         const nextColIdx = input.columnIndex !== undefined ? input.columnIndex : (existing.columnIndex ?? null);
-        const nextColOrd = input.columnOrder !== undefined ? input.columnOrder : (existing.columnOrder ?? null);
+        const nextColOrd =
+          input.columnOrder !== undefined
+            ? input.columnOrder
+            : colIdxChanged && nextColIdx !== null
+              ? nextOrderInCol(nextColIdx, existing.id)
+              : (existing.columnOrder ?? null);
         this.db
           .prepare(`UPDATE sections SET column_index = ?, column_order = ?, updated_at = ? WHERE id = ?`)
           .run(nextColIdx, nextColOrd, ts, existing.id);
@@ -866,9 +914,14 @@ export class PinboardDB {
       return existing;
     }
 
-    const existingSections = this.listSections(input.pageId);
     const palette = ["#2563EB", "#7C3AED", "#0D9488", "#D97706", "#DB2777", "#4F46E5"];
     const color = input.color || palette[existingSections.length % palette.length];
+    const resolvedColumnOrder =
+      input.columnOrder !== undefined
+        ? input.columnOrder
+        : input.columnIndex !== undefined && input.columnIndex !== null
+          ? nextOrderInCol(input.columnIndex)
+          : null;
 
     // Place below existing sections and unsectioned items if coordinates not specified
     let defaultY = 80;
@@ -899,7 +952,7 @@ export class PinboardDB {
         input.width ?? 960,
         input.height ?? 560,
         input.columnIndex ?? null,
-        input.columnOrder ?? null,
+        resolvedColumnOrder,
         ts,
         ts
       );
@@ -1110,9 +1163,12 @@ export class PinboardDB {
   getItemBySlot(pageId: string, slotKey: string): CanvasItem | null {
     const trimmed = slotKey.trim();
     if (!trimmed) return null;
-    const row = this.db
+    const row = (this.db
       .prepare(`SELECT id FROM items WHERE page_id = ? AND slot_key = ?`)
-      .get(pageId, trimmed) as { id: string } | undefined;
+      .get(pageId, trimmed) ||
+      this.db
+        .prepare(`SELECT id FROM items WHERE page_id = ? AND TRIM(slot_key) = ?`)
+        .get(pageId, trimmed)) as { id: string } | undefined;
     if (!row) return null;
     return this.getItem(row.id);
   }
@@ -1155,6 +1211,19 @@ export class PinboardDB {
   }): { item: CanvasItem; revision: ItemRevision; created: boolean; deduped?: boolean } {
     const page = this.getPageById(input.pageId);
     if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    if (
+      input.width !== undefined &&
+      input.height !== undefined &&
+      input.naturalWidth > 0 &&
+      input.naturalHeight > 0
+    ) {
+      const expectedH = Math.max(1, Math.round(input.width * (input.naturalHeight / input.naturalWidth)));
+      if (Math.abs(input.height - expectedH) > 2) {
+        throw new Error(
+          `Image "${input.title}" explicit dimensions (${input.width}x${input.height}) do not match its natural aspect ratio (${input.naturalWidth}x${input.naturalHeight}, expected height ~${expectedH}).`
+        );
+      }
+    }
     if (input.sectionId) {
       const sec = this.getSection(input.sectionId);
       if (!sec || sec.pageId !== input.pageId) {
@@ -1498,7 +1567,10 @@ export class PinboardDB {
         return this.updateItem(existing.id, {
           title: input.title,
           noteBody: input.body,
-          noteColor: input.color ?? existing.noteColor ?? "#FEF9C3",
+          noteColor:
+            input.color !== undefined
+              ? input.color || "#FEF9C3"
+              : (existing.noteColor ?? "#FEF9C3"),
           sectionId: input.sectionId !== undefined ? input.sectionId : existing.sectionId,
           archived: false,
           actor: input.actor,

@@ -2158,7 +2158,7 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
         page: "r6-single-axis",
         autoLayout: false,
         sections: [{ title: "AxisSec" }],
-        items: [{ file: imgSmallA, section: "AxisSec", slotKey: "x-only", title: "X Only", x: 1200, width: 200, height: 200 }],
+        items: [{ file: imgSmallA, section: "AxisSec", slotKey: "x-only", title: "X Only", x: 1200, width: 200, height: 150 }],
       })
     );
     const saPrev = runJson(["batch", "--manifest", singleAxisManifest, "--dry-run"]);
@@ -2635,5 +2635,228 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     const clearPrev2 = runJson(["batch", "--manifest", nullSrcClear, "--dry-run"]);
     assert.equal(clearPrev2.summary.unchanged, 1);
     assert.equal(clearPrev2.summary.revised, 0);
+  });
+
+  it("Round 9 review regressions: conflicting --url + --parent, ambiguous parent slug, explicit ID archive scope check, legacy padded slot_key upgrade, partial column order preservation, aspect-mismatched dimensions rejection, nullable section & note color", async () => {
+    // 1. Critical: Conflicting --url /p/<proj>/review + --parent parent must fail in preview, publish, and archive
+    const r9Root = path.join(tmpRoot, "r9-root.json");
+    fs.writeFileSync(
+      r9Root,
+      JSON.stringify({
+        project: "r9-url-parent",
+        page: "review",
+        notes: [{ slotKey: "root-card", title: "Root Card", body: "Root" }],
+      })
+    );
+    runJson(["batch", "--manifest", r9Root]);
+    const r9Nested = path.join(tmpRoot, "r9-nested.json");
+    fs.writeFileSync(
+      r9Nested,
+      JSON.stringify({
+        project: "r9-url-parent",
+        page: "review",
+        parent: "parent",
+        notes: [{ slotKey: "nested-card", title: "Nested Card", body: "Nested" }],
+      })
+    );
+    runJson(["batch", "--manifest", r9Nested]);
+    const rootUrl = `${baseUrl}/p/r9-url-parent/review`;
+    const r9ConflictManifest = path.join(tmpRoot, "r9-conflict.json");
+    fs.writeFileSync(
+      r9ConflictManifest,
+      JSON.stringify({
+        archiveOmitted: true,
+        notes: [{ slotKey: "other", title: "Other", body: "Should fail" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r9ConflictManifest, "--url", rootUrl, "--parent", "parent", "--dry-run", "--json"]),
+      /Conflicting targets/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r9ConflictManifest, "--url", rootUrl, "--parent", "parent", "--json"]),
+      /Conflicting targets/i
+    );
+    assert.throws(
+      () => runCli(["item", "archive", "--url", rootUrl, "--parent", "parent", "--slot", "nested-card"]),
+      /Conflicting targets/i
+    );
+    const nestedAfterConflict = runJson(["export", "--project", "r9-url-parent", "--page", "parent/review", "--format", "json"]);
+    assert.equal(nestedAfterConflict.items.some((i) => i.slotKey === "nested-card"), true);
+
+    // 2. Critical: Ambiguous parent slug (one/review/leaf + two/review/leaf) must fail instead of archiving silently
+    for (const prefix of ["r9-one", "r9-two"]) {
+      const m = path.join(tmpRoot, `${prefix}-leaf.json`);
+      fs.writeFileSync(
+        m,
+        JSON.stringify({
+          page: `${prefix}/r9-shared-par/leaf`,
+          notes: [{ slotKey: "card", title: `${prefix} card`, body: "Nested leaf" }],
+        })
+      );
+      // Create intermediate parent hierarchy via explicit pages
+      const par = path.join(tmpRoot, `${prefix}-par.json`);
+      fs.writeFileSync(
+        par,
+        JSON.stringify({
+          page: `${prefix}/r9-shared-par`,
+          notes: [{ slotKey: "p-note", title: "Parent", body: "Parent" }],
+        })
+      );
+      runJson(["batch", "--manifest", par]);
+      const leaf = path.join(tmpRoot, `${prefix}-leaf-sub.json`);
+      fs.writeFileSync(
+        leaf,
+        JSON.stringify({
+          parent: `${prefix}/r9-shared-par`,
+          page: "leaf",
+          notes: [{ slotKey: "card", title: `${prefix} leaf`, body: "Leaf" }],
+        })
+      );
+      runJson(["batch", "--manifest", leaf]);
+    }
+    assert.throws(
+      () => runCli(["item", "archive", "--page", "r9-shared-par/leaf", "--slot", "card"]),
+      /Ambiguous parent/i
+    );
+
+    // 3. Critical: Explicit item ID from page A combined with --page B --slot C must fail (no cross-page archive!)
+    const r9PageA = path.join(tmpRoot, "r9-scope-a.json");
+    fs.writeFileSync(
+      r9PageA,
+      JSON.stringify({
+        page: "r9-scope-a",
+        notes: [{ slotKey: "a-slot", title: "A Item", body: "On A" }],
+      })
+    );
+    const resScopeA = runJson(["batch", "--manifest", r9PageA]);
+    const itemIdOnA = resScopeA.items[0].id;
+
+    const r9PageB = path.join(tmpRoot, "r9-scope-b.json");
+    fs.writeFileSync(
+      r9PageB,
+      JSON.stringify({
+        page: "r9-scope-b",
+        notes: [{ slotKey: "b-slot", title: "B Item", body: "On B" }],
+      })
+    );
+    runJson(["batch", "--manifest", r9PageB]);
+    assert.throws(
+      () => runCli(["item", "archive", itemIdOnA, "--page", "r9-scope-b", "--slot", "b-slot"]),
+      /Conflicting targets/i
+    );
+    assert.throws(
+      () => runCli(["item", "archive", itemIdOnA, "--page", "r9-scope-a", "--slot", "wrong-slot"]),
+      /Conflicting targets/i
+    );
+    const scopeAAfter = runJson(["export", "--page", "r9-scope-a", "--format", "json"]);
+    assert.equal(scopeAAfter.items.some((i) => i.id === itemIdOnA), true);
+
+    // 4. Major: Legacy whitespace-padded slot_key in SQLite normalizes in-place without duplicating
+    const legacyRes = runJson(["batch", "--manifest", r9PageB]);
+    const legacyPageId = legacyRes.page.id;
+    const legacyItemId = legacyRes.items[0].id;
+    // Simulate legacy main DB row with padded slot_key directly via SQLite, then restart Pinboard
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = path.join(pinboardHome, "pinboard.db");
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.prepare("UPDATE items SET slot_key = ' b-slot ' WHERE id = ?").run(legacyItemId);
+    rawDb.close();
+    runCli(["stop"]);
+    // Next command restarts daemon and runs collision-aware startup normalization
+    const legacyRepub = path.join(tmpRoot, "r9-legacy-repub.json");
+    fs.writeFileSync(
+      legacyRepub,
+      JSON.stringify({
+        page: "r9-scope-b",
+        notes: [{ slotKey: " b-slot ", title: "B Item", body: "On B updated" }],
+      })
+    );
+    const legacyPrev = runJson(["batch", "--manifest", legacyRepub, "--dry-run"]);
+    assert.equal(legacyPrev.summary.new, 0);
+    assert.equal(legacyPrev.summary.revised, 1);
+    assert.equal(legacyPrev.summary.omitted, 0);
+    const legacyPub = runJson(["batch", "--manifest", legacyRepub]);
+    assert.equal(legacyPub.items[0].id, legacyItemId, "Legacy padded slot must preserve item ID & history");
+    assert.equal(legacyPub.items[0].slotKey, "b-slot");
+    assert.equal(legacyPub.page.id, legacyPageId);
+
+    // 5. Major: Partial revision specifying column: 0 on section C preserves A, B, C order
+    const ordColInit = path.join(tmpRoot, "r9-ord-col-init.json");
+    fs.writeFileSync(
+      ordColInit,
+      JSON.stringify({
+        page: "r9-ord-col",
+        sections: [
+          { title: "Sec A", column: 0 },
+          { title: "Sec B", column: 0 },
+          { title: "Sec C", column: 0 },
+        ],
+        notes: [
+          { slotKey: "na", section: "Sec A", title: "A", body: "A" },
+          { slotKey: "nb", section: "Sec B", title: "B", body: "B" },
+          { slotKey: "nc", section: "Sec C", title: "C", body: "C" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", ordColInit]);
+
+    const ordColPartial = path.join(tmpRoot, "r9-ord-col-partial.json");
+    fs.writeFileSync(
+      ordColPartial,
+      JSON.stringify({
+        page: "r9-ord-col",
+        sections: [{ title: "Sec C", column: 0 }],
+        notes: [{ slotKey: "nc", section: "Sec C", title: "C", body: "C revised" }],
+      })
+    );
+    runJson(["batch", "--manifest", ordColPartial]);
+    const ordColExport = runJson(["export", "--page", "r9-ord-col", "--format", "json"]);
+    const yA = ordColExport.sections.find((s) => s.title === "Sec A").y;
+    const yB = ordColExport.sections.find((s) => s.title === "Sec B").y;
+    const yC = ordColExport.sections.find((s) => s.title === "Sec C").y;
+    assert.ok(yA < yB && yB < yC, `Expected section order A < B < C, got yA=${yA}, yB=${yB}, yC=${yC}`);
+
+    // 6. Major: Incompatible image aspect ratio (150x900 image with 150x150 explicit dimensions) is rejected atomically
+    const imgTallStrip = path.join(tmpRoot, "r9-strip-150x900.png");
+    fs.writeFileSync(imgTallStrip, makeSolidPng(150, 900, () => [180, 50, 180]));
+    const badAspectManifest = path.join(tmpRoot, "r9-bad-aspect.json");
+    fs.writeFileSync(
+      badAspectManifest,
+      JSON.stringify({
+        page: "r9-bad-aspect",
+        items: [{ file: imgTallStrip, slotKey: "distorted", title: "Distorted", width: 150, height: 150 }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", badAspectManifest, "--json"]), /aspect ratio/i);
+
+    // 7. Moderate: Nullable section: null and note color: null do not crash preview or cause perpetual revised state
+    const nullMetaInit = path.join(tmpRoot, "r9-null-meta-init.json");
+    fs.writeFileSync(
+      nullMetaInit,
+      JSON.stringify({
+        page: "r9-null-meta",
+        sections: [{ title: "S1" }],
+        notes: [{ slotKey: "nm-note", section: "S1", title: "N", body: "Body", color: "#DBEAFE" }],
+        items: [{ file: imgTallStrip, section: "S1", slotKey: "nm-img", title: "I", width: 50 }],
+      })
+    );
+    runJson(["batch", "--manifest", nullMetaInit]);
+
+    const nullMetaClear = path.join(tmpRoot, "r9-null-meta-clear.json");
+    fs.writeFileSync(
+      nullMetaClear,
+      JSON.stringify({
+        page: "r9-null-meta",
+        notes: [{ slotKey: "nm-note", section: null, title: "N", body: "Body", color: null }],
+        items: [{ file: imgTallStrip, section: null, slotKey: "nm-img", title: "I", width: 50 }],
+      })
+    );
+    const nmPrev1 = runJson(["batch", "--manifest", nullMetaClear, "--dry-run"]);
+    assert.equal(nmPrev1.summary.revised, 2);
+    runJson(["batch", "--manifest", nullMetaClear]);
+    const nmPrev2 = runJson(["batch", "--manifest", nullMetaClear, "--dry-run"]);
+    assert.equal(nmPrev2.summary.unchanged, 2);
+    assert.equal(nmPrev2.summary.revised, 0);
   });
 });
