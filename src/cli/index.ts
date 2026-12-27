@@ -68,6 +68,87 @@ function buildPageUrl(config: PinboardConfig, project: Project, page: Page, quer
   return url.toString();
 }
 
+interface CanonicalPageTarget {
+  cleaned: string;
+  parentPath: string | null;
+  leafSlug: string;
+  canonicalPath: string;
+}
+
+function parseCanonicalPageTarget(pageInput: string, parentInput?: string | null): CanonicalPageTarget {
+  const cleaned = pageInput.replace(/^\/+|\/+$/g, "");
+  const cleanedParent = parentInput ? parentInput.replace(/^\/+|\/+$/g, "") : "";
+  if (cleanedParent) {
+    const leafSlug = slugify(cleaned.replace(/\//g, "-"));
+    return {
+      cleaned,
+      parentPath: cleanedParent,
+      leafSlug,
+      canonicalPath: `${cleanedParent}/${leafSlug}`,
+    };
+  }
+  if (cleaned.includes("/")) {
+    const parts = cleaned.split("/").filter(Boolean);
+    const parentPath = parts.slice(0, -1).join("/");
+    const leafSlug = slugify(parts[parts.length - 1]);
+    return {
+      cleaned,
+      parentPath,
+      leafSlug,
+      canonicalPath: `${parentPath}/${leafSlug}`,
+    };
+  }
+  const leafSlug = slugify(cleaned);
+  return {
+    cleaned,
+    parentPath: null,
+    leafSlug,
+    canonicalPath: leafSlug,
+  };
+}
+
+function findMatchingPageInProject(pages: Page[], target: CanonicalPageTarget): Page | undefined {
+  if (target.parentPath) {
+    const flatParent = slugify(target.parentPath.replace(/\//g, "-"));
+    const candidates = new Set([
+      target.canonicalPath,
+      `${target.parentPath}/${target.cleaned}`,
+      `${flatParent}/${target.leafSlug}`,
+    ]);
+    return pages.find((p) => candidates.has(p.path));
+  }
+  return (
+    pages.find((p) => p.id === target.cleaned) ||
+    pages.find((p) => p.path === target.canonicalPath) ||
+    pages.find((p) => p.parentId === null && p.slug === target.leafSlug) ||
+    pages.find((p) => p.slug === target.cleaned) ||
+    pages.find((p) => p.slug === target.leafSlug)
+  );
+}
+
+function validateProjectRepoConflict(
+  ws: WorkspaceTree,
+  explicitProject: string | undefined,
+  flagRepoPath: string | undefined
+): void {
+  if (!explicitProject || !flagRepoPath) return;
+  const resolvedRepo = path.resolve(flagRepoPath);
+  const explicitSlug = slugify(explicitProject);
+  const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo);
+  const byProject = ws.projects.find((p) => p.id === explicitProject || p.slug === explicitSlug);
+
+  if (byProject?.repoPath && path.resolve(byProject.repoPath) !== resolvedRepo) {
+    throw new Error(
+      `Conflicting targets: --project "${explicitProject}" belongs to repo "${byProject.repoPath}", not --repo-path "${resolvedRepo}"`
+    );
+  }
+  if (byRepo && byRepo.id !== explicitProject && byRepo.slug !== explicitSlug) {
+    throw new Error(
+      `Conflicting targets: --repo-path "${resolvedRepo}" belongs to project "${byRepo.slug}", not --project "${explicitProject}"`
+    );
+  }
+}
+
 async function ensureProjectAndPage(
   config: PinboardConfig,
   flags: ParsedArgs["flags"],
@@ -93,6 +174,7 @@ async function ensureProjectAndPage(
 
   const flagProject = getStr(flags, "project");
   const flagPage = getStr(flags, "page");
+  const flagRepoPath = getStr(flags, "repo-path");
   if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
     throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
   }
@@ -101,11 +183,16 @@ async function ensureProjectAndPage(
   }
 
   const explicitProject = flagProject || urlParsed.project;
+  if (explicitProject && flagRepoPath) {
+    const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+    validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
+  }
+
   const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
   // IMPORTANT: When the caller passes an explicit --url or --project (without --repo-path),
   // NEVER attach the current working directory's repoPath — otherwise a same-basename local repo
   // (e.g. client-b/dashboard) would hijack writes targeting client-a/dashboard's explicit URL!
-  const repoPath = getStr(flags, "repo-path") || (!explicitProject ? ctx.repoPath : undefined);
+  const repoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
   const { actor, actorType } = getActor(flags);
 
   const { project } = await apiRequest<{ project: Project }>(config, "/api/projects", {
@@ -142,13 +229,11 @@ async function ensureProjectAndPage(
     return { project, autoCommitSha: null, commitBinding: () => {} };
   }
 
-  const parentPath = getStr(flags, "parent");
+  const target = parseCanonicalPageTarget(pageInput, getStr(flags, "parent"));
   const pageTitle =
     getStr(flags, "page-title") ||
     pageTitleFallback ||
-    pageInput
-      .split("/")
-      .pop()!
+    target.leafSlug
       .replace(/[-_]+/g, " ")
       .replace(/\b\w/g, (c) => c.toUpperCase());
 
@@ -159,8 +244,8 @@ async function ensureProjectAndPage(
       method: "POST",
       body: JSON.stringify({
         title: pageTitle,
-        slug: pageInput,
-        parentPath: parentPath || null,
+        slug: target.leafSlug,
+        parentPath: target.parentPath,
         description: getStr(flags, "page-description") || null,
         actor,
         actorType,
@@ -216,16 +301,14 @@ async function resolveExistingProjectAndPage(
 
   const explicitProject = flagProject || urlParsed.project;
   const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+  validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
 
   let project: (Project & { pages: Page[] }) | null = null;
   if (flagRepoPath) {
     const resolvedRepo = path.resolve(flagRepoPath);
     project =
       ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo) || null;
-  }
-  if (!project && !flagRepoPath) {
-    project = findMatchingProjectInTree(ws, ctx, explicitProject);
-  } else if (!project && flagRepoPath && explicitProject) {
+  } else {
     project = findMatchingProjectInTree(ws, ctx, explicitProject);
   }
   if (!project) {
@@ -255,35 +338,10 @@ async function resolveExistingProjectAndPage(
     return { project };
   }
 
-  const cleaned = pageInput.replace(/^\/+|\/+$/g, "");
-  const normalizedSlug = slugify(cleaned.replace(/\//g, "-"));
-  let page: Page | undefined;
-
-  if (flagParent) {
-    const cleanedParent = flagParent.replace(/^\/+|\/+$/g, "");
-    const parentNormalized = slugify(cleanedParent.replace(/\//g, "-"));
-    const expectedPath = `${cleanedParent}/${normalizedSlug}`;
-    const expectedPathRaw = `${cleanedParent}/${cleaned}`;
-    const expectedPathFlatParent = `${parentNormalized}/${normalizedSlug}`;
-    page =
-      project.pages.find((p) => p.path === expectedPathRaw) ||
-      project.pages.find((p) => p.path === expectedPath) ||
-      project.pages.find((p) => p.path === expectedPathFlatParent);
-    if (!page) {
-      throw new TargetNotFoundError(`Page not found: ${project.slug}/${expectedPath}`);
-    }
-    return { project, page };
-  }
-
-  page =
-    project.pages.find((p) => p.id === cleaned) ||
-    project.pages.find((p) => p.path === cleaned) ||
-    project.pages.find((p) => p.parentId === null && p.slug === normalizedSlug) ||
-    project.pages.find((p) => p.slug === cleaned) ||
-    project.pages.find((p) => p.slug === normalizedSlug);
-
+  const target = parseCanonicalPageTarget(pageInput, flagParent);
+  const page = findMatchingPageInProject(project.pages, target);
   if (!page) {
-    throw new TargetNotFoundError(`Page not found: ${project.slug}/${pageInput}`);
+    throw new TargetNotFoundError(`Page not found: ${project.slug}/${target.canonicalPath}`);
   }
 
   return { project, page };
@@ -1815,6 +1873,25 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
+      // Ensure no remaining active existing reference would be left dangling by an archive
+      for (const it of existingActiveItems) {
+        if (it.kind !== "reference") continue;
+        if (it.slotKey && finalArchivedSlotKeys.has(it.slotKey)) continue;
+        // Skip if this reference slot is being retargeted by the current batch
+        if (it.slotKey && manifestSlotKeys.has(it.slotKey)) continue;
+        const targetItem = it.refItemId
+          ? existingAllItems.find((cand) => cand.id === it.refItemId)
+          : it.refSlotKey
+            ? existingBySlot.get(it.refSlotKey)
+            : undefined;
+        const targetSlot = it.refSlotKey ?? targetItem?.slotKey ?? null;
+        if (targetSlot && finalArchivedSlotKeys.has(targetSlot)) {
+          preflightErrors.push(
+            `Cannot archive slot "${targetSlot}" because active reference "${it.title}"${it.slotKey ? ` (slot: ${it.slotKey})` : ""} still targets it. Archive or retarget the reference first.`
+          );
+        }
+      }
+
       for (const slotKey of explicitArchives.keys()) {
         if (manifestSlotKeys.has(slotKey)) {
           preflightErrors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
@@ -2340,7 +2417,8 @@ export async function main(argv: string[]): Promise<void> {
         });
       }
 
-      // 1. Sections (manifest.sections + any section named in manifest.columns)
+      // 1. Sections (manifest.sections + manifest.columns + any section named on items/notes)
+      // Ensuring all sections up front guarantees refSection targets exist before Pass 1 & Pass 2!
       const ensuredSectionSlugs = new Set<string>();
       for (const sec of manifest.sections || []) {
         const sSlug = slugify(sec.title);
@@ -2358,25 +2436,114 @@ export async function main(argv: string[]): Promise<void> {
           }),
         });
       }
+      const extraSectionTitles: string[] = [];
       for (const colNames of normalizedColumns || []) {
-        for (const name of colNames) {
-          const sSlug = slugify(name);
-          if (ensuredSectionSlugs.has(sSlug)) continue;
-          ensuredSectionSlugs.add(sSlug);
-          const colMeta = sectionColMeta.get(sSlug);
-          await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
-            method: "POST",
+        for (const name of colNames) extraSectionTitles.push(name);
+      }
+      for (const n of manifest.notes || []) {
+        if (n.section) extraSectionTitles.push(n.section);
+      }
+      for (const it of manifest.items || []) {
+        if (it.section) extraSectionTitles.push(it.section);
+      }
+      for (const name of extraSectionTitles) {
+        const sSlug = slugify(name);
+        if (ensuredSectionSlugs.has(sSlug)) continue;
+        ensuredSectionSlugs.add(sSlug);
+        const colMeta = sectionColMeta.get(sSlug);
+        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: name,
+            ...(colMeta ? { columnIndex: colMeta.columnIndex, columnOrder: colMeta.columnOrder } : {}),
+            actor,
+            actorType,
+          }),
+        });
+      }
+
+      // 2. Explicit archiving BEFORE placing new notes/items/references (matches preview placement 1:1!)
+      // Archive reference items first so archiving a reference + its destination in one batch succeeds cleanly.
+      const archivedItemsResult: Array<{
+        itemId: string;
+        slotKey: string | null;
+        title: string;
+        reason: string | null;
+        openCommentCount: number;
+        openCommentIds: string[];
+      }> = [];
+      const publishWarnings: string[] = [];
+
+      if (explicitArchives.size > 0 || archiveOmitted) {
+        const destDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+        const destOpenByItem = new Map<string, string[]>();
+        for (const c of destDetail.comments) {
+          if (c.status === "open" && c.itemId) {
+            const list = destOpenByItem.get(c.itemId) || [];
+            list.push(c.id);
+            destOpenByItem.set(c.itemId, list);
+          }
+        }
+        const destActiveBySlot = new Map<string, CanvasItem>();
+        for (const it of destDetail.items) {
+          if (it.slotKey) destActiveBySlot.set(it.slotKey, it);
+        }
+
+        const archiveTargets: Array<{ item: CanvasItem; reason: string | null }> = [];
+        const queuedArchiveIds = new Set<string>();
+        for (const [slotKey, spec] of explicitArchives.entries()) {
+          const item = destActiveBySlot.get(slotKey);
+          if (item && item.pageId === page!.id && !queuedArchiveIds.has(item.id)) {
+            queuedArchiveIds.add(item.id);
+            archiveTargets.push({ item, reason: spec.reason ?? null });
+          }
+        }
+        if (archiveOmitted) {
+          for (const item of destDetail.items) {
+            if (
+              item.pageId === page!.id &&
+              item.slotKey &&
+              !manifestSlotKeys.has(item.slotKey) &&
+              !queuedArchiveIds.has(item.id)
+            ) {
+              queuedArchiveIds.add(item.id);
+              archiveTargets.push({ item, reason: "Omitted from batch" });
+            }
+          }
+        }
+
+        // Archive references before non-references so combined retirements satisfy referential integrity
+        archiveTargets.sort((a, b) => (a.item.kind === "reference" ? 0 : 1) - (b.item.kind === "reference" ? 0 : 1));
+
+        for (const { item, reason } of archiveTargets) {
+          await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(item.id)}`, {
+            method: "PATCH",
             body: JSON.stringify({
-              title: name,
-              ...(colMeta ? { columnIndex: colMeta.columnIndex, columnOrder: colMeta.columnOrder } : {}),
+              archived: true,
+              archivedReason: reason,
+              expectedPageId: page!.id,
               actor,
               actorType,
             }),
           });
+          const openIds = destOpenByItem.get(item.id) || [];
+          archivedItemsResult.push({
+            itemId: item.id,
+            slotKey: item.slotKey,
+            title: item.title,
+            reason,
+            openCommentCount: openIds.length,
+            openCommentIds: openIds,
+          });
+          if (openIds.length > 0) {
+            publishWarnings.push(
+              `Archived "${item.title}" (slot: ${item.slotKey}) with ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} preserved (${openIds.join(", ")}).`
+            );
+          }
         }
       }
 
-      // 2. Notes
+      // 3. Notes
       const createdItems: CanvasItem[] = [];
       for (const note of manifest.notes || []) {
         const res = await apiRequest<{ item: CanvasItem }>(
@@ -2387,7 +2554,7 @@ export async function main(argv: string[]): Promise<void> {
             body: JSON.stringify({
               title: note.title,
               body: note.body,
-              sectionTitle: note.section,
+              ...(note.section !== undefined ? { sectionTitle: note.section } : {}),
               slotKey: note.slotKey ?? null,
               color: note.color,
               fitSection: !preserveSectionsOnWrite,
@@ -2399,7 +2566,7 @@ export async function main(argv: string[]): Promise<void> {
         createdItems.push(res.item);
       }
 
-      // 3. Visual items (Pass 1: images / before-after; Pass 2: shared references in topological order)
+      // 4. Visual items (Pass 1: images / before-after; Pass 2: shared references in topological order)
       let hasManualCoords = false;
       const manifestItems = manifest.items || [];
       const itemSlotsInOrder: Array<CanvasItem | null> = new Array(manifestItems.length).fill(null);
@@ -2532,83 +2699,6 @@ export async function main(argv: string[]): Promise<void> {
 
       for (const it of itemSlotsInOrder) {
         if (it) createdItems.push(it);
-      }
-
-      // 4. Explicit archiving — ALWAYS verify page ownership against the resolved destination page!
-      const archivedItemsResult: Array<{
-        itemId: string;
-        slotKey: string | null;
-        title: string;
-        reason: string | null;
-        openCommentCount: number;
-        openCommentIds: string[];
-      }> = [];
-      const publishWarnings: string[] = [];
-
-      if (explicitArchives.size > 0 || archiveOmitted) {
-        const destDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
-        const destOpenByItem = new Map<string, string[]>();
-        for (const c of destDetail.comments) {
-          if (c.status === "open" && c.itemId) {
-            const list = destOpenByItem.get(c.itemId) || [];
-            list.push(c.id);
-            destOpenByItem.set(c.itemId, list);
-          }
-        }
-        const destActiveBySlot = new Map<string, CanvasItem>();
-        for (const it of destDetail.items) {
-          if (it.slotKey) destActiveBySlot.set(it.slotKey, it);
-        }
-
-        const archiveTargets: Array<{ item: CanvasItem; reason: string | null }> = [];
-        const queuedArchiveIds = new Set<string>();
-        for (const [slotKey, spec] of explicitArchives.entries()) {
-          const item = destActiveBySlot.get(slotKey);
-          if (item && item.pageId === page!.id && !queuedArchiveIds.has(item.id)) {
-            queuedArchiveIds.add(item.id);
-            archiveTargets.push({ item, reason: spec.reason ?? null });
-          }
-        }
-        if (archiveOmitted) {
-          for (const item of destDetail.items) {
-            if (
-              item.pageId === page!.id &&
-              item.slotKey &&
-              !manifestSlotKeys.has(item.slotKey) &&
-              !queuedArchiveIds.has(item.id)
-            ) {
-              queuedArchiveIds.add(item.id);
-              archiveTargets.push({ item, reason: "Omitted from batch" });
-            }
-          }
-        }
-
-        for (const { item, reason } of archiveTargets) {
-          await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(item.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              archived: true,
-              archivedReason: reason,
-              expectedPageId: page!.id,
-              actor,
-              actorType,
-            }),
-          });
-          const openIds = destOpenByItem.get(item.id) || [];
-          archivedItemsResult.push({
-            itemId: item.id,
-            slotKey: item.slotKey,
-            title: item.title,
-            reason,
-            openCommentCount: openIds.length,
-            openCommentIds: openIds,
-          });
-          if (openIds.length > 0) {
-            publishWarnings.push(
-              `Archived "${item.title}" (slot: ${item.slotKey}) with ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} preserved (${openIds.join(", ")}).`
-            );
-          }
-        }
       }
 
       // 5. Layout or preserve section bounds (query exact post-mutation overflow state!)

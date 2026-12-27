@@ -323,14 +323,19 @@ export interface DecodedJpegFrame {
   compQts: Int32Array[];
 }
 
+export type DecodeJpegFrameResult =
+  | { status: "ok"; frame: DecodedJpegFrame }
+  | { status: "unsupported"; reason: string }
+  | { status: "malformed"; reason: string };
+
 /**
  * Entropy-decodes a complete JPEG frame (requiring a valid EOI marker and complete scans)
- * into DCT coefficient storage so multiple pins on the same revision can share one decode
- * while running IDCT and color conversion only on the 8x8 blocks overlapping each crop.
+ * into DCT coefficient storage, distinguishing malformed/truncated streams (which must not
+ * fall back to lenient external decoders) from valid but unsupported encodings.
  */
-export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
+export function decodeJpegFrameDetailed(jpegBuffer: Buffer): DecodeJpegFrameResult {
   if (jpegBuffer.length < 4 || jpegBuffer[0] !== 0xff || jpegBuffer[1] !== 0xd8) {
-    return null;
+    return { status: "malformed", reason: "Failed to decode JPEG image: missing SOI header" };
   }
 
   const quantTables = new Map<number, Int32Array>();
@@ -356,7 +361,9 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
 
   try {
     while (offset < jpegBuffer.length) {
-      if (jpegBuffer[offset] !== 0xff) return null;
+      if (jpegBuffer[offset] !== 0xff) {
+        return { status: "malformed", reason: "Failed to decode JPEG image: invalid marker alignment" };
+      }
       while (offset < jpegBuffer.length && jpegBuffer[offset] === 0xff) offset++;
       if (offset >= jpegBuffer.length) break;
 
@@ -367,9 +374,13 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
       }
       if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
 
-      if (offset + 2 > jpegBuffer.length) return null;
+      if (offset + 2 > jpegBuffer.length) {
+        return { status: "malformed", reason: "Failed to decode JPEG image: truncated segment header" };
+      }
       const segLen = jpegBuffer.readUInt16BE(offset);
-      if (segLen < 2 || offset + segLen > jpegBuffer.length) return null;
+      if (segLen < 2 || offset + segLen > jpegBuffer.length) {
+        return { status: "malformed", reason: "Failed to decode JPEG image: truncated segment body" };
+      }
       const segStart = offset + 2;
       const segEnd = offset + segLen;
       offset = segEnd;
@@ -382,35 +393,46 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           const id = spec & 0x0f;
           const qt = new Int32Array(64);
           if (precision === 0) {
-            if (p + 64 > segEnd) return null;
+            if (p + 64 > segEnd) {
+              return { status: "malformed", reason: "Failed to decode JPEG image: truncated DQT table" };
+            }
             for (let i = 0; i < 64; i++) qt[i] = jpegBuffer[p++];
           } else if (precision === 1) {
-            if (p + 128 > segEnd) return null;
+            if (p + 128 > segEnd) {
+              return { status: "malformed", reason: "Failed to decode JPEG image: truncated 16-bit DQT table" };
+            }
             for (let i = 0; i < 64; i++) {
               qt[i] = jpegBuffer.readUInt16BE(p);
               p += 2;
             }
           } else {
-            return null;
+            return { status: "malformed", reason: "Failed to decode JPEG image: invalid DQT precision" };
           }
           quantTables.set(id, qt);
         }
       } else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-        if (segEnd - segStart < 6) return null;
+        if (segEnd - segStart < 6) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: truncated SOF segment" };
+        }
         const precision = jpegBuffer[segStart];
-        if (precision !== 8) return null;
+        if (precision !== 8) {
+          return { status: "unsupported", reason: `Unsupported JPEG sample precision (${precision}-bit)` };
+        }
         height = jpegBuffer.readUInt16BE(segStart + 1);
         width = jpegBuffer.readUInt16BE(segStart + 3);
         const numComp = jpegBuffer[segStart + 5];
-        if (
-          width < 1 ||
-          height < 1 ||
-          width * height > MAX_JPEG_DECODE_PIXELS ||
-          (numComp !== 1 && numComp !== 3 && numComp !== 4)
-        ) {
-          return null;
+        if (width < 1 || height < 1) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: invalid dimensions" };
         }
-        if (segEnd - segStart < 6 + numComp * 3) return null;
+        if (width * height > MAX_JPEG_DECODE_PIXELS) {
+          return { status: "unsupported", reason: "JPEG image exceeds built-in decoder pixel budget" };
+        }
+        if (numComp !== 1 && numComp !== 3 && numComp !== 4) {
+          return { status: "unsupported", reason: `Unsupported JPEG component count (${numComp})` };
+        }
+        if (segEnd - segStart < 6 + numComp * 3) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: truncated SOF components" };
+        }
         progressive = marker === 0xc2;
         maxH = 1;
         maxV = 1;
@@ -423,7 +445,9 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           const h = samp >> 4;
           const v = samp & 0x0f;
           const qtId = jpegBuffer[p + 2];
-          if (h < 1 || v < 1 || h > 4 || v > 4) return null;
+          if (h < 1 || v < 1 || h > 4 || v > 4) {
+            return { status: "malformed", reason: "Failed to decode JPEG image: invalid sampling factor" };
+          }
           if (h > maxH) maxH = h;
           if (v > maxV) maxV = v;
           rawComps.push({ id, h, v, qtId });
@@ -442,7 +466,9 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           const blocksPerColumnForMcu = mcusPerColumn * rc.v;
           const coeffCount = blocksPerLineForMcu * blocksPerColumnForMcu * 64;
           totalCoeffInts += coeffCount;
-          if (totalCoeffInts > MAX_JPEG_TOTAL_COEFFS) return null;
+          if (totalCoeffInts > MAX_JPEG_TOTAL_COEFFS) {
+            return { status: "unsupported", reason: "JPEG image exceeds built-in decoder memory budget" };
+          }
           const comp: JpegFrameComponent = {
             id: rc.id,
             h: rc.h,
@@ -459,11 +485,13 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           componentById.set(rc.id, comp);
         }
       } else if (marker === 0xc3 || (marker >= 0xc5 && marker <= 0xcf && marker !== 0xc8 && marker !== 0xcc)) {
-        return null;
+        return { status: "unsupported", reason: `Unsupported JPEG SOF marker 0xFF${marker.toString(16).toUpperCase()}` };
       } else if (marker === 0xc4) {
         let p = segStart;
         while (p < segEnd) {
-          if (p + 17 > segEnd) return null;
+          if (p + 17 > segEnd) {
+            return { status: "malformed", reason: "Failed to decode JPEG image: truncated DHT segment" };
+          }
           const spec = jpegBuffer[p++];
           const tc = spec >> 4;
           const th = spec & 0x0f;
@@ -471,16 +499,20 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           p += 16;
           let total = 0;
           for (let i = 0; i < 16; i++) total += counts[i];
-          if (p + total > segEnd) return null;
+          if (p + total > segEnd) {
+            return { status: "malformed", reason: "Failed to decode JPEG image: truncated DHT values" };
+          }
           const values = jpegBuffer.subarray(p, p + total);
           p += total;
           const table = buildHuffmanTable(counts, values);
           if (tc === 0) dcTables.set(th, table);
           else if (tc === 1) acTables.set(th, table);
-          else return null;
+          else return { status: "malformed", reason: "Failed to decode JPEG image: invalid DHT class" };
         }
       } else if (marker === 0xdd) {
-        if (segEnd - segStart < 2) return null;
+        if (segEnd - segStart < 2) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: truncated DRI segment" };
+        }
         resetInterval = jpegBuffer.readUInt16BE(segStart);
       } else if (marker === 0xe1) {
         const parsedOrientation = parseExifOrientation(jpegBuffer, segStart, segEnd);
@@ -490,10 +522,16 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           adobeTransform = jpegBuffer[segStart + 11];
         }
       } else if (marker === 0xda) {
-        if (components.length === 0 || segEnd - segStart < 4) return null;
-        if (scanCount >= MAX_JPEG_SCANS) return null;
+        if (components.length === 0 || segEnd - segStart < 4) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: invalid SOS segment" };
+        }
+        if (scanCount >= MAX_JPEG_SCANS) {
+          return { status: "unsupported", reason: "JPEG image exceeds built-in scan limit" };
+        }
         const ns = jpegBuffer[segStart];
-        if (ns < 1 || ns > components.length || segEnd - segStart < 1 + ns * 2 + 3) return null;
+        if (ns < 1 || ns > components.length || segEnd - segStart < 1 + ns * 2 + 3) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: invalid SOS component count" };
+        }
 
         const scanComps: Array<{
           comp: JpegFrameComponent;
@@ -504,7 +542,9 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
           const cs = jpegBuffer[segStart + 1 + i * 2];
           const tdTa = jpegBuffer[segStart + 2 + i * 2];
           const comp = componentById.get(cs);
-          if (!comp) return null;
+          if (!comp) {
+            return { status: "malformed", reason: "Failed to decode JPEG image: unknown SOS component" };
+          }
           scanComps.push({
             comp,
             dcTable: dcTables.get(tdTa >> 4),
@@ -516,7 +556,9 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
         const approx = jpegBuffer[segStart + 3 + ns * 2];
         const ah = approx >> 4;
         const al = approx & 0x0f;
-        if (ss > 63 || se > 63 || ss > se) return null;
+        if (ss > 63 || se > 63 || ss > se) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: invalid spectral range" };
+        }
 
         const reader = new JpegBitReader(jpegBuffer, offset);
         let eobrun = 0;
@@ -722,37 +764,52 @@ export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
 
         scanCount++;
         offset = reader.advanceToNextMarker();
-        if (offset >= jpegBuffer.length) return null;
+        if (offset >= jpegBuffer.length) {
+          return { status: "malformed", reason: "Failed to decode JPEG image: truncated before EOI" };
+        }
       }
     }
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      status: "malformed",
+      reason: err instanceof Error ? `Failed to decode JPEG image: ${err.message}` : "Failed to decode JPEG image",
+    };
   }
 
   if (!sawEoi || width < 1 || height < 1 || components.length === 0 || scanCount === 0) {
-    return null;
+    return { status: "malformed", reason: "Failed to decode JPEG image: incomplete or missing EOI" };
   }
 
   const compQts: Int32Array[] = [];
   for (const comp of components) {
     const qt = quantTables.get(comp.qtId);
-    if (!qt) return null;
+    if (!qt) {
+      return { status: "malformed", reason: "Failed to decode JPEG image: missing quantization table" };
+    }
     compQts.push(qt);
   }
 
   const swap = orientation >= 5 && orientation <= 8;
   return {
-    rawWidth: width,
-    rawHeight: height,
-    width: swap ? height : width,
-    height: swap ? width : height,
-    orientation,
-    maxH,
-    maxV,
-    adobeTransform,
-    components,
-    compQts,
+    status: "ok",
+    frame: {
+      rawWidth: width,
+      rawHeight: height,
+      width: swap ? height : width,
+      height: swap ? width : height,
+      orientation,
+      maxH,
+      maxV,
+      adobeTransform,
+      components,
+      compQts,
+    },
   };
+}
+
+export function decodeJpegFrame(jpegBuffer: Buffer): DecodedJpegFrame | null {
+  const res = decodeJpegFrameDetailed(jpegBuffer);
+  return res.status === "ok" ? res.frame : null;
 }
 
 function mapOrientedToRaw(
@@ -1278,7 +1335,7 @@ export interface CommentCropOptions {
   height?: number | null;
   disableExternalDecoders?: boolean;
   /** Optional request-scoped cache so multiple pins on the same JPEG revision decode once. */
-  decodedJpegCache?: Map<string, DecodedJpegFrame | null>;
+  decodedJpegCache?: Map<string, DecodeJpegFrameResult>;
 }
 
 export interface CommentCropResult {
@@ -1370,7 +1427,13 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
         writeBufferAtomically(cropFilePath, cropped);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
-      if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+      // Only fall back to external tools for valid-but-unsupported PNG features (e.g. Adam7 interlacing),
+      // never for truncated/corrupt PNGs lacking signature/IEND.
+      const looksCompletePng =
+        buf.length >= 45 &&
+        buf.subarray(0, 8).equals(PNG_SIG) &&
+        buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK);
+      if (looksCompletePng && !opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = "Failed to decode PNG image";
@@ -1379,24 +1442,30 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     }
 
     if (mime === "image/jpeg") {
-      let frame: DecodedJpegFrame | null;
+      let decodedResult: DecodeJpegFrameResult;
       if (opts.decodedJpegCache?.has(sourcePath)) {
-        frame = opts.decodedJpegCache.get(sourcePath) ?? null;
+        decodedResult = opts.decodedJpegCache.get(sourcePath)!;
       } else {
         const buf = fs.readFileSync(sourcePath);
-        frame = decodeJpegFrame(buf);
-        opts.decodedJpegCache?.set(sourcePath, frame);
+        decodedResult = decodeJpegFrameDetailed(buf);
+        opts.decodedJpegCache?.set(sourcePath, decodedResult);
       }
-      if (frame) {
-        const decoded = cropDecodedJpegFrameToRgb(frame, bounds);
+      if (decodedResult.status === "ok") {
+        const decoded = cropDecodedJpegFrameToRgb(decodedResult.frame, bounds);
         const cropped = encodeRgbToPng(decoded.rgb, decoded.width, decoded.height);
         writeBufferAtomically(cropFilePath, cropped);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
-      if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+      // Only use external fallback for valid-but-unsupported JPEG encodings (e.g. 12-bit, arithmetic, >budget).
+      // Never ask lenient external decoders like ffmpeg to invent pixels for malformed/truncated JPEGs!
+      if (
+        decodedResult.status === "unsupported" &&
+        !opts.disableExternalDecoders &&
+        tryExternalRasterCrop(sourcePath, cropFilePath, bounds)
+      ) {
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
-      const reason = "Failed to decode JPEG image";
+      const reason = decodedResult.reason || "Failed to decode JPEG image";
       recordFailureCache(failureKey, reason);
       return { cropFilePath: null, cropBounds: bounds, cropUnavailableReason: reason };
     }

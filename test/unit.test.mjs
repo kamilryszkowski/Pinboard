@@ -864,9 +864,26 @@ describe("Shared utilities & image metadata unit tests", () => {
       assert.deepEqual(missingRes.cropBounds, { x: 0, y: 0, width: 480, height: 480 });
       assert.ok(missingRes.cropUnavailableReason?.includes("not found"));
 
-      // Truncated JPEG (missing EOI / truncated entropy data) must be rejected, not cropped silently
+      // Truncated JPEG (missing EOI / truncated entropy data) must be rejected, not cropped silently —
+      // even when external decoders like ffmpeg are allowed (never cache lenient half-gray output!)
       const truncatedJpg = jpg.subarray(0, jpg.length - 12);
       assert.equal(cropJpegBuffer(truncatedJpg, { x: 0, y: 0, width: 32, height: 32 }), null);
+      const truncPath = path.join(assetsDir, "trunc-real.jpg");
+      fs.writeFileSync(truncPath, truncatedJpg);
+      const truncExternalRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "trunc-real.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 64,
+        naturalHeight: 64,
+        x: 50,
+        y: 50,
+        disableExternalDecoders: false,
+      });
+      assert.equal(truncExternalRes.cropFilePath, null);
+      assert.deepEqual(truncExternalRes.cropBounds, { x: 0, y: 0, width: 64, height: 64 });
+      assert.ok(truncExternalRes.cropUnavailableReason?.includes("JPEG"));
 
       // Progressive (SOF2) JPEG: valid multi-scan (DC scan + AC scan + EOI) decodes accurately,
       // while truncated progressive (DC scan only, missing EOI) is rejected cleanly!

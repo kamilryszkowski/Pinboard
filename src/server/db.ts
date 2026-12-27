@@ -22,7 +22,7 @@ import type {
 } from "../shared/types.js";
 import { computeDisplaySize, slugify } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
-import { type DecodedJpegFrame, resolveCommentCrop } from "./image-crop.js";
+import { type CommentCropResult, type DecodeJpegFrameResult, resolveCommentCrop } from "./image-crop.js";
 
 export { computeDisplaySize, slugify };
 
@@ -1776,6 +1776,20 @@ export class PinboardDB {
     let archiveAction: "archived" | "unarchived" | null = null;
 
     if (patch.archived === true && !existing.archivedAt) {
+      // Prevent dangling active references pointing to this item
+      const activeReferrers = this.listItems(existing.pageId).filter(
+        (other) =>
+          other.id !== existing.id &&
+          other.kind === "reference" &&
+          (other.refItemId === existing.id ||
+            (existing.slotKey != null && other.refSlotKey === existing.slotKey))
+      );
+      if (activeReferrers.length > 0) {
+        const names = activeReferrers.map((r) => r.slotKey || r.title).join(", ");
+        throw new Error(
+          `Cannot archive "${existing.title}" because active reference(s) still target it: ${names}. Archive or retarget those references first.`
+        );
+      }
       archivedAt = ts;
       archivedBy = actor;
       archivedReason = patch.archivedReason ?? null;
@@ -1977,9 +1991,66 @@ export class PinboardDB {
       replyMap.set(rep.commentId, list);
     }
 
-    const decodedJpegCache = new Map<string, DecodedJpegFrame | null>();
+    // Pre-resolve crop jobs grouped by revision assetFilename so at most ONE decoded JPEG frame
+    // is retained in memory at any moment (bounded aggregate memory even on huge boards).
+    const cropByRowIdx = new Map<number, CommentCropResult>();
+    if (opts?.includeCrops) {
+      const groupedByAsset = new Map<
+        string,
+        Array<{
+          idx: number;
+          rev: ItemRevision;
+          x: number;
+          y: number;
+          width: number | null;
+          height: number | null;
+        }>
+      >();
+      rows.forEach((r, idx) => {
+        const itemId = r.item_id ? String(r.item_id) : null;
+        const item = itemId ? itemMap.get(itemId) : undefined;
+        const revId = r.revision_id ? String(r.revision_id) : null;
+        const currentRev =
+          item?.revisions.find((rv) => rv.id === item.currentRevisionId) ||
+          item?.revisions[item.revisions.length - 1];
+        const rev = (revId ? item?.revisions.find((rv) => rv.id === revId) : undefined) || currentRev;
+        if (!rev) return;
+        const list = groupedByAsset.get(rev.assetFilename) || [];
+        list.push({
+          idx,
+          rev,
+          x: Number(r.x),
+          y: Number(r.y),
+          width: r.width != null ? Number(r.width) : null,
+          height: r.height != null ? Number(r.height) : null,
+        });
+        groupedByAsset.set(rev.assetFilename, list);
+      });
 
-    return rows.map((r) => {
+      for (const jobs of groupedByAsset.values()) {
+        const singleAssetCache = new Map<string, DecodeJpegFrameResult>();
+        for (const job of jobs) {
+          cropByRowIdx.set(
+            job.idx,
+            resolveCommentCrop({
+              assetsDir: this.config.assetsDir,
+              cropsDir: this.config.cropsDir,
+              assetFilename: job.rev.assetFilename,
+              mimeType: job.rev.mimeType,
+              naturalWidth: job.rev.naturalWidth,
+              naturalHeight: job.rev.naturalHeight,
+              x: job.x,
+              y: job.y,
+              width: job.width,
+              height: job.height,
+              decodedJpegCache: singleAssetCache,
+            })
+          );
+        }
+      }
+    }
+
+    return rows.map((r, idx) => {
       const itemId = r.item_id ? String(r.item_id) : null;
       const item = itemId ? itemMap.get(itemId) : undefined;
       const section = item?.sectionId ? sectionMap.get(item.sectionId) : undefined;
@@ -2000,22 +2071,7 @@ export class PinboardDB {
       const pixelWidth = rev && width != null ? Math.max(1, Math.round((width / 100) * rev.naturalWidth)) : null;
       const pixelHeight = rev && height != null ? Math.max(1, Math.round((height / 100) * rev.naturalHeight)) : null;
 
-      const crop =
-        opts?.includeCrops && rev
-          ? resolveCommentCrop({
-              assetsDir: this.config.assetsDir,
-              cropsDir: this.config.cropsDir,
-              assetFilename: rev.assetFilename,
-              mimeType: rev.mimeType,
-              naturalWidth: rev.naturalWidth,
-              naturalHeight: rev.naturalHeight,
-              x,
-              y,
-              width,
-              height,
-              decodedJpegCache,
-            })
-          : null;
+      const crop = opts?.includeCrops ? (cropByRowIdx.get(idx) ?? null) : null;
 
       const pinnedRevisionId = rev?.id ?? revId;
       const currentRevisionId = currentRev?.id ?? item?.currentRevisionId ?? null;

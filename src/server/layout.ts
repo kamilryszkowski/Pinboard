@@ -272,16 +272,15 @@ export function autoLayoutPage(
   }
 
   const orderItems = (list: CanvasItem[]): CanvasItem[] => {
-    if (itemOrderMap.size === 0 || list.length === 0) return list;
+    if (list.length <= 1) return list;
     // Apply manifest ordering ONLY when all active items in this container are included
     // (full container publish). On partial revisions, preserve existing visual/pair ordering
-    // so revising a single card (e.g. a phone in a desktop+phone pair) never jumps ahead of
-    // earlier steps or reverses its pair!
-    const coversContainer = list.every((it) => itemOrderMap.has(it.id));
-    if (coversContainer) {
+    // by (y, x) so revising a single card never resets a previously published visual order
+    // or reverses a desktop+phone pair!
+    if (itemOrderMap.size > 0 && list.every((it) => itemOrderMap.has(it.id))) {
       return [...list].sort((a, b) => (itemOrderMap.get(a.id) ?? 0) - (itemOrderMap.get(b.id) ?? 0));
     }
-    return list;
+    return [...list].sort((a, b) => a.y - b.y || a.x - b.x || a.createdAt.localeCompare(b.createdAt));
   };
 
   let cursorY = 80;
@@ -471,32 +470,102 @@ export function findCollisionFreePlacement(
   db: PinboardDB,
   item: CanvasItem
 ): { x: number; y: number; repositioned: boolean } {
-  const siblings = db
-    .listItems(item.pageId)
-    .filter((other) => other.id !== item.id && (other.sectionId ?? null) === (item.sectionId ?? null));
+  const allActive = db.listItems(item.pageId).filter((other) => other.id !== item.id);
   const itemChrome = getCardChromeHeight(item);
-  const overlapsAny = siblings.some((other) => {
-    const otherChrome = getCardChromeHeight(other);
-    return (
-      item.x < other.x + other.width &&
-      item.x + item.width > other.x &&
-      item.y < other.y + other.height + otherChrome &&
-      item.y + item.height + itemChrome > other.y
+
+  const rectsOverlap = (
+    ax: number,
+    ay: number,
+    aw: number,
+    ah: number,
+    bx: number,
+    by: number,
+    bw: number,
+    bh: number
+  ) => ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+
+  if (item.sectionId) {
+    const siblings = allActive.filter((other) => other.sectionId === item.sectionId);
+    const overlapsSibling = siblings.some((other) =>
+      rectsOverlap(
+        item.x,
+        item.y,
+        item.width,
+        item.height + itemChrome,
+        other.x,
+        other.y,
+        other.width,
+        other.height + getCardChromeHeight(other)
+      )
     );
-  });
-  if (!overlapsAny) {
+    if (!overlapsSibling) {
+      return { x: item.x, y: item.y, repositioned: false };
+    }
+    const next = computeNextPlacement(
+      db,
+      item.pageId,
+      item.sectionId,
+      item.width,
+      item.height,
+      "column",
+      item.pairGroup
+    );
+    return { x: next.x, y: next.y, repositioned: true };
+  }
+
+  // Unsectioned item: check collisions against ALL active items AND ALL sections on the page
+  const sections = db.listSections(item.pageId);
+  const collidesOnCanvas = (cx: number, cy: number): boolean => {
+    for (const other of allActive) {
+      if (
+        rectsOverlap(
+          cx,
+          cy,
+          item.width,
+          item.height + itemChrome,
+          other.x,
+          other.y,
+          other.width,
+          other.height + getCardChromeHeight(other)
+        )
+      ) {
+        return true;
+      }
+    }
+    for (const sec of sections) {
+      if (rectsOverlap(cx, cy, item.width, item.height + itemChrome, sec.x, sec.y, sec.width, sec.height)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (!collidesOnCanvas(item.x, item.y)) {
     return { x: item.x, y: item.y, repositioned: false };
   }
-  const next = computeNextPlacement(
+
+  const candidate = computeNextPlacement(
     db,
     item.pageId,
-    item.sectionId,
+    null,
     item.width,
     item.height,
-    "column",
+    item.kind === "note" ? "row" : "column",
     item.pairGroup
   );
-  return { x: next.x, y: next.y, repositioned: true };
+  if (!collidesOnCanvas(candidate.x, candidate.y)) {
+    return { x: candidate.x, y: candidate.y, repositioned: true };
+  }
+
+  // Place cleanly below every existing active item and section on the canvas
+  let maxBottom = 80;
+  for (const other of allActive) {
+    maxBottom = Math.max(maxBottom, other.y + other.height + getCardChromeHeight(other));
+  }
+  for (const sec of sections) {
+    maxBottom = Math.max(maxBottom, sec.y + sec.height);
+  }
+  return { x: 80, y: maxBottom + GAP_Y, repositioned: true };
 }
 
 function applyPlannedItems(

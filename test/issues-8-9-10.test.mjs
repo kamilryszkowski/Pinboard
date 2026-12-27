@@ -1165,5 +1165,196 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     );
     const m5PubShrink = runJson(["batch", "--manifest", m5Shrink]);
     assert.equal(m5PubShrink.sectionOverflows, undefined, "Publish must not report stale overflow once resolved");
+
+    // Round 2 review regressions:
+    // 1. C1: path3/review vs path3-review coexist without preview/publish divergence, and --project + mismatched --repo-path is rejected
+    runJson(["upload", imgA, "--page", "path3-review", "--slot", "flat-slot", "--title", "Flat Page Slot"]);
+    runJson(["upload", imgB, "--page", "path3/review", "--slot", "nested-slot", "--title", "Nested Page Slot"]);
+    const nestedArchiveBatch = path.join(tmpRoot, "r2-c1-nested.json");
+    fs.writeFileSync(
+      nestedArchiveBatch,
+      JSON.stringify({
+        page: "path3/review",
+        archiveOmitted: true,
+        items: [{ file: imgC, slotKey: "nested-new", title: "Nested New" }],
+      })
+    );
+    const nestedPrev = runJson(["batch", "--manifest", nestedArchiveBatch, "--dry-run"]);
+    assert.equal(nestedPrev.slots.toArchive.length, 1);
+    assert.equal(nestedPrev.slots.toArchive[0].slotKey, "nested-slot");
+    const nestedPublished = runJson(["batch", "--manifest", nestedArchiveBatch]);
+    assert.equal(nestedPublished.archived.length, 1);
+    assert.equal(nestedPublished.archived[0].slotKey, "nested-slot");
+    const flatExport = runJson(["export", "--page", "path3-review", "--format", "json"]);
+    assert.equal(flatExport.items.some((i) => i.slotKey === "flat-slot"), true, "Flat path3-review slot must stay untouched");
+
+    assert.throws(() =>
+      runCli([
+        "item",
+        "archive",
+        "--project",
+        flatExport.project.slug,
+        "--repo-path",
+        path.join(tmpRoot, "different-repo-path"),
+        "--page",
+        "path3-review",
+        "--slot",
+        "flat-slot",
+      ])
+    );
+
+    // 2. M1: Visual order preserved on partial batch after reversing creation order (A1,A2,A3 -> A3,A2,A1 -> update A2)
+    const m1Rev1 = path.join(tmpRoot, "r2-m1-init.json");
+    fs.writeFileSync(
+      m1Rev1,
+      JSON.stringify({
+        page: "r2-visual-order",
+        sections: [{ title: "Seq" }],
+        items: [
+          { file: imgA, section: "Seq", slotKey: "ord-1", title: "A1" },
+          { file: imgB, section: "Seq", slotKey: "ord-2", title: "A2" },
+          { file: imgD, section: "Seq", slotKey: "ord-3", title: "A3" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", m1Rev1]);
+    const m1Reversed = path.join(tmpRoot, "r2-m1-rev.json");
+    fs.writeFileSync(
+      m1Reversed,
+      JSON.stringify({
+        page: "r2-visual-order",
+        sections: [{ title: "Seq" }],
+        items: [
+          { file: imgD, section: "Seq", slotKey: "ord-3", title: "A3" },
+          { file: imgB, section: "Seq", slotKey: "ord-2", title: "A2" },
+          { file: imgA, section: "Seq", slotKey: "ord-1", title: "A1" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", m1Reversed]);
+    const m1PartialA2 = path.join(tmpRoot, "r2-m1-partial.json");
+    fs.writeFileSync(
+      m1PartialA2,
+      JSON.stringify({
+        page: "r2-visual-order",
+        items: [{ file: imgPhoneV2, section: "Seq", slotKey: "ord-2", title: "A2 Updated" }],
+      })
+    );
+    runJson(["batch", "--manifest", m1PartialA2]);
+    const ordExport = runJson(["export", "--page", "r2-visual-order", "--format", "json"]);
+    const y1 = ordExport.items.find((i) => i.slotKey === "ord-1").y;
+    const y2 = ordExport.items.find((i) => i.slotKey === "ord-2").y;
+    const y3 = ordExport.items.find((i) => i.slotKey === "ord-3").y;
+    assert.ok(y3 < y2 && y2 < y1, `Expected reversed visual order A3 < A2 < A1, got y3=${y3}, y2=${y2}, y1=${y1}`);
+
+    // 3. M2: Restoring an unsectioned note after auto-layout avoids overlapping sections and sectioned cards
+    const m2Page = path.join(tmpRoot, "r2-m2-unsec.json");
+    fs.writeFileSync(
+      m2Page,
+      JSON.stringify({
+        page: "r2-unsec-restore",
+        sections: [{ title: "Main Section" }],
+        notes: [
+          { slotKey: "root-note", title: "Root Note", body: "Unsectioned" },
+          { slotKey: "sec-note", section: "Main Section", title: "Section Note", body: "Inside section" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", m2Page]);
+    runJson(["item", "archive", "--page", "r2-unsec-restore", "--slot", "root-note"]);
+    runJson(["page", "auto-layout", "--page", "r2-unsec-restore"]);
+    const restoredRoot = runJson(["item", "unarchive", "--page", "r2-unsec-restore", "--slot", "root-note"]);
+    assert.equal(restoredRoot.repositioned, true);
+    const m2Export = runJson(["export", "--page", "r2-unsec-restore", "--format", "json"]);
+    const rNote = m2Export.items.find((i) => i.slotKey === "root-note");
+    const mainSec = m2Export.sections.find((s) => s.title === "Main Section");
+    assert.equal(
+      boxesOverlap(
+        { x: rNote.x, y: rNote.y, width: rNote.width, height: rNote.height + 24 },
+        { x: mainSec.x, y: mainSec.y, width: mainSec.width, height: mainSec.height }
+      ),
+      false,
+      "Restored unsectioned note must not overlap section"
+    );
+
+    // 4. M3: Archiving an existing destination while omitting its active reference fails, and refSection introduced by a later ref succeeds
+    assert.throws(() =>
+      runCli(["item", "archive", "--page", "m3-refs-page", "--slot", "dest-note"])
+    );
+    const archiveDestWhileRefActive = path.join(tmpRoot, "r2-m3-dangling.json");
+    fs.writeFileSync(
+      archiveDestWhileRefActive,
+      JSON.stringify({
+        page: "m3-refs-page",
+        archiveSlots: ["dest-note"],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", archiveDestWhileRefActive, "--json"]));
+
+    const lateRefSectionManifest = path.join(tmpRoot, "r2-m3-late-sec.json");
+    fs.writeFileSync(
+      lateRefSectionManifest,
+      JSON.stringify({
+        page: "r2-late-sec",
+        notes: [{ slotKey: "anchor-note", title: "Anchor", body: "Anchor body" }],
+        items: [
+          { refSection: "Late Section", slotKey: "ref-early", title: "Early Ref" },
+          { refSlotKey: "anchor-note", section: "Late Section", slotKey: "ref-late", title: "Late Ref" },
+        ],
+      })
+    );
+    const lateSecRes = runJson(["batch", "--manifest", lateRefSectionManifest]);
+    assert.equal(lateSecRes.count, 3);
+
+    // 5. M5a & M5b: Omitted section/group on note & ref stay intact, and archiving predecessor before placing new note avoids false overflow
+    const m5MetaInit = path.join(tmpRoot, "r2-m5-meta-init.json");
+    fs.writeFileSync(
+      m5MetaInit,
+      JSON.stringify({
+        page: "r2-m5-parity",
+        sections: [{ title: "Box" }],
+        notes: [{ slotKey: "n1", section: "Box", title: "Note 1", body: "Body 1" }],
+        items: [
+          { refSlotKey: "n1", section: "Box", group: "grp-a", slotKey: "r1", title: "Ref 1" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", m5MetaInit]);
+    const m5Before = runJson(["export", "--page", "r2-m5-parity", "--format", "json"]);
+    const n1SecBefore = m5Before.items.find((i) => i.slotKey === "n1").sectionId;
+    const r1Before = m5Before.items.find((i) => i.slotKey === "r1");
+
+    const m5NoOptFields = path.join(tmpRoot, "r2-m5-no-opt.json");
+    fs.writeFileSync(
+      m5NoOptFields,
+      JSON.stringify({
+        page: "r2-m5-parity",
+        notes: [{ slotKey: "n1", title: "Note 1", body: "Body 1" }],
+        items: [{ refSlotKey: "n1", slotKey: "r1", title: "Ref 1" }],
+      })
+    );
+    const m5NoOptPrev = runJson(["batch", "--manifest", m5NoOptFields, "--dry-run"]);
+    assert.equal(m5NoOptPrev.summary.unchanged, 2);
+    runJson(["batch", "--manifest", m5NoOptFields]);
+    const m5After = runJson(["export", "--page", "r2-m5-parity", "--format", "json"]);
+    assert.equal(m5After.items.find((i) => i.slotKey === "n1").sectionId, n1SecBefore);
+    assert.equal(m5After.items.find((i) => i.slotKey === "r1").sectionId, r1Before.sectionId);
+    assert.equal(m5After.items.find((i) => i.slotKey === "r1").pairGroup, "grp-a");
+
+    // Replacing a note while archiving predecessor with autoLayout: false -> preview & publish both report zero overflow
+    const m5ReplaceNote = path.join(tmpRoot, "r2-m5-replace-note.json");
+    fs.writeFileSync(
+      m5ReplaceNote,
+      JSON.stringify({
+        page: "r2-m5-parity",
+        autoLayout: false,
+        archiveSlots: ["r1", "n1"],
+        notes: [{ slotKey: "n2", section: "Box", title: "Note 2", body: "Replacement" }],
+      })
+    );
+    const m5RepPrev = runJson(["batch", "--manifest", m5ReplaceNote, "--dry-run"]);
+    assert.equal(m5RepPrev.sectionOverflows, undefined);
+    const m5RepPub = runJson(["batch", "--manifest", m5ReplaceNote]);
+    assert.equal(m5RepPub.sectionOverflows, undefined);
   });
 });

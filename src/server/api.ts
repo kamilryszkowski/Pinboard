@@ -981,7 +981,8 @@ async function handleRequest(
     assertFiniteOptional(body.width, "width");
     assertFiniteOptional(body.height, "height");
 
-    let sectionId = body.sectionId ?? null;
+    const hasSectionInput = body.sectionId !== undefined || body.sectionTitle !== undefined;
+    let sectionId: string | null | undefined = hasSectionInput ? (body.sectionId ?? null) : undefined;
     if (sectionId) {
       const existingSec = db.getSection(sectionId);
       if (!existingSec || existingSec.pageId !== pageId) {
@@ -1004,7 +1005,7 @@ async function handleRequest(
     let x = body.x;
     let y = body.y;
     if (!existingNote && (x === undefined || y === undefined)) {
-      const pos = computeNextPlacement(db, pageId, sectionId, width, height, "row");
+      const pos = computeNextPlacement(db, pageId, sectionId ?? null, width, height, "row");
       x = x ?? pos.x;
       y = y ?? pos.y;
     }
@@ -1107,7 +1108,8 @@ async function handleRequest(
     assertFiniteOptional(body.width, "width");
     assertFiniteOptional(body.height, "height");
 
-    let sectionId = body.sectionId ?? null;
+    const hasSectionInput = body.sectionId !== undefined || body.sectionTitle !== undefined;
+    let sectionId: string | null | undefined = hasSectionInput ? (body.sectionId ?? null) : undefined;
     if (sectionId) {
       const existingSec = db.getSection(sectionId);
       if (!existingSec || existingSec.pageId !== pageId) {
@@ -1140,14 +1142,14 @@ async function handleRequest(
       refSectionId = targetSec.id;
     }
 
-    const pairGroup = body.pairGroup ?? body.group ?? null;
+    const pairGroup = body.pairGroup !== undefined ? body.pairGroup : body.group;
     const existingRef = body.slotKey ? db.getItemBySlot(pageId, body.slotKey) : null;
     const width = body.width ?? 380;
     const height = body.height ?? 150;
     let x = body.x;
     let y = body.y;
     if (!existingRef && (x === undefined || y === undefined)) {
-      const pos = computeNextPlacement(db, pageId, sectionId, width, height, "column", pairGroup);
+      const pos = computeNextPlacement(db, pageId, sectionId ?? null, width, height, "column", pairGroup ?? null);
       x = x ?? pos.x;
       y = y ?? pos.y;
     }
