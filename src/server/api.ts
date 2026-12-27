@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ActorType, CommentStatus } from "../shared/types.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
 import { isLoopbackHost, type PinboardConfig } from "./config.js";
-import { computeDisplaySize, PinboardDB, slugify } from "./db.js";
+import { computeDisplaySize, PinboardDB } from "./db.js";
 import { EventHub } from "./events.js";
 import {
   assertFiniteOptional,
@@ -336,17 +336,15 @@ async function handleRequest(
 
       let parentId = body.parentId ?? null;
       if (!parentId && body.parentPath) {
-        let parentResolved: ReturnType<PinboardDB["resolvePage"]>;
-        try {
-          parentResolved = db.resolvePage(project.id, body.parentPath);
-        } catch (err) {
-          throw new HttpError(400, err instanceof Error ? err.message : "Ambiguous parent path");
-        }
-        if (parentResolved) {
-          parentId = parentResolved.page.id;
+        // Resolve parentPath strictly by exact ID or exact segment hierarchy from root
+        // (never falling back to an unrelated nested page's leaf slug)
+        const cleanedParent = body.parentPath.trim().replace(/^\/+|\/+$/g, "");
+        const projectPages = db.listPages(project.id);
+        const exactParentById = projectPages.find((p) => p.id === cleanedParent);
+        if (exactParentById) {
+          parentId = exactParentById.id;
         } else {
-          // Auto-create nested parent hierarchy segment-by-segment (never flattening "a/b" into "a-b")
-          const segments = body.parentPath
+          const segments = cleanedParent
             .split("/")
             .map((s) => s.trim())
             .filter(Boolean);
@@ -1223,14 +1221,7 @@ async function handleRequest(
 
     let refSectionId = body.refSectionId ?? null;
     if (!refSectionId && body.refSection) {
-      const targetSlug = slugify(body.refSection);
-      const targetSec = db
-        .listSections(pageId)
-        .find(
-          (s) =>
-            s.title.toLowerCase() === body.refSection!.trim().toLowerCase() ||
-            s.slug === targetSlug
-        );
+      const targetSec = db.findSectionByNameOrSlug(pageId, body.refSection);
       if (!targetSec) {
         throw new HttpError(400, `Referenced section "${body.refSection}" not found on this page`);
       }

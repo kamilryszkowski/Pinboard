@@ -2717,7 +2717,7 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     }
     assert.throws(
       () => runCli(["item", "archive", "--page", "r9-shared-par/leaf", "--slot", "card"]),
-      /Ambiguous parent/i
+      /Page not found|Ambiguous parent/i
     );
 
     // 3. Critical: Explicit item ID from page A combined with --page B --slot C must fail (no cross-page archive!)
@@ -3325,5 +3325,122 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     const refRenamedPub = runJson(["batch", "--manifest", refRenamed]);
     assert.equal(refRenamedPub.items[0].refSectionId, checkoutSecId);
     assert.equal(refRenamedPub.items[0].refSectionTitle, "Payment");
+  });
+
+  it("Round 13 review regressions: case-normalized nested parent path, strict no-parent-slug fallback for flow/review, renamed section slug alias & replay parity", async () => {
+    // 1. Critical: Targeting Team/Flow/review when team/flow/review exists must match in BOTH preview and publish
+    const r13Init = path.join(tmpRoot, "r13-nested-init.json");
+    fs.writeFileSync(
+      r13Init,
+      JSON.stringify({
+        project: "r13-paths",
+        page: "team/flow/review",
+        notes: [{ slotKey: "tf-slot", title: "TF Card", body: "Lowercase path" }],
+      })
+    );
+    const r13Res = runJson(["batch", "--manifest", r13Init]);
+
+    const r13Upper = path.join(tmpRoot, "r13-upper.json");
+    fs.writeFileSync(
+      r13Upper,
+      JSON.stringify({
+        project: "r13-paths",
+        page: "Team/Flow/review",
+        archiveOmitted: true,
+        notes: [{ slotKey: "tf-next", title: "TF Next", body: "Mixed case path" }],
+      })
+    );
+    const r13UpperPrev = runJson(["batch", "--manifest", r13Upper, "--dry-run"]);
+    assert.equal(r13UpperPrev.page.id, r13Res.page.id);
+    assert.equal(r13UpperPrev.summary.toArchive, 1);
+    const r13UpperPub = runJson(["batch", "--manifest", r13Upper]);
+    assert.equal(r13UpperPub.page.id, r13Res.page.id);
+    assert.equal(r13UpperPub.archived.length, 1);
+
+    // 2. Critical: With only team/flow/review present, targeting flow/review must NOT touch team/flow/review
+    const r13Short = path.join(tmpRoot, "r13-short.json");
+    fs.writeFileSync(
+      r13Short,
+      JSON.stringify({
+        project: "r13-paths",
+        page: "flow/review",
+        archiveOmitted: true,
+        notes: [{ slotKey: "flow-card", title: "Flow Card", body: "Separate root flow/review" }],
+      })
+    );
+    const r13ShortPrev = runJson(["batch", "--manifest", r13Short, "--dry-run"]);
+    assert.equal(r13ShortPrev.page.exists, false);
+    assert.equal(r13ShortPrev.summary.toArchive, 0);
+    const r13ShortPub = runJson(["batch", "--manifest", r13Short]);
+    assert.equal(r13ShortPub.page.path, "flow/review");
+    assert.equal(r13ShortPub.archived, undefined);
+    const tfAfterShort = runJson(["export", "--project", "r13-paths", "--page", "team/flow/review", "--format", "json"]);
+    assert.equal(tfAfterShort.items.some((i) => i.slotKey === "tf-next"), true);
+
+    // 3. Major: Renamed section ("Checkout" -> "Payment Details") supports slug alias "payment-details"
+    //    for BOTH refSection AND section assignment, and replaying original "Checkout" ref reports unchanged!
+    const r13SecInit = path.join(tmpRoot, "r13-sec-init.json");
+    fs.writeFileSync(
+      r13SecInit,
+      JSON.stringify({
+        page: "r13-sec-alias",
+        sections: [{ title: "Checkout" }],
+        notes: [{ slotKey: "chk-n", section: "Checkout", title: "Step", body: "Body" }],
+        items: [{ refSection: "Checkout", slotKey: "chk-ref", title: "Jump" }],
+      })
+    );
+    runJson(["batch", "--manifest", r13SecInit]);
+    const r13SecExport = runJson(["export", "--page", "r13-sec-alias", "--format", "json"]);
+    const chkSecId = r13SecExport.sections.find((s) => s.title === "Checkout").id;
+
+    const http = await import("node:http");
+    await new Promise((resolve, reject) => {
+      const payload = JSON.stringify({ title: "Payment Details" });
+      const req = http.request(
+        `${baseUrl}/api/sections/${encodeURIComponent(chkSecId)}`,
+        {
+          method: "PATCH",
+          agent: false,
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", resolve);
+        }
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
+
+    // Replaying original refSection: "Checkout" reports unchanged!
+    const replayChk = path.join(tmpRoot, "r13-replay-chk.json");
+    fs.writeFileSync(
+      replayChk,
+      JSON.stringify({
+        page: "r13-sec-alias",
+        items: [{ refSection: "Checkout", slotKey: "chk-ref", title: "Jump" }],
+      })
+    );
+    const replayPrev = runJson(["batch", "--manifest", replayChk, "--dry-run"]);
+    assert.equal(replayPrev.summary.unchanged, 1);
+    assert.equal(replayPrev.summary.revised, 0);
+
+    // Using slug alias "payment-details" for both refSection AND section assignment resolves to chkSecId without duplicating!
+    const slugAliasBatch = path.join(tmpRoot, "r13-slug-alias.json");
+    fs.writeFileSync(
+      slugAliasBatch,
+      JSON.stringify({
+        page: "r13-sec-alias",
+        notes: [{ slotKey: "pay-n", section: "payment-details", title: "Pay Step", body: "In renamed sec" }],
+        items: [{ refSection: "payment-details", slotKey: "pay-ref", title: "Jump Pay" }],
+      })
+    );
+    const aliasPrev = runJson(["batch", "--manifest", slugAliasBatch, "--dry-run"]);
+    assert.equal(aliasPrev.summary.new, 2);
+    const aliasPub = runJson(["batch", "--manifest", slugAliasBatch]);
+    assert.equal(aliasPub.items.find((i) => i.slotKey === "pay-n").sectionId, chkSecId);
+    assert.equal(aliasPub.items.find((i) => i.slotKey === "pay-ref").refSectionId, chkSecId);
+    const afterAlias = runJson(["export", "--page", "r13-sec-alias", "--format", "json"]);
+    assert.equal(afterAlias.sections.length, 1, "Using slug alias of renamed section must not create a duplicate section");
   });
 });

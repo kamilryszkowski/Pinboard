@@ -861,6 +861,21 @@ export class PinboardDB {
     return row ? this.mapSection(row) : null;
   }
 
+  findSectionByNameOrSlug(pageId: string, nameOrSlug: string): Section | null {
+    const trimmed = nameOrSlug.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    const targetSlug = slugify(trimmed);
+    const sections = this.listSections(pageId);
+    return (
+      sections.find((s) => s.id === trimmed) ||
+      sections.find((s) => s.slug === targetSlug) ||
+      sections.find((s) => s.title.trim().toLowerCase() === lower) ||
+      sections.find((s) => slugify(s.title) === targetSlug) ||
+      null
+    );
+  }
+
   ensureSection(input: {
     pageId: string;
     title: string;
@@ -879,14 +894,8 @@ export class PinboardDB {
     const page = this.getPageById(input.pageId);
     if (!page) throw new Error(`Page not found: ${input.pageId}`);
     const slug = slugify(input.slug || input.title);
-    const trimmedTitle = input.title.trim();
-    const existingRow = (this.db
-      .prepare(`SELECT * FROM sections WHERE page_id = ? AND slug = ?`)
-      .get(input.pageId, slug) ||
-      this.db
-        .prepare(`SELECT * FROM sections WHERE page_id = ? AND LOWER(title) = LOWER(?)`)
-        .get(input.pageId, trimmedTitle)) as Record<string, unknown> | undefined;
     const existingSections = this.listSections(input.pageId);
+    const existing = this.findSectionByNameOrSlug(input.pageId, input.slug || input.title);
     const nextOrderInCol = (colIdx: number, excludeId?: string): number => {
       const orders = existingSections
         .filter((s) => s.id !== excludeId && s.columnIndex === colIdx && s.columnOrder != null)
@@ -894,8 +903,7 @@ export class PinboardDB {
       return orders.length > 0 ? Math.max(...orders) + 1 : 0;
     };
 
-    if (existingRow) {
-      const existing = this.mapSection(existingRow);
+    if (existing) {
       // Preserve existing geometry and columnOrder unless explicitly provided (or moving to a new column)
       const colIdxChanged =
         input.columnIndex !== undefined && input.columnIndex !== (existing.columnIndex ?? null);

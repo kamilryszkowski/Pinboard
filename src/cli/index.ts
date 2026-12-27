@@ -75,9 +75,22 @@ interface CanonicalPageTarget {
   canonicalPath: string;
 }
 
+function normalizeParentPathSegments(rawParent: string): string {
+  const parts = rawParent
+    .trim()
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 1 && parts[0].startsWith("page_")) {
+    return parts[0];
+  }
+  return parts.map((s) => slugify(s)).join("/");
+}
+
 function parseCanonicalPageTarget(pageInput: string, parentInput?: string | null): CanonicalPageTarget {
   const cleaned = pageInput.trim().replace(/^\/+|\/+$/g, "");
-  const cleanedParent = parentInput ? parentInput.trim().replace(/^\/+|\/+$/g, "") : "";
+  const cleanedParent = parentInput ? normalizeParentPathSegments(parentInput) : "";
   if (cleanedParent) {
     const leafSlug = slugify(cleaned.replace(/\//g, "-"));
     return {
@@ -88,8 +101,8 @@ function parseCanonicalPageTarget(pageInput: string, parentInput?: string | null
     };
   }
   if (cleaned.includes("/")) {
-    const parts = cleaned.split("/").filter(Boolean);
-    const parentPath = parts.slice(0, -1).join("/");
+    const parts = cleaned.split("/").map((s) => s.trim()).filter(Boolean);
+    const parentPath = normalizeParentPathSegments(parts.slice(0, -1).join("/"));
     const leafSlug = slugify(parts[parts.length - 1]);
     return {
       cleaned,
@@ -114,18 +127,9 @@ function findMatchingPageInProject(
 ): Page | undefined {
   if (target.parentPath) {
     const parentCleaned = target.parentPath;
-    let parentPage =
+    const parentPage =
       pages.find((p) => p.id === parentCleaned) ||
       pages.find((p) => p.path === parentCleaned);
-    if (!parentPage && !parentCleaned.includes("/")) {
-      const slugMatches = pages.filter((p) => p.slug === parentCleaned);
-      if (slugMatches.length > 1) {
-        throw new Error(
-          `Ambiguous parent "${parentCleaned}" in --page "${target.canonicalPath}": matches multiple pages (${slugMatches.map((p) => p.path).join(", ")}). Pass the full path.`
-        );
-      }
-      parentPage = slugMatches[0];
-    }
     if (!parentPage) return undefined;
     return pages.find((p) => p.parentId === parentPage.id && p.slug === target.leafSlug);
   }
@@ -2638,11 +2642,10 @@ export async function main(argv: string[]): Promise<void> {
               entry.section !== undefined && targetSecId !== (existing.sectionId ?? null);
             const nextRefSlotKey = entry.refSlotKey ?? null;
             const targetSlotChanged = nextRefSlotKey !== (existing.refSlotKey ?? null);
-            const nextRefSectionSlug = entry.refSection ? slugify(entry.refSection) : "";
-            const existingRefSectionSlug = existing.refSectionTitle ? slugify(existing.refSectionTitle) : "";
+            const nextRefSectionId = entry.refSection ? resolveSectionIdByTitle(entry.refSection) : null;
             const targetSecChanged =
-              (!nextRefSlotKey && nextRefSectionSlug !== existingRefSectionSlug) ||
-              (entry.refSection !== undefined && nextRefSectionSlug !== existingRefSectionSlug);
+              (!nextRefSlotKey && nextRefSectionId !== (existing.refSectionId ?? null)) ||
+              (entry.refSection !== undefined && nextRefSectionId !== (existing.refSectionId ?? null));
             const geomChanged =
               (entry.x !== undefined && entry.x !== existing.x) ||
               (entry.y !== undefined && entry.y !== existing.y) ||
