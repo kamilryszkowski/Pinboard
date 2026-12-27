@@ -140,9 +140,10 @@ export function findMatchingProjectInTree(
   if (explicitProject) {
     const targetSlug = slugify(explicitProject);
     return (
-      ws.projects.find(
-        (p) => p.id === explicitProject || p.slug === targetSlug || p.slug === explicitProject
-      ) || null
+      ws.projects.find((p) => p.id === explicitProject) ||
+      ws.projects.find((p) => p.slug === explicitProject) ||
+      ws.projects.find((p) => p.slug === targetSlug) ||
+      null
     );
   }
   const resolvedRepo = path.resolve(ctx.repoPath);

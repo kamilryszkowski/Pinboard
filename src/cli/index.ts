@@ -140,7 +140,10 @@ function validateProjectRepoConflict(
   const resolvedRepo = path.resolve(flagRepoPath);
   const explicitSlug = slugify(explicitProject);
   const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo);
-  const byProject = ws.projects.find((p) => p.id === explicitProject || p.slug === explicitSlug);
+  const byProject =
+    ws.projects.find((p) => p.id === explicitProject) ||
+    ws.projects.find((p) => p.slug === explicitProject) ||
+    ws.projects.find((p) => p.slug === explicitSlug);
 
   if (byProject?.repoPath && path.resolve(byProject.repoPath) !== resolvedRepo) {
     throw new Error(
@@ -250,7 +253,7 @@ async function ensureProjectAndPage(
       method: "POST",
       body: JSON.stringify({
         title: pageTitle,
-        slug: target.leafSlug,
+        slug: target.parentPath ? target.leafSlug : target.cleaned,
         parentPath: target.parentPath,
         description: getStr(flags, "page-description") || null,
         actor,
@@ -319,7 +322,10 @@ async function resolveExistingProjectAndPage(
     if (!project) {
       const baseSlug = slugify(projectInput || ctx.name);
       const bySlug =
-        ws.projects.find((p) => p.id === projectInput || p.slug === baseSlug) || null;
+        (projectInput ? ws.projects.find((p) => p.id === projectInput) : undefined) ||
+        (projectInput ? ws.projects.find((p) => p.slug === projectInput) : undefined) ||
+        ws.projects.find((p) => p.slug === baseSlug) ||
+        null;
       if (bySlug && (!bySlug.repoPath || path.resolve(bySlug.repoPath) === resolvedRepo)) {
         project = bySlug;
       } else if (bySlug?.repoPath && path.resolve(bySlug.repoPath) !== resolvedRepo) {
@@ -2252,13 +2258,62 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Match publish's exact two-pass placement schedule: Pass 1 = images, Pass 2 = references
-      const previewItemsOrdered = [
-        ...(manifest.items || []).filter((entry) => !(entry.refSlotKey || entry.refSection)),
-        ...(manifest.items || []).filter((entry) => Boolean(entry.refSlotKey || entry.refSection)),
-      ];
+      // Shared dynamic reference scheduler used by BOTH preview and publish Pass 2 so reference
+      // creation & retargeting follow the exact same dependency-safe order in both modes.
+      type ManifestItemEntry = NonNullable<BatchManifest["items"]>[number];
+      const scheduleReferenceIndices = (
+        itemsList: ManifestItemEntry[],
+        initialAvailableSlots: Set<string>,
+        initialEdgeMap: Map<string, string>
+      ): number[] => {
+        const refIdxs: number[] = [];
+        for (let i = 0; i < itemsList.length; i++) {
+          const entry = itemsList[i];
+          if (entry.refSlotKey || entry.refSection) refIdxs.push(i);
+        }
+        if (refIdxs.length === 0) return [];
+        const availableSlots = new Set(initialAvailableSlots);
+        const currentEdge = new Map(initialEdgeMap);
+        const reachesInGraph = (startSlot: string, targetSlot: string): boolean => {
+          const seen = new Set<string>();
+          let cur: string | undefined = startSlot;
+          while (cur && !seen.has(cur)) {
+            if (cur === targetSlot) return true;
+            seen.add(cur);
+            cur = currentEdge.get(cur);
+          }
+          return false;
+        };
+        const ordered: number[] = [];
+        const pending = [...refIdxs];
+        while (pending.length > 0) {
+          let pickedPos = -1;
+          for (let p = 0; p < pending.length; p++) {
+            const idx = pending[p];
+            const entry = itemsList[idx];
+            const tgt = entry.refSlotKey;
+            if (tgt && !availableSlots.has(tgt)) continue;
+            if (tgt && entry.slotKey && reachesInGraph(tgt, entry.slotKey)) continue;
+            pickedPos = p;
+            break;
+          }
+          if (pickedPos === -1) pickedPos = 0;
+          const [idx] = pending.splice(pickedPos, 1);
+          ordered.push(idx);
+          const entry = itemsList[idx];
+          if (entry.slotKey) {
+            availableSlots.add(entry.slotKey);
+            if (entry.refSlotKey) {
+              currentEdge.set(entry.slotKey, entry.refSlotKey);
+            } else {
+              currentEdge.delete(entry.slotKey);
+            }
+          }
+        }
+        return ordered;
+      };
 
-      for (const entry of previewItemsOrdered) {
+      const projectEntry = (entry: ManifestItemEntry) => {
         const existing = entry.slotKey ? existingBySlot.get(entry.slotKey) : undefined;
         const isRef = Boolean(entry.refSlotKey || entry.refSection);
         const targetSecId =
@@ -2276,10 +2331,14 @@ export async function main(argv: string[]): Promise<void> {
               refSlotKey: entry.refSlotKey ?? null,
               refSection: entry.refSection ?? null,
             });
-            const pos =
+            const autoPos =
               entry.x !== undefined && entry.y !== undefined
-                ? { x: entry.x, y: entry.y }
+                ? null
                 : projectNextPos(targetSecId, entry.group ?? null, "column");
+            const pos = {
+              x: entry.x ?? autoPos!.x,
+              y: entry.y ?? autoPos!.y,
+            };
             const synthId = `new_ref_${syntheticIdx++}`;
             projectedById.set(synthId, {
               id: synthId,
@@ -2336,8 +2395,8 @@ export async function main(argv: string[]): Promise<void> {
             else unchangedSlots.push(info);
 
             const curPos =
-              entry.x !== undefined && entry.y !== undefined
-                ? { x: entry.x, y: entry.y }
+              entry.x !== undefined || entry.y !== undefined
+                ? { x: entry.x ?? existing.x, y: entry.y ?? existing.y }
                 : wasArchived
                   ? projectRestoredPos(
                       existing,
@@ -2347,7 +2406,7 @@ export async function main(argv: string[]): Promise<void> {
                       entry.group ?? existing.pairGroup ?? null,
                       "column"
                     )
-                  : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
+                  : { x: existing.x, y: existing.y };
             projectedById.set(existing.id, {
               id: existing.id,
               slotKey: existing.slotKey,
@@ -2361,7 +2420,7 @@ export async function main(argv: string[]): Promise<void> {
               height: refH,
             });
           }
-          continue;
+          return;
         }
 
         const primaryFile = path.resolve(baseDir, entry.afterFile || entry.file!);
@@ -2389,10 +2448,14 @@ export async function main(argv: string[]): Promise<void> {
             pairGroup: entry.group ?? null,
             dimensions: { width: fileInfo.width, height: fileInfo.height },
           });
-          const pos =
+          const autoPos =
             entry.x !== undefined && entry.y !== undefined
-              ? { x: entry.x, y: entry.y }
+              ? null
               : projectNextPos(targetSecId, entry.group ?? null, "column");
+          const pos = {
+            x: entry.x ?? autoPos!.x,
+            y: entry.y ?? autoPos!.y,
+          };
           const synthId = `new_img_${syntheticIdx++}`;
           projectedById.set(synthId, {
             id: synthId,
@@ -2455,8 +2518,8 @@ export async function main(argv: string[]): Promise<void> {
           }
 
           const curPos =
-            entry.x !== undefined && entry.y !== undefined
-              ? { x: entry.x, y: entry.y }
+            entry.x !== undefined || entry.y !== undefined
+              ? { x: entry.x ?? existing.x, y: entry.y ?? existing.y }
               : wasArchived
                 ? projectRestoredPos(
                     existing,
@@ -2466,7 +2529,7 @@ export async function main(argv: string[]): Promise<void> {
                     entry.group ?? existing.pairGroup ?? null,
                     "column"
                   )
-                : { x: entry.x ?? existing.x, y: entry.y ?? existing.y };
+                : { x: existing.x, y: existing.y };
           projectedById.set(existing.id, {
             id: existing.id,
             slotKey: existing.slotKey,
@@ -2480,6 +2543,32 @@ export async function main(argv: string[]): Promise<void> {
             height: projectedH,
           });
         }
+      };
+
+      // Pass 1 in preview: non-reference images
+      const previewManifestItems = manifest.items || [];
+      for (const entry of previewManifestItems) {
+        if (entry.refSlotKey || entry.refSection) continue;
+        projectEntry(entry);
+      }
+
+      // Pass 2 in preview: references in the exact same dependency-scheduled order as publish Pass 2
+      const previewAvailSlots = new Set<string>();
+      for (const p of projectedById.values()) {
+        if (p.slotKey) previewAvailSlots.add(p.slotKey);
+      }
+      const previewEdgeMap = new Map<string, string>();
+      const existingActiveById = new Map(existingActiveItems.map((it) => [it.id, it]));
+      for (const it of existingActiveItems) {
+        if (previewRetiringIds.has(it.id) && !previewDeferredArchiveIds.has(it.id)) continue;
+        if (it.kind === "reference" && it.slotKey) {
+          const tgtSlot =
+            it.refSlotKey || (it.refItemId ? existingActiveById.get(it.refItemId)?.slotKey ?? null : null);
+          if (tgtSlot) previewEdgeMap.set(it.slotKey, tgtSlot);
+        }
+      }
+      for (const refIdx of scheduleReferenceIndices(previewManifestItems, previewAvailSlots, previewEdgeMap)) {
+        projectEntry(previewManifestItems[refIdx]);
       }
 
       // Compute omitted active items (items currently active on page not present in manifest)
@@ -2944,6 +3033,8 @@ export async function main(argv: string[]): Promise<void> {
               revisionLabel: entry.revisionLabel || "After",
               commitSha: entry.commitSha ?? batchCommitSha,
               fitSection: !preserveSectionsOnWrite,
+              x: entry.x,
+              y: entry.y,
               width: entry.width,
               height: entry.height,
               actor,
@@ -2974,18 +3065,10 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Pass 2: shared destination references scheduled dynamically against the live reference graph
-      // so both new chains AND retargeting through unchanged intermediate references execute
-      // without ever forming a temporary cycle.
-      const refIndices: number[] = [];
-      for (let i = 0; i < manifestItems.length; i++) {
-        const entry = manifestItems[i];
-        if (!entry.refSlotKey && !entry.refSection) continue;
-        refIndices.push(i);
-      }
-
-      const orderedRefIndices: number[] = [];
-      if (refIndices.length > 0) {
+      // Pass 2: shared destination references scheduled using the exact same shared scheduler as preview
+      const hasAnyRefs = manifestItems.some((entry) => Boolean(entry.refSlotKey || entry.refSection));
+      let orderedRefIndices: number[] = [];
+      if (hasAnyRefs) {
         const preRefDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
         const preItemById = new Map(preRefDetail.items.map((it) => [it.id, it]));
         const availableSlots = new Set<string>();
@@ -2998,42 +3081,7 @@ export async function main(argv: string[]): Promise<void> {
             if (tgtSlot) currentEdge.set(it.slotKey, tgtSlot);
           }
         }
-        const reachesInCurrentGraph = (startSlot: string, targetSlot: string): boolean => {
-          const seen = new Set<string>();
-          let cur: string | undefined = startSlot;
-          while (cur && !seen.has(cur)) {
-            if (cur === targetSlot) return true;
-            seen.add(cur);
-            cur = currentEdge.get(cur);
-          }
-          return false;
-        };
-
-        const pending = [...refIndices];
-        while (pending.length > 0) {
-          let pickedPos = -1;
-          for (let p = 0; p < pending.length; p++) {
-            const idx = pending[p];
-            const entry = manifestItems[idx];
-            const tgt = entry.refSlotKey;
-            if (tgt && !availableSlots.has(tgt)) continue;
-            if (tgt && entry.slotKey && reachesInCurrentGraph(tgt, entry.slotKey)) continue;
-            pickedPos = p;
-            break;
-          }
-          if (pickedPos === -1) pickedPos = 0;
-          const [idx] = pending.splice(pickedPos, 1);
-          orderedRefIndices.push(idx);
-          const entry = manifestItems[idx];
-          if (entry.slotKey) {
-            availableSlots.add(entry.slotKey);
-            if (entry.refSlotKey) {
-              currentEdge.set(entry.slotKey, entry.refSlotKey);
-            } else {
-              currentEdge.delete(entry.slotKey);
-            }
-          }
-        }
+        orderedRefIndices = scheduleReferenceIndices(manifestItems, availableSlots, currentEdge);
       }
 
       for (const i of orderedRefIndices) {

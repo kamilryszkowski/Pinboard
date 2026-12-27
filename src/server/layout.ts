@@ -33,9 +33,12 @@ export function computeNextPlacement(
   itemWidth: number,
   _itemHeight: number,
   layout: LayoutMode = "column",
-  pairGroup: string | null = null
+  pairGroup: string | null = null,
+  excludeItemId?: string
 ): { x: number; y: number } {
-  const items = db.listItems(pageId).filter((i) => (i.sectionId ?? null) === (sectionId ?? null));
+  const items = db
+    .listItems(pageId)
+    .filter((i) => i.id !== excludeItemId && (i.sectionId ?? null) === (sectionId ?? null));
   const section = sectionId ? db.getSection(sectionId) : null;
 
   const originX = section ? section.x + SECTION_PAD_X : 80;
@@ -642,7 +645,8 @@ export function findCollisionFreePlacement(
       item.width,
       item.height,
       "column",
-      item.pairGroup
+      item.pairGroup,
+      item.id
     );
     return { x: next.x, y: next.y, repositioned: true };
   }
@@ -684,7 +688,8 @@ export function findCollisionFreePlacement(
     item.width,
     item.height,
     item.kind === "note" ? "row" : "column",
-    item.pairGroup
+    item.pairGroup,
+    item.id
   );
   if (!collidesOnCanvas(candidate.x, candidate.y)) {
     return { x: candidate.x, y: candidate.y, repositioned: true };

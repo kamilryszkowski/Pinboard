@@ -926,8 +926,8 @@ describe("Shared utilities & image metadata unit tests", () => {
       assert.ok(largeTruncRes.cropUnavailableReason?.includes("truncated"));
 
       // Large valid 4:2:0 JPEG exceeding built-in 32M coefficient budget (2000x11000 = 33M coeffs)
-      // with odd-width crop (301x320): prove pure-JS returns `unsupported` and ffmpeg `exact=1`
-      // produces exact 301x320 PNG instead of rounding to 300x320.
+      // with odd-width padded crop bounds (451x470 from 301x320 selection + 75px padding each side):
+      // prove pure-JS returns `unsupported` and ffmpeg `exact=1` produces exact odd-width PNG dimensions.
       const hasFfmpeg =
         spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
       if (hasFfmpeg) {

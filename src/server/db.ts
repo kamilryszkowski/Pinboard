@@ -413,9 +413,11 @@ export class PinboardDB {
           (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
           (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
          FROM projects p
-         WHERE p.id = ? OR p.slug = ?`
+         WHERE p.id = ? OR p.slug = ?
+         ORDER BY CASE WHEN p.id = ? THEN 0 ELSE 1 END
+         LIMIT 1`
       )
-      .get(idOrSlug, idOrSlug) as Record<string, unknown> | undefined;
+      .get(idOrSlug, idOrSlug, idOrSlug) as Record<string, unknown> | undefined;
     return row ? this.mapProject(row) : null;
   }
 
@@ -666,9 +668,12 @@ export class PinboardDB {
         throw new Error(`Parent page ${parentId} does not belong to project ${input.projectId}`);
       }
     }
-    const rawSlug = (input.slug || input.title).replace(/\//g, "-");
+    const rawInput = (input.slug || input.title).trim();
+    const rawSlug = rawInput.replace(/\//g, "-");
     const slug = slugify(rawSlug);
-    const existing = pages.find((p) => (p.parentId ?? null) === parentId && p.slug === slug);
+    const existing =
+      (parentId === null ? pages.find((p) => p.id === rawInput) : undefined) ||
+      pages.find((p) => (p.parentId ?? null) === parentId && p.slug === slug);
     if (existing) {
       if (input.description && input.description !== existing.description) {
         return this.updatePage(existing.id, {

@@ -1974,4 +1974,258 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     const secGuardAfter = runJson(["export", "--page", "r5-sec-del-guard", "--format", "json"]);
     assert.equal(secGuardAfter.sections.some((s) => s.id === protectedSecId), true);
   });
+
+  it("Round 6 review regressions: project/page ID collision parity, grouped pair restore after column swap, ref dependency preview order, single-axis positioning, before/after position updates", () => {
+    const boxesOverlap = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+
+    // 1. Critical: Project ID collision — newer project whose slug equals slugify(olderProject.id)
+    const p1Init = path.join(tmpRoot, "r6-p1-init.json");
+    fs.writeFileSync(
+      p1Init,
+      JSON.stringify({
+        project: "r6-alpha",
+        page: "board",
+        notes: [{ slotKey: "p1-card", title: "P1 Card", body: "Belongs to P1" }],
+      })
+    );
+    const p1Res = runJson(["batch", "--manifest", p1Init]);
+    const p1Id = p1Res.project.id;
+    const p1SlugifiedId = p1Id.replace(/_/g, "-");
+
+    // Create a newer project whose slug is the slugified ID of P1
+    const p2Init = path.join(tmpRoot, "r6-p2-init.json");
+    fs.writeFileSync(
+      p2Init,
+      JSON.stringify({
+        project: p1SlugifiedId,
+        page: "board",
+        notes: [{ slotKey: "p2-card", title: "P2 Card", body: "Belongs to P2" }],
+      })
+    );
+    const p2Res = runJson(["batch", "--manifest", p2Init]);
+    assert.notEqual(p2Res.project.id, p1Id);
+
+    // Target P1 by its exact ID: preview and publish must BOTH resolve to P1 and agree on archived slots
+    const p1TargetBatch = path.join(tmpRoot, "r6-p1-target.json");
+    fs.writeFileSync(
+      p1TargetBatch,
+      JSON.stringify({
+        project: p1Id,
+        page: "board",
+        archiveOmitted: true,
+        notes: [{ slotKey: "p1-next", title: "P1 Next", body: "Updated P1" }],
+      })
+    );
+    const p1Prev = runJson(["batch", "--manifest", p1TargetBatch, "--dry-run"]);
+    const p1Pub = runJson(["batch", "--manifest", p1TargetBatch]);
+    assert.equal(p1Prev.project.id, p1Id);
+    assert.equal(p1Pub.project.id, p1Id);
+    assert.deepEqual(
+      p1Prev.slots.toArchive.map((s) => s.slotKey),
+      p1Pub.archived.map((s) => s.slotKey)
+    );
+    assert.deepEqual(
+      p1Pub.archived.map((s) => s.slotKey),
+      ["p1-card"]
+    );
+    // P2 must be untouched
+    const p2After = runJson(["export", "--project", p2Res.project.id, "--page", "board", "--format", "json"]);
+    assert.equal(p2After.items.some((i) => i.slotKey === "p2-card"), true);
+
+    // 2. Critical: Page ID collision — sibling page whose slug equals slugify(originalPage.id)
+    const pg1Init = path.join(tmpRoot, "r6-pg1-init.json");
+    fs.writeFileSync(
+      pg1Init,
+      JSON.stringify({
+        page: "r6-pg-real",
+        notes: [{ slotKey: "pg1-card", title: "PG1 Card", body: "On real page" }],
+      })
+    );
+    const pg1Res = runJson(["batch", "--manifest", pg1Init]);
+    const pg1Id = pg1Res.page.id;
+    const pg1SlugifiedId = pg1Id.replace(/_/g, "-");
+
+    const pg2Init = path.join(tmpRoot, "r6-pg2-init.json");
+    fs.writeFileSync(
+      pg2Init,
+      JSON.stringify({
+        page: pg1SlugifiedId,
+        notes: [{ slotKey: "pg2-card", title: "PG2 Card", body: "On slug-colliding page" }],
+      })
+    );
+    runJson(["batch", "--manifest", pg2Init]);
+
+    const pg1TargetBatch = path.join(tmpRoot, "r6-pg1-target.json");
+    fs.writeFileSync(
+      pg1TargetBatch,
+      JSON.stringify({
+        page: pg1Id,
+        archiveOmitted: true,
+        notes: [{ slotKey: "pg1-next", title: "PG1 Next", body: "Updated PG1" }],
+      })
+    );
+    const pg1Prev = runJson(["batch", "--manifest", pg1TargetBatch, "--dry-run"]);
+    const pg1Pub = runJson(["batch", "--manifest", pg1TargetBatch]);
+    assert.equal(pg1Prev.page.id, pg1Id);
+    assert.equal(pg1Pub.page.id, pg1Id);
+    assert.deepEqual(
+      pg1Prev.slots.toArchive.map((s) => s.slotKey),
+      pg1Pub.archived.map((s) => s.slotKey)
+    );
+    assert.deepEqual(
+      pg1Pub.archived.map((s) => s.slotKey),
+      ["pg1-card"]
+    );
+    // PG2 must remain untouched
+    const pg2After = runJson(["export", "--page", pg1SlugifiedId, "--format", "json"]);
+    assert.equal(pg2After.items.some((i) => i.slotKey === "pg2-card"), true);
+
+    // 3. Major: Archive BOTH members of a pair, swap columns, then restore one member -> no self-sibling overlap
+    const imgSmallA = path.join(tmpRoot, "r6-pair-a.png");
+    const imgSmallB = path.join(tmpRoot, "r6-pair-b.png");
+    fs.writeFileSync(imgSmallA, makeSolidPng(400, 300, () => [20, 160, 120]));
+    fs.writeFileSync(imgSmallB, makeSolidPng(400, 300, () => [180, 90, 200]));
+    const grpSwapInit = path.join(tmpRoot, "r6-grp-swap-init.json");
+    fs.writeFileSync(
+      grpSwapInit,
+      JSON.stringify({
+        page: "r6-grp-swap",
+        columns: [["Pair Sec"], ["Neighbor Sec"]],
+        items: [
+          { file: imgSmallA, section: "Pair Sec", group: "duo", slotKey: "duo-1", title: "Duo 1" },
+          { file: imgSmallB, section: "Pair Sec", group: "duo", slotKey: "duo-2", title: "Duo 2" },
+        ],
+        notes: [{ slotKey: "nbr-1", section: "Neighbor Sec", title: "Neighbor", body: "In Neighbor Sec" }],
+      })
+    );
+    runJson(["batch", "--manifest", grpSwapInit]);
+    runJson(["item", "archive", "--page", "r6-grp-swap", "--slot", "duo-1"]);
+    runJson(["item", "archive", "--page", "r6-grp-swap", "--slot", "duo-2"]);
+    // Swap columns so Neighbor Sec is left (x=80) and Pair Sec is right
+    const grpSwapCols = path.join(tmpRoot, "r6-grp-swap-cols.json");
+    fs.writeFileSync(
+      grpSwapCols,
+      JSON.stringify({
+        page: "r6-grp-swap",
+        columns: [["Neighbor Sec"], ["Pair Sec"]],
+        notes: [{ slotKey: "nbr-1", section: "Neighbor Sec", title: "Neighbor", body: "In Neighbor Sec" }],
+      })
+    );
+    runJson(["batch", "--manifest", grpSwapCols]);
+    runJson(["item", "unarchive", "--page", "r6-grp-swap", "--slot", "duo-1"]);
+
+    const grpSwapExport = runJson(["export", "--page", "r6-grp-swap", "--format", "json"]);
+    const pairSec = grpSwapExport.sections.find((s) => s.title === "Pair Sec");
+    const nbrSec = grpSwapExport.sections.find((s) => s.title === "Neighbor Sec");
+    const duo1 = grpSwapExport.items.find((i) => i.slotKey === "duo-1");
+    assert.equal(
+      boxesOverlap(pairSec, nbrSec),
+      false,
+      `Pair Sec (${pairSec.x}..${pairSec.x + pairSec.width}) must not overlap Neighbor Sec (${nbrSec.x}..${nbrSec.x + nbrSec.width})`
+    );
+    assert.ok(duo1.x >= pairSec.x && duo1.x + duo1.width <= pairSec.x + pairSec.width);
+
+    // 4. Major: Reference dependency order in preview matches publish (A -> B -> img, A listed before manual B)
+    const refDepManifest = path.join(tmpRoot, "r6-ref-dep-order.json");
+    fs.writeFileSync(
+      refDepManifest,
+      JSON.stringify({
+        page: "r6-ref-dep-ovf",
+        autoLayout: false,
+        sections: [{ title: "ChainSec" }],
+        items: [
+          { refSlotKey: "ref-b", section: "ChainSec", slotKey: "ref-a", title: "Ref A" },
+          { refSlotKey: "base-img", section: "ChainSec", slotKey: "ref-b", title: "Ref B", x: 128, y: 400 },
+          { file: imgSmallA, section: "ChainSec", slotKey: "base-img", title: "Base Img", x: 560, y: 168, width: 200, height: 150 },
+        ],
+      })
+    );
+    const refDepPrev = runJson(["batch", "--manifest", refDepManifest, "--dry-run"]);
+    const refDepPub = runJson(["batch", "--manifest", refDepManifest]);
+    assert.ok(refDepPrev.sectionOverflows?.length > 0, "Preview must schedule B before A and predict overflow");
+    assert.ok(refDepPub.sectionOverflows?.length > 0, "Publish must report overflow");
+    assert.equal(
+      refDepPrev.sectionOverflows[0].requiredBounds.height,
+      refDepPub.sectionOverflows[0].requiredBounds.height
+    );
+
+    // 5. Major: Single-axis positioning (x: 1200 without y) produces matching overflow in preview & publish
+    const singleAxisManifest = path.join(tmpRoot, "r6-single-axis.json");
+    fs.writeFileSync(
+      singleAxisManifest,
+      JSON.stringify({
+        page: "r6-single-axis",
+        autoLayout: false,
+        sections: [{ title: "AxisSec" }],
+        items: [{ file: imgSmallA, section: "AxisSec", slotKey: "x-only", title: "X Only", x: 1200, width: 200, height: 200 }],
+      })
+    );
+    const saPrev = runJson(["batch", "--manifest", singleAxisManifest, "--dry-run"]);
+    const saPub = runJson(["batch", "--manifest", singleAxisManifest]);
+    assert.ok(saPrev.sectionOverflows?.length > 0, "Preview must honor single-axis x: 1200");
+    assert.ok(saPub.sectionOverflows?.length > 0, "Publish must report overflow for x: 1200");
+    assert.equal(
+      saPrev.sectionOverflows[0].requiredBounds.width,
+      saPub.sectionOverflows[0].requiredBounds.width
+    );
+
+    // 6. Major: Existing before/after slot honors position update (x: 128 -> x: 1200) in BOTH preview & publish
+    const baInit = path.join(tmpRoot, "r6-ba-pos-init.json");
+    fs.writeFileSync(
+      baInit,
+      JSON.stringify({
+        page: "r6-ba-pos",
+        autoLayout: false,
+        sections: [{ title: "BASec" }],
+        items: [
+          {
+            beforeFile: imgSmallA,
+            afterFile: imgSmallB,
+            section: "BASec",
+            slotKey: "ba-slot",
+            title: "Before/After",
+            x: 128,
+            y: 168,
+            width: 200,
+            height: 150,
+          },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", baInit]);
+
+    const baMove = path.join(tmpRoot, "r6-ba-pos-move.json");
+    fs.writeFileSync(
+      baMove,
+      JSON.stringify({
+        page: "r6-ba-pos",
+        autoLayout: false,
+        items: [
+          {
+            beforeFile: imgSmallA,
+            afterFile: imgSmallB,
+            section: "BASec",
+            slotKey: "ba-slot",
+            title: "Before/After",
+            x: 1200,
+            y: 168,
+            width: 200,
+            height: 150,
+          },
+        ],
+      })
+    );
+    const baMovePrev = runJson(["batch", "--manifest", baMove, "--dry-run"]);
+    const baMovePub = runJson(["batch", "--manifest", baMove]);
+    assert.equal(baMovePrev.summary.revised, 1);
+    assert.ok(baMovePrev.sectionOverflows?.length > 0);
+    assert.ok(baMovePub.sectionOverflows?.length > 0);
+    assert.equal(
+      baMovePrev.sectionOverflows[0].requiredBounds.width,
+      baMovePub.sectionOverflows[0].requiredBounds.width
+    );
+    const baAfterExport = runJson(["export", "--page", "r6-ba-pos", "--format", "json"]);
+    assert.equal(baAfterExport.items.find((i) => i.slotKey === "ba-slot").x, 1200);
+  });
 });
