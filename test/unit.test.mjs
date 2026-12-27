@@ -1207,6 +1207,70 @@ describe("Shared utilities & image metadata unit tests", () => {
     );
   });
 
+  it("computeDisplayLayout prevents compare-mode overlap across adjacent columns ([[A, B], [C]])", () => {
+    const sections = [
+      { id: "sec_a", pageId: "p1", slug: "a", title: "A", x: 80, y: 80, width: 500, height: 360, color: null, createdAt: "", updatedAt: "" },
+      { id: "sec_b", pageId: "p1", slug: "b", title: "B", x: 80, y: 520, width: 500, height: 420, color: null, createdAt: "", updatedAt: "" },
+      { id: "sec_c", pageId: "p1", slug: "c", title: "C", x: 700, y: 80, width: 500, height: 960, color: null, createdAt: "", updatedAt: "" },
+    ];
+    const items = [
+      {
+        id: "it_a",
+        pageId: "p1",
+        sectionId: "sec_a",
+        kind: "note",
+        title: "Note A",
+        x: 128,
+        y: 168,
+        width: 360,
+        height: 220,
+        revisions: [],
+      },
+      {
+        id: "it_b",
+        pageId: "p1",
+        sectionId: "sec_b",
+        kind: "image",
+        title: "Revised B",
+        x: 128,
+        y: 608,
+        width: 400,
+        height: 260,
+        currentRevisionId: "r2",
+        revisions: [
+          { id: "r1", version: 1, naturalWidth: 800, naturalHeight: 520, label: "v1" },
+          { id: "r2", version: 2, naturalWidth: 800, naturalHeight: 520, label: "v2" },
+        ],
+      },
+      {
+        id: "it_c",
+        pageId: "p1",
+        sectionId: "sec_c",
+        kind: "note",
+        title: "Tall C",
+        x: 748,
+        y: 168,
+        width: 360,
+        height: 800,
+        revisions: [],
+      },
+    ];
+    const layout = computeDisplayLayout(items, sections, (it) =>
+      resolveItemRevisions(it, true, {}, {})
+    );
+    const geomB = layout.sections.get("sec_b");
+    const geomC = layout.sections.get("sec_c");
+    const itemC = layout.items.get("it_c");
+    assert.ok(geomB && geomC && itemC);
+    assert.ok(geomB.width > 500, `Expected B to expand in compare mode, got width=${geomB.width}`);
+    assert.ok(
+      geomC.x >= geomB.x + geomB.width + 48,
+      `Expected C (${geomC.x}) to shift right of expanded B (${geomB.x + geomB.width})`
+    );
+    // Child item inside C must shift by the exact same deltaX as C
+    assert.equal(itemC.x - 748, geomC.x - 700);
+  });
+
   it("formatVideoTime and formatVideoTimestampPrefix format minutes and seconds cleanly", () => {
     assert.equal(formatVideoTime(0), "0:00");
     assert.equal(formatVideoTime(7.9), "0:07");

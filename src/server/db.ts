@@ -1684,8 +1684,18 @@ export class PinboardDB {
       if (selfItemId && target.id === selfItemId) {
         throw new Error("Reference item cannot reference itself");
       }
+      if (resolvedItemId && resolvedItemId !== target.id) {
+        throw new Error(
+          `Conflicting refItemId "${resolvedItemId}" and refSlotKey "${resolvedSlotKey}"`
+        );
+      }
       resolvedItemId = target.id;
-      if (!resolvedSectionId && target.sectionId) {
+      if (resolvedSectionId) {
+        const sec = this.getSection(resolvedSectionId);
+        if (!sec || sec.pageId !== pageId) {
+          throw new Error(`Referenced section ${resolvedSectionId} does not belong to page ${pageId}`);
+        }
+      } else if (target.sectionId) {
         resolvedSectionId = target.sectionId;
       }
     } else if (resolvedItemId) {
@@ -1700,7 +1710,12 @@ export class PinboardDB {
         throw new Error(`Referenced item "${target.title}" is archived and cannot be targeted`);
       }
       resolvedSlotKey = target.slotKey;
-      if (!resolvedSectionId && target.sectionId) {
+      if (resolvedSectionId) {
+        const sec = this.getSection(resolvedSectionId);
+        if (!sec || sec.pageId !== pageId) {
+          throw new Error(`Referenced section ${resolvedSectionId} does not belong to page ${pageId}`);
+        }
+      } else if (target.sectionId) {
         resolvedSectionId = target.sectionId;
       }
     } else if (resolvedSectionId) {
@@ -1935,11 +1950,25 @@ export class PinboardDB {
       if (existing.kind !== "reference") {
         throw new Error(`Cannot set reference target on item of kind "${existing.kind}"`);
       }
+      // Clear incompatible retained target fields when retargeting via PATCH
+      const hasNewRefSlot = typeof patch.refSlotKey === "string" && patch.refSlotKey.trim().length > 0;
+      const hasNewRefItem = typeof patch.refItemId === "string" && patch.refItemId.trim().length > 0;
+      const hasNewRefSec = typeof patch.refSectionId === "string" && patch.refSectionId.trim().length > 0;
+      if (hasNewRefSlot && patch.refItemId === undefined) {
+        refItemId = null;
+        if (patch.refSectionId === undefined) refSectionId = null;
+      } else if (hasNewRefItem && patch.refSlotKey === undefined) {
+        refSlotKey = null;
+        if (patch.refSectionId === undefined) refSectionId = null;
+      } else if (hasNewRefSec && patch.refItemId === undefined && patch.refSlotKey === undefined) {
+        refItemId = null;
+        refSlotKey = null;
+      }
       const validatedRef = this.assertValidReferenceTarget(
         existing.pageId,
         existing.id,
         existing.slotKey,
-        patch.refSlotKey !== undefined && patch.refItemId === undefined ? null : refItemId,
+        refItemId,
         refSlotKey,
         refSectionId
       );

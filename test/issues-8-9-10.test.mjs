@@ -3623,4 +3623,110 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(replayPub.items[0].height, 185);
     assert.equal(replayPub.sectionOverflows, undefined);
   });
+
+  it("Round 16 review regressions: synthetic section IDs rejected before archiving, PATCH reference retargeting clears old fields", async () => {
+    // 1. High: Synthetic section ID `new_sec_0` must NOT bypass preflight in `refSection`
+    const r16Init = path.join(tmpRoot, "r16-synth-init.json");
+    fs.writeFileSync(
+      r16Init,
+      JSON.stringify({
+        page: "r16-synth-sec",
+        notes: [{ slotKey: "stay-active", title: "Stay Active", body: "Must remain active" }],
+      })
+    );
+    runJson(["batch", "--manifest", r16Init]);
+
+    const r16SynthBad = path.join(tmpRoot, "r16-synth-bad.json");
+    fs.writeFileSync(
+      r16SynthBad,
+      JSON.stringify({
+        page: "r16-synth-sec",
+        sections: [{ title: "Fresh Section" }],
+        archiveSlots: ["stay-active"],
+        items: [{ refSection: "new_sec_0", slotKey: "synth-ptr", title: "Synth Ptr" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r16SynthBad, "--dry-run", "--json"]),
+      /unknown refSection/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r16SynthBad, "--json"]),
+      /unknown refSection/i
+    );
+    const r16After = runJson(["export", "--page", "r16-synth-sec", "--format", "json"]);
+    assert.equal(
+      r16After.items.some((i) => i.slotKey === "stay-active"),
+      true,
+      "stay-active must not be archived when preflight rejects synthetic new_sec_0"
+    );
+
+    // 2. Medium: PATCH /api/items/:id retargeting `refItemId` or `refSectionId` must clear incompatible old fields
+    const r16PatchInit = path.join(tmpRoot, "r16-patch-ref.json");
+    fs.writeFileSync(
+      r16PatchInit,
+      JSON.stringify({
+        page: "r16-patch-ref",
+        sections: [{ title: "Alpha" }, { title: "Beta" }],
+        notes: [
+          { slotKey: "n-alpha", section: "Alpha", title: "Note Alpha", body: "A" },
+          { slotKey: "n-beta", section: "Beta", title: "Note Beta", body: "B" },
+        ],
+        items: [{ refSlotKey: "n-alpha", section: "Alpha", slotKey: "ref-ptr", title: "Ptr" }],
+      })
+    );
+    runJson(["batch", "--manifest", r16PatchInit]);
+    const r16Exp = runJson(["export", "--page", "r16-patch-ref", "--format", "json"]);
+    const refItem = r16Exp.items.find((i) => i.slotKey === "ref-ptr");
+    const betaItem = r16Exp.items.find((i) => i.slotKey === "n-beta");
+    const betaSec = r16Exp.sections.find((s) => s.title === "Beta");
+    const alphaSec = r16Exp.sections.find((s) => s.title === "Alpha");
+
+    const http = await import("node:http");
+    const patchItem = (itemId, body) =>
+      new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const req = http.request(
+          `${baseUrl}/api/items/${encodeURIComponent(itemId)}`,
+          {
+            method: "PATCH",
+            agent: false,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(payload),
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c) => {
+              data += c;
+            });
+            res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+          }
+        );
+        req.on("error", reject);
+        req.end(payload);
+      });
+
+    // Retarget by refItemId only -> must update refItemId, refSlotKey, and refSectionId to n-beta / Beta
+    const byItemRes = await patchItem(refItem.id, { refItemId: betaItem.id });
+    assert.equal(byItemRes.status, 200);
+    assert.equal(byItemRes.body.item.refItemId, betaItem.id);
+    assert.equal(byItemRes.body.item.refSlotKey, "n-beta");
+    assert.equal(byItemRes.body.item.refSectionId, betaSec.id);
+
+    // Retarget by refSectionId only -> must clear refItemId and refSlotKey, and target Alpha section
+    const bySecRes = await patchItem(refItem.id, { refSectionId: alphaSec.id });
+    assert.equal(bySecRes.status, 200);
+    assert.equal(bySecRes.body.item.refItemId, null);
+    assert.equal(bySecRes.body.item.refSlotKey, null);
+    assert.equal(bySecRes.body.item.refSectionId, alphaSec.id);
+
+    // Conflicting refItemId + refSlotKey must be rejected with HTTP 400
+    const conflictRes = await patchItem(refItem.id, {
+      refItemId: betaItem.id,
+      refSlotKey: "n-alpha",
+    });
+    assert.equal(conflictRes.status, 400);
+  });
 });

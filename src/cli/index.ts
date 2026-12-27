@@ -2025,13 +2025,14 @@ export async function main(argv: string[]): Promise<void> {
         width: s.width,
         height: s.height,
       }));
+      const persistedSectionIds = new Set((existingDetail?.sections || []).map((s) => s.id));
       const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
       const findProjectedSectionByName = (title: string) => {
         const trimmed = title.trim();
         const lower = trimmed.toLowerCase();
         const sSlug = slugify(trimmed);
         return (
-          projectedSections.find((s) => s.id === trimmed) ||
+          projectedSections.find((s) => persistedSectionIds.has(s.id) && s.id === trimmed) ||
           projectedSections.find((s) => s.slug === sSlug) ||
           projectedSections.find((s) => s.title.trim().toLowerCase() === lower) ||
           projectedSections.find((s) => slugify(s.title) === sSlug)
