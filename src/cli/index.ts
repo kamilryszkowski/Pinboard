@@ -36,6 +36,11 @@ import {
 } from "./git-context.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MAX_UPLOAD_BODY_BYTES = 80 * 1024 * 1024; // Must match MAX_BODY_BYTES in src/server/http.ts
+
+function estimateEncodedUploadBytes(rawByteSize: number, envelopeBytes = 2048): number {
+  return Math.ceil(rawByteSize / 3) * 4 + envelopeBytes;
+}
 
 function validateImageFilesUpFront(filePaths: string[]): void {
   const errors: string[] = [];
@@ -46,6 +51,14 @@ function validateImageFilesUpFront(filePaths: string[]): void {
       continue;
     }
     try {
+      const stat = fs.statSync(abs);
+      const encodedBytes = estimateEncodedUploadBytes(stat.size);
+      if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+        errors.push(
+          `File "${path.basename(abs)}" encoded upload payload (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+        );
+        continue;
+      }
       const buf = fs.readFileSync(abs);
       parseImageMetadata(buf, path.basename(abs));
     } catch (err) {
@@ -822,6 +835,7 @@ interface LocalFileInfo {
   width: number;
   height: number;
   mimeType: string;
+  byteSize: number;
 }
 
 interface ValidatedBatch {
@@ -1140,6 +1154,13 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         continue;
       }
       try {
+        const stat = fs.statSync(abs);
+        if (Math.ceil(stat.size / 3) * 4 >= MAX_UPLOAD_BODY_BYTES) {
+          fileErrors.push(
+            `File "${path.basename(abs)}" encoded upload payload (~${((Math.ceil(stat.size / 3) * 4) / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+          );
+          continue;
+        }
         const buf = fs.readFileSync(abs);
         const meta = parseImageMetadata(buf, path.basename(abs));
         const contentHash = crypto.createHash("sha256").update(buf).digest("hex");
@@ -1149,9 +1170,54 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
           width: meta.width,
           height: meta.height,
           mimeType: meta.mimeType,
+          byteSize: buf.length,
         });
       } catch (err) {
         fileErrors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
+      }
+    }
+    // Check full JSON request size (base64 + item metadata envelope) against the 80 MiB server limit
+    for (const entry of manifest.items || []) {
+      if (entry.refSlotKey || entry.refSection) continue;
+      const entryFiles = [entry.file, entry.beforeFile, entry.afterFile].filter(
+        (f): f is string => typeof f === "string" && f.length > 0
+      );
+      for (const rel of entryFiles) {
+        const abs = path.resolve(baseDir, rel);
+        const info = fileInfoByPath.get(abs);
+        if (!info) continue;
+        const envelopeBytes =
+          Buffer.byteLength(
+            JSON.stringify({
+              dataBase64: "",
+              filename: path.basename(abs),
+              title: entry.title ?? "",
+              caption: entry.caption ?? null,
+              sourcePath: entry.sourcePath ?? null,
+              badge: entry.badge ?? null,
+              pairGroup: entry.group ?? null,
+              slotKey: entry.slotKey ?? null,
+              replaceItemId: "item_000000000000",
+              sectionTitle: entry.section ?? null,
+              layout: "column",
+              revisionLabel: entry.revisionLabel || "After",
+              commitSha: entry.commitSha || entry.beforeCommitSha || "0".repeat(40),
+              seedIfEmpty: true,
+              fitSection: true,
+              x: entry.x ?? 0,
+              y: entry.y ?? 0,
+              width: entry.width ?? 0,
+              height: entry.height ?? 0,
+              actor: "AI",
+              actorType: "ai",
+            })
+          ) + 256;
+        const encodedBytes = estimateEncodedUploadBytes(info.byteSize, envelopeBytes);
+        if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+          fileErrors.push(
+            `Upload "${path.basename(abs)}" for item "${entry.title || entry.slotKey || path.basename(abs)}" exceeds the server's 80 MiB JSON upload limit (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB encoded).`
+          );
+        }
       }
     }
     if (fileErrors.length > 0) {
@@ -1888,6 +1954,8 @@ export async function main(argv: string[]): Promise<void> {
           actor,
           actorType,
         });
+        const afterMeta = parseImageMetadata(fs.readFileSync(path.resolve(afterFile)), path.basename(afterFile));
+        const afterDisplay = computeDisplaySize(afterMeta.width, afterMeta.height);
         const resAfter = await uploadSingleFile(config, page!.id, afterFile, {
           title: baseTitle,
           caption: getStr(flags, "caption"),
@@ -1900,6 +1968,7 @@ export async function main(argv: string[]): Promise<void> {
           layout,
           revisionLabel: getStr(flags, "revision-label") || "After",
           commitSha,
+          ...(resBefore.created ? { width: afterDisplay.width, height: afterDisplay.height } : {}),
           actor,
           actorType,
         });
@@ -2666,10 +2735,23 @@ export async function main(argv: string[]): Promise<void> {
               entry.section !== undefined && targetSecId !== (existing.sectionId ?? null);
             const nextRefSlotKey = entry.refSlotKey ?? null;
             const targetSlotChanged = nextRefSlotKey !== (existing.refSlotKey ?? null);
-            const nextRefSectionId = entry.refSection ? resolveSectionIdByTitle(entry.refSection) : null;
-            const targetSecChanged =
-              (!nextRefSlotKey && nextRefSectionId !== (existing.refSectionId ?? null)) ||
-              (entry.refSection !== undefined && nextRefSectionId !== (existing.refSectionId ?? null));
+            let expectedRefSectionId: string | null = null;
+            if (entry.refSection) {
+              expectedRefSectionId = resolveSectionIdByTitle(entry.refSection);
+            } else if (nextRefSlotKey) {
+              let projectedTargetSecId: string | null | undefined;
+              for (const p of projectedById.values()) {
+                if (p.slotKey === nextRefSlotKey) {
+                  projectedTargetSecId = p.sectionId;
+                  break;
+                }
+              }
+              expectedRefSectionId =
+                projectedTargetSecId !== undefined
+                  ? projectedTargetSecId
+                  : (existingBySlot.get(nextRefSlotKey)?.sectionId ?? null);
+            }
+            const targetSecChanged = expectedRefSectionId !== (existing.refSectionId ?? null);
             const geomChanged =
               (entry.x !== undefined && entry.x !== existing.x) ||
               (entry.y !== undefined && entry.y !== existing.y) ||
@@ -3071,24 +3153,27 @@ export async function main(argv: string[]): Promise<void> {
       const batchCommitSha = getStr(mergedFlags, "commit") || manifest.commitSha || autoCommitSha;
       const preserveSectionsOnWrite = manifest.autoLayout === false;
 
-      // Build columnIndex/columnOrder lookup for sections
+      // Build columnIndex/columnOrder lookup keyed by resolved canonical section identity
+      // (matching findProjectedSectionByName so existing section IDs and hyphenated new names never collide)
+      const canonicalSectionKey = (name: string): string =>
+        findProjectedSectionByName(name)?.id ?? `slug:${slugify(name)}`;
       const sectionColMeta = new Map<string, { columnIndex: number; columnOrder: number }>();
       if (normalizedColumns) {
         normalizedColumns.forEach((colNames, colIdx) => {
           colNames.forEach((name, ordIdx) => {
-            sectionColMeta.set(slugify(name), { columnIndex: colIdx, columnOrder: ordIdx });
+            sectionColMeta.set(canonicalSectionKey(name), { columnIndex: colIdx, columnOrder: ordIdx });
           });
         });
       }
 
       // 1. Sections (manifest.sections + manifest.columns + any section named on items/notes)
       // Ensuring all sections up front guarantees refSection targets exist before Pass 1 & Pass 2!
-      const ensuredSectionSlugs = new Set<string>();
+      const ensuredSectionKeys = new Set<string>();
       for (let secIdx = 0; secIdx < (manifest.sections || []).length; secIdx++) {
         const sec = manifest.sections![secIdx];
-        const sSlug = slugify(sec.title);
-        ensuredSectionSlugs.add(sSlug);
-        const colMeta = sectionColMeta.get(sSlug);
+        const secKey = canonicalSectionKey(sec.title);
+        ensuredSectionKeys.add(secKey);
+        const colMeta = sectionColMeta.get(secKey);
         const explicitColumnIndex = sec.column !== undefined ? sec.column : colMeta?.columnIndex;
         const explicitColumnOrder =
           sec.columnOrder !== undefined ? sec.columnOrder : colMeta?.columnOrder;
@@ -3116,10 +3201,10 @@ export async function main(argv: string[]): Promise<void> {
         if (it.section) extraSectionTitles.push(it.section);
       }
       for (const name of extraSectionTitles) {
-        const sSlug = slugify(name);
-        if (ensuredSectionSlugs.has(sSlug)) continue;
-        ensuredSectionSlugs.add(sSlug);
-        const colMeta = sectionColMeta.get(sSlug);
+        const secKey = canonicalSectionKey(name);
+        if (ensuredSectionKeys.has(secKey)) continue;
+        ensuredSectionKeys.add(secKey);
+        const colMeta = sectionColMeta.get(secKey);
         await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
           method: "POST",
           body: JSON.stringify({
@@ -3339,10 +3424,15 @@ export async function main(argv: string[]): Promise<void> {
               actorType,
             }
           );
+          const afterAbs = path.resolve(baseDir, entry.afterFile);
+          const afterInfo = fileInfoByPath.get(afterAbs)!;
+          const afterDefaultDisplay = computeDisplaySize(afterInfo.width, afterInfo.height);
+          const useAfterDefaultSize =
+            bRes.created && entry.width === undefined && entry.height === undefined;
           const aRes = await uploadSingleFile(
             config,
             page!.id,
-            path.resolve(baseDir, entry.afterFile),
+            afterAbs,
             {
               title: entry.title,
               caption: entry.caption,
@@ -3357,8 +3447,8 @@ export async function main(argv: string[]): Promise<void> {
               fitSection: !preserveSectionsOnWrite,
               x: entry.x,
               y: entry.y,
-              width: entry.width,
-              height: entry.height,
+              width: useAfterDefaultSize ? afterDefaultDisplay.width : entry.width,
+              height: useAfterDefaultSize ? afterDefaultDisplay.height : entry.height,
               actor,
               actorType,
             }

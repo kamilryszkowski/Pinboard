@@ -1396,6 +1396,7 @@ function tryExternalRasterCrop(
         "explode",
         "-xerror",
         "-y",
+        "-noautorotate",
         "-i",
         sourcePath,
         "-vf",
@@ -1447,6 +1448,31 @@ function recordFailureCache(key: string, reason: string): void {
     if (oldest !== undefined) FAILED_CROP_CACHE.delete(oldest);
   }
   FAILED_CROP_CACHE.set(key, reason);
+}
+
+export function resolveEffectiveImageDimensions(
+  assetsDir: string,
+  assetFilename: string,
+  mimeType: string,
+  fallbackWidth: number,
+  fallbackHeight: number
+): { width: number; height: number } {
+  const mime = (mimeType || "").split(";")[0].trim().toLowerCase();
+  if (mime === "image/jpeg") {
+    const sourcePath = path.join(assetsDir, path.basename(assetFilename));
+    try {
+      if (fs.statSync(sourcePath).isFile()) {
+        const buf = fs.readFileSync(sourcePath);
+        const oriented = parseJpegOrientedHeader(buf);
+        if (oriented) {
+          return { width: oriented.width, height: oriented.height };
+        }
+      }
+    } catch {
+      // Fall back to stored dimensions if asset is unavailable on disk
+    }
+  }
+  return { width: fallbackWidth, height: fallbackHeight };
 }
 
 export interface CommentCropOptions {

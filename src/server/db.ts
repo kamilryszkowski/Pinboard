@@ -22,7 +22,12 @@ import type {
 } from "../shared/types.js";
 import { computeDisplaySize, slugify } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
-import { type CommentCropResult, type DecodeJpegFrameResult, resolveCommentCrop } from "./image-crop.js";
+import {
+  type CommentCropResult,
+  type DecodeJpegFrameResult,
+  resolveCommentCrop,
+  resolveEffectiveImageDimensions,
+} from "./image-crop.js";
 
 export { computeDisplaySize, slugify };
 
@@ -1363,6 +1368,13 @@ export class PinboardDB {
               ts,
               existing.id
             );
+          this.syncReferrersOnSectionMove(
+            page.id,
+            existing.id,
+            existing.sectionId ?? null,
+            nextSectionId ?? null,
+            ts
+          );
           if (wasArchived) {
             this.recordHistory({
               projectId: page.projectId,
@@ -1457,6 +1469,14 @@ export class PinboardDB {
           ts,
           existing.id
         );
+
+      this.syncReferrersOnSectionMove(
+        page.id,
+        existing.id,
+        existing.sectionId ?? null,
+        nextSectionId ?? null,
+        ts
+      );
 
       this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
       this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
@@ -1656,6 +1676,35 @@ export class PinboardDB {
     });
 
     return this.getItem(id)!;
+  }
+
+  private syncReferrersOnSectionMove(
+    pageId: string,
+    itemId: string,
+    prevSectionId: string | null,
+    nextSectionId: string | null,
+    ts: string
+  ): void {
+    if (prevSectionId === nextSectionId) return;
+    if (prevSectionId) {
+      this.db
+        .prepare(
+          `UPDATE items
+           SET ref_section_id = ?, updated_at = ?
+           WHERE page_id = ? AND kind = 'reference' AND ref_item_id = ?
+             AND (ref_section_id IS NULL OR ref_section_id = ?)`
+        )
+        .run(nextSectionId, ts, pageId, itemId, prevSectionId);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE items
+           SET ref_section_id = ?, updated_at = ?
+           WHERE page_id = ? AND kind = 'reference' AND ref_item_id = ?
+             AND ref_section_id IS NULL`
+        )
+        .run(nextSectionId, ts, pageId, itemId);
+    }
   }
 
   private assertValidReferenceTarget(
@@ -2069,6 +2118,14 @@ export class PinboardDB {
         existing.id
       );
 
+    this.syncReferrersOnSectionMove(
+      existing.pageId,
+      existing.id,
+      existing.sectionId ?? null,
+      sectionId ?? null,
+      ts
+    );
+
     if (!patch.silentHistory) {
       const movedOnly =
         !archiveAction &&
@@ -2239,6 +2296,22 @@ export class PinboardDB {
 
     // Pre-resolve crop jobs grouped by revision assetFilename so at most ONE decoded JPEG frame
     // is retained in memory at any moment (bounded aggregate memory even on huge boards).
+    const effectiveDimsByAsset = new Map<string, { width: number; height: number }>();
+    const getEffectiveRevDims = (rev: ItemRevision) => {
+      let cached = effectiveDimsByAsset.get(rev.assetFilename);
+      if (!cached) {
+        cached = resolveEffectiveImageDimensions(
+          this.config.assetsDir,
+          rev.assetFilename,
+          rev.mimeType,
+          rev.naturalWidth,
+          rev.naturalHeight
+        );
+        effectiveDimsByAsset.set(rev.assetFilename, cached);
+      }
+      return cached;
+    };
+
     const cropByRowIdx = new Map<number, CommentCropResult>();
     if (opts?.includeCrops) {
       const groupedByAsset = new Map<
@@ -2276,6 +2349,7 @@ export class PinboardDB {
       for (const jobs of groupedByAsset.values()) {
         const singleAssetCache = new Map<string, DecodeJpegFrameResult>();
         for (const job of jobs) {
+          const eff = getEffectiveRevDims(job.rev);
           cropByRowIdx.set(
             job.idx,
             resolveCommentCrop({
@@ -2283,8 +2357,8 @@ export class PinboardDB {
               cropsDir: this.config.cropsDir,
               assetFilename: job.rev.assetFilename,
               mimeType: job.rev.mimeType,
-              naturalWidth: job.rev.naturalWidth,
-              naturalHeight: job.rev.naturalHeight,
+              naturalWidth: eff.width,
+              naturalHeight: eff.height,
               x: job.x,
               y: job.y,
               width: job.width,
@@ -2312,10 +2386,11 @@ export class PinboardDB {
       const y = Number(r.y);
       const width = r.width != null ? Number(r.width) : null;
       const height = r.height != null ? Number(r.height) : null;
-      const pixelX = rev ? Math.round((x / 100) * rev.naturalWidth) : null;
-      const pixelY = rev ? Math.round((y / 100) * rev.naturalHeight) : null;
-      const pixelWidth = rev && width != null ? Math.max(1, Math.round((width / 100) * rev.naturalWidth)) : null;
-      const pixelHeight = rev && height != null ? Math.max(1, Math.round((height / 100) * rev.naturalHeight)) : null;
+      const effDims = rev ? getEffectiveRevDims(rev) : null;
+      const pixelX = effDims ? Math.round((x / 100) * effDims.width) : null;
+      const pixelY = effDims ? Math.round((y / 100) * effDims.height) : null;
+      const pixelWidth = effDims && width != null ? Math.max(1, Math.round((width / 100) * effDims.width)) : null;
+      const pixelHeight = effDims && height != null ? Math.max(1, Math.round((height / 100) * effDims.height)) : null;
 
       const crop = opts?.includeCrops ? (cropByRowIdx.get(idx) ?? null) : null;
 

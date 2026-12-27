@@ -3908,4 +3908,237 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(secWithNullSlot.body.item.refSlotKey, null);
     assert.equal(secWithNullSlot.body.item.refSectionId, r17AlphaSec.id);
   });
+
+  it("Round 18 review regressions: canonical section dedup, 80 MiB upload preflight, before/after sizing, legacy EXIF pixel coords, reference section move sync", async () => {
+    const http = await import("node:http");
+    const { DatabaseSync } = await import("node:sqlite");
+    const reqJson = (method, urlPath, body) =>
+      new Promise((resolve, reject) => {
+        const payload = body === undefined ? null : JSON.stringify(body);
+        const req = http.request(
+          `${baseUrl}${urlPath}`,
+          {
+            method,
+            agent: false,
+            headers: payload
+              ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }
+              : {},
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c) => {
+              data += c;
+            });
+            res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+          }
+        );
+        req.on("error", reject);
+        if (payload) req.end(payload);
+        else req.end();
+      });
+
+    // 1. High: Existing section ID in `columns` + its hyphenated form as a later item's `section`
+    //    + an earlier `refSection` pointing to that hyphenated name must succeed in BOTH preview and publish
+    const r18SecInit = path.join(tmpRoot, "r18-sec-init.json");
+    fs.writeFileSync(
+      r18SecInit,
+      JSON.stringify({
+        page: "r18-sec-dedup",
+        sections: [{ title: "Checkout" }],
+        notes: [{ slotKey: "retire-me", section: "Checkout", title: "Retire Me", body: "Old" }],
+      })
+    );
+    runJson(["batch", "--manifest", r18SecInit]);
+    const r18SecExp = runJson(["export", "--page", "r18-sec-dedup", "--format", "json"]);
+    const checkoutSecId = r18SecExp.sections.find((s) => s.title === "Checkout").id;
+    const hyphenatedName = checkoutSecId.replace(/_/g, "-");
+
+    const r18SecBatch = path.join(tmpRoot, "r18-sec-batch.json");
+    fs.writeFileSync(
+      r18SecBatch,
+      JSON.stringify({
+        page: "r18-sec-dedup",
+        columns: [[checkoutSecId]],
+        archiveSlots: ["retire-me"],
+        notes: [{ slotKey: "target-in-hyphen", section: hyphenatedName, title: "Hyphen Note", body: "New sec" }],
+        items: [{ refSection: hyphenatedName, slotKey: "ref-to-hyphen", title: "Ref To Hyphen" }],
+      })
+    );
+    const r18SecPrev = runJson(["batch", "--manifest", r18SecBatch, "--dry-run"]);
+    assert.equal(r18SecPrev.summary.new, 2);
+    const r18SecPub = runJson(["batch", "--manifest", r18SecBatch]);
+    const r18SecAfter = runJson(["export", "--page", "r18-sec-dedup", "--format", "json"]);
+    const newHyphenSec = r18SecAfter.sections.find((s) => s.title === hyphenatedName);
+    assert.ok(newHyphenSec && newHyphenSec.id !== checkoutSecId, "Hyphenated name must create its own distinct section");
+    assert.equal(r18SecPub.items.find((i) => i.slotKey === "ref-to-hyphen").refSectionId, newHyphenSec.id);
+
+    // 2. High: Oversized file (>60 MiB raw -> >80 MiB base64 JSON) with `archiveSlots` must abort in preflight BEFORE archiving
+    const r18KeepInit = path.join(tmpRoot, "r18-size-init.json");
+    fs.writeFileSync(
+      r18KeepInit,
+      JSON.stringify({
+        page: "r18-size-preflight",
+        notes: [{ slotKey: "do-not-archive", title: "Keep", body: "Safe" }],
+      })
+    );
+    runJson(["batch", "--manifest", r18KeepInit]);
+    const hugePng = path.join(tmpRoot, "r18-huge.png");
+    try {
+      const tinyPng = makeSolidPng(16, 16, () => [10, 20, 30]);
+      // Write a ~61 MiB file starting with valid PNG header so encoded base64 exceeds 80 MiB
+      const fd = fs.openSync(hugePng, "w");
+      fs.writeSync(fd, tinyPng, 0, tinyPng.length, 0);
+      fs.ftruncateSync(fd, 63_912_613);
+      fs.closeSync(fd);
+
+      const r18HugeManifest = path.join(tmpRoot, "r18-huge-batch.json");
+      fs.writeFileSync(
+        r18HugeManifest,
+        JSON.stringify({
+          page: "r18-size-preflight",
+          archiveSlots: ["do-not-archive"],
+          items: [{ file: hugePng, slotKey: "huge-card", title: "Huge Card" }],
+        })
+      );
+      assert.throws(
+        () => runCli(["batch", "--manifest", r18HugeManifest, "--dry-run", "--json"]),
+        /80 MiB/i
+      );
+      assert.throws(
+        () => runCli(["batch", "--manifest", r18HugeManifest, "--json"]),
+        /80 MiB/i
+      );
+      const sizeAfter = runJson(["export", "--page", "r18-size-preflight", "--format", "json"]);
+      assert.equal(
+        sizeAfter.items.some((i) => i.slotKey === "do-not-archive"),
+        true,
+        "Oversized upload preflight failure must not archive existing slots"
+      );
+    } finally {
+      if (fs.existsSync(hugePng)) fs.rmSync(hugePng, { force: true });
+    }
+
+    // 3. Medium: New before/after card (720x300 Before, 300x300 After) with autoLayout: false
+    //    previews and publishes at After's 300x300 display size (no seeded 720x720 overflow!)
+    const baBefore = path.join(tmpRoot, "r18-ba-before.png");
+    const baAfter = path.join(tmpRoot, "r18-ba-after.png");
+    fs.writeFileSync(baBefore, makeSolidPng(720, 300, () => [180, 50, 50]));
+    fs.writeFileSync(baAfter, makeSolidPng(300, 300, () => [50, 180, 50]));
+    const r18BaManifest = path.join(tmpRoot, "r18-ba-batch.json");
+    fs.writeFileSync(
+      r18BaManifest,
+      JSON.stringify({
+        page: "r18-ba-size",
+        autoLayout: false,
+        sections: [{ title: "BA Box" }],
+        items: [{ beforeFile: baBefore, afterFile: baAfter, section: "BA Box", slotKey: "ba-1", title: "BA Card" }],
+      })
+    );
+    const baPrev = runJson(["batch", "--manifest", r18BaManifest, "--dry-run"]);
+    assert.equal(baPrev.sectionOverflows, undefined);
+    const baPub = runJson(["batch", "--manifest", r18BaManifest]);
+    assert.equal(baPub.sectionOverflows, undefined);
+    assert.equal(baPub.items[0].width, 300);
+    assert.equal(baPub.items[0].height, 300);
+
+    // 4. Medium: Legacy EXIF orientation-6 JPEG stored in DB with unrotated raw 1200x600 dimensions
+    //    must report oriented pixelX=300, pixelY=1080 matching cropBounds {x:60, y:720, width:480, height:480}
+    const rawOrient = makeSolidJpeg(1200, 600, (bx) => (bx < 75 ? [220, 30, 30] : [30, 60, 220]));
+    const exifBody = Buffer.alloc(6 + 8 + 2 + 12 + 4, 0);
+    exifBody.write("Exif\0\0", 0, "ascii");
+    exifBody.write("MM", 6, "ascii");
+    exifBody.writeUInt16BE(42, 8);
+    exifBody.writeUInt32BE(8, 10);
+    exifBody.writeUInt16BE(1, 14);
+    exifBody.writeUInt16BE(0x0112, 16);
+    exifBody.writeUInt16BE(3, 18);
+    exifBody.writeUInt32BE(1, 20);
+    exifBody.writeUInt16BE(6, 24);
+    const app1 = Buffer.alloc(4 + exifBody.length);
+    app1[0] = 0xff;
+    app1[1] = 0xe1;
+    app1.writeUInt16BE(exifBody.length + 2, 2);
+    exifBody.copy(app1, 4);
+    const orientJpgPath = path.join(tmpRoot, "r18-legacy-orient6.jpg");
+    fs.writeFileSync(orientJpgPath, Buffer.concat([rawOrient.subarray(0, 2), app1, rawOrient.subarray(2)]));
+    const orientUp = runJson([
+      "upload",
+      orientJpgPath,
+      "--page",
+      "r18-legacy-exif-coords",
+      "--slot",
+      "rot-card",
+      "--title",
+      "Rotated Card",
+    ]);
+    // Simulate legacy pre-fix DB row with swapped raw 1200x600 dimensions
+    const db = new DatabaseSync(path.join(pinboardHome, "pinboard.db"));
+    db.prepare(`UPDATE item_revisions SET natural_width = 1200, natural_height = 600 WHERE item_id = ?`).run(
+      orientUp.items[0].id
+    );
+    db.close();
+    runJson([
+      "comments",
+      "add",
+      "--page",
+      "r18-legacy-exif-coords",
+      "--item",
+      orientUp.items[0].id,
+      "--x",
+      "50",
+      "--y",
+      "90",
+      "--body",
+      "Bottom pin on legacy oriented JPEG",
+    ]);
+    const orientComments = runJson(["comments", "list", "--page", "r18-legacy-exif-coords"]);
+    const orientPin = orientComments.comments[0];
+    assert.deepEqual(orientPin.cropBounds, { x: 60, y: 720, width: 480, height: 480 });
+    assert.equal(orientPin.pixelX, 300);
+    assert.equal(orientPin.pixelY, 1080);
+
+    // 5. Medium: Moving a referenced note from Alpha to Beta updates the referencing card's refSectionTitle to Beta,
+    //    and replaying the reference previews `unchanged` and keeps Beta
+    const r18MoveInit = path.join(tmpRoot, "r18-move-ref.json");
+    fs.writeFileSync(
+      r18MoveInit,
+      JSON.stringify({
+        page: "r18-move-ref-sync",
+        sections: [{ title: "Alpha" }, { title: "Beta" }],
+        notes: [{ slotKey: "mov-note", section: "Alpha", title: "Movable Note", body: "Hi" }],
+        items: [{ refSlotKey: "mov-note", section: "Alpha", slotKey: "mov-ref", title: "Mov Ref" }],
+      })
+    );
+    runJson(["batch", "--manifest", r18MoveInit]);
+    const moveExp1 = runJson(["export", "--page", "r18-move-ref-sync", "--format", "json"]);
+    const movNote = moveExp1.items.find((i) => i.slotKey === "mov-note");
+    const betaSecObj = moveExp1.sections.find((s) => s.title === "Beta");
+
+    // Move note from Alpha -> Beta via PATCH
+    const movedNoteRes = await reqJson("PATCH", `/api/items/${encodeURIComponent(movNote.id)}`, {
+      sectionId: betaSecObj.id,
+    });
+    assert.equal(movedNoteRes.status, 200);
+    const moveExp2 = runJson(["export", "--page", "r18-move-ref-sync", "--format", "json"]);
+    const syncedRef = moveExp2.items.find((i) => i.slotKey === "mov-ref");
+    assert.equal(syncedRef.refSectionId, betaSecObj.id);
+    assert.equal(syncedRef.refSectionTitle, "Beta");
+
+    // Replay the reference -> preview reports unchanged AND publish preserves Beta
+    const r18ReplayRef = path.join(tmpRoot, "r18-replay-ref.json");
+    fs.writeFileSync(
+      r18ReplayRef,
+      JSON.stringify({
+        page: "r18-move-ref-sync",
+        autoLayout: false,
+        items: [{ refSlotKey: "mov-note", section: "Alpha", slotKey: "mov-ref", title: "Mov Ref" }],
+      })
+    );
+    const replayRefPrev = runJson(["batch", "--manifest", r18ReplayRef, "--dry-run"]);
+    assert.equal(replayRefPrev.summary.unchanged, 1);
+    assert.equal(replayRefPrev.summary.revised, 0);
+    const replayRefPub = runJson(["batch", "--manifest", r18ReplayRef]);
+    assert.equal(replayRefPub.items[0].refSectionId, betaSecObj.id);
+    assert.equal(replayRefPub.items[0].refSectionTitle, "Beta");
+  });
 });

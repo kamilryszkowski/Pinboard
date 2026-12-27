@@ -1226,6 +1226,96 @@ describe("Shared utilities & image metadata unit tests", () => {
         lRaw[1] < 60 && lRaw[2] < 90 && lRaw[3] > 190,
         `Expected blue at bottom of legacy orientation-6 JPEG, got [${lRaw[1]},${lRaw[2]},${lRaw[3]}]`
       );
+
+      // FFmpeg fallback with EXIF Orientation 6 (4800x2400 yuvj444p = 34.56M coeffs > 32M built-in budget):
+      // raw left half red, raw right half blue -> orientation 6 rotates 90° CW so top is red, bottom is blue!
+      // FFmpeg must pass -noautorotate so it does NOT double-rotate!
+      if (hasFfmpeg) {
+        const bigOrientRawPath = path.join(assetsDir, "big-orient6-raw.jpg");
+        const genOrient = spawnSync(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xdc1e1e:s=2400x2400",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e3cdc:s=2400x2400",
+            "-filter_complex",
+            "hstack=inputs=2",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj444p",
+            bigOrientRawPath,
+          ],
+          { stdio: "ignore" }
+        );
+        if (genOrient.status === 0 && fs.existsSync(bigOrientRawPath)) {
+          const rawBytes = fs.readFileSync(bigOrientRawPath);
+          const orientedBigBytes = Buffer.concat([rawBytes.subarray(0, 2), app1, rawBytes.subarray(2)]);
+          const bigOrientPath = path.join(assetsDir, "big-orient6.jpg");
+          fs.writeFileSync(bigOrientPath, orientedBigBytes);
+          assert.equal(
+            decodeJpegFrameDetailed(orientedBigBytes).status,
+            "unsupported",
+            "4800x2400 4:4:4 JPEG must exceed built-in budget to exercise ffmpeg fallback"
+          );
+          const readFirstPixel = (pngPath) => {
+            const bytes = fs.readFileSync(pngPath);
+            let off = 8;
+            const idatChunks = [];
+            while (off + 12 <= bytes.length) {
+              const len = bytes.readUInt32BE(off);
+              const type = bytes.toString("ascii", off + 4, off + 8);
+              if (type === "IDAT") idatChunks.push(bytes.subarray(off + 8, off + 8 + len));
+              off += 12 + len;
+            }
+            const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+            return [raw[1], raw[2], raw[3]];
+          };
+          const topRes = resolveCommentCrop({
+            assetsDir,
+            cropsDir,
+            assetFilename: "big-orient6.jpg",
+            mimeType: "image/jpeg",
+            naturalWidth: 2400,
+            naturalHeight: 4800,
+            x: 50,
+            y: 10,
+            disableExternalDecoders: false,
+          });
+          assert.ok(topRes.cropFilePath && fs.existsSync(topRes.cropFilePath));
+          const topRgb = readFirstPixel(topRes.cropFilePath);
+          assert.ok(
+            topRgb[0] > 180 && topRgb[1] < 70 && topRgb[2] < 70,
+            `Expected red at top of ffmpeg orientation-6 crop (no double-rotate), got [${topRgb}]`
+          );
+
+          const botRes = resolveCommentCrop({
+            assetsDir,
+            cropsDir,
+            assetFilename: "big-orient6.jpg",
+            mimeType: "image/jpeg",
+            naturalWidth: 2400,
+            naturalHeight: 4800,
+            x: 50,
+            y: 90,
+            disableExternalDecoders: false,
+          });
+          assert.ok(botRes.cropFilePath && fs.existsSync(botRes.cropFilePath));
+          const botRgb = readFirstPixel(botRes.cropFilePath);
+          assert.ok(
+            botRgb[0] < 70 && botRgb[1] < 90 && botRgb[2] > 180,
+            `Expected blue at bottom of ffmpeg orientation-6 crop, got [${botRgb}]`
+          );
+        }
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
