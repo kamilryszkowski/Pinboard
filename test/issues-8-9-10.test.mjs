@@ -4309,4 +4309,150 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(capReplayPrev.summary.unchanged, 1, 'Replaying caption: "" must preview as unchanged');
     assert.equal(capReplayPrev.summary.revised, 0);
   });
+
+  it("Round 20 review regressions: derived-title upload size preflight, invalid bool/extra positionals rejected, root placement avoids sections, whitespace-padded titles, URL missing-page preview", () => {
+    // 1. High: Unslotted image with omitted title & 250-char basename near 60 MiB must fail preflight BEFORE archiving
+    const r20Init = path.join(tmpRoot, "r20-init.json");
+    fs.writeFileSync(
+      r20Init,
+      JSON.stringify({
+        page: "r20-preflight-page",
+        notes: [{ slotKey: "keep-r20", title: "Keep R20", body: "Safe" }],
+      })
+    );
+    runJson(["batch", "--manifest", r20Init]);
+    const longBasenamePng = path.join(tmpRoot, `${"x".repeat(246)}.png`);
+    try {
+      const tinyPng = makeSolidPng(16, 16, () => [12, 34, 56]);
+      const fd = fs.openSync(longBasenamePng, "w");
+      fs.writeSync(fd, tinyPng, 0, tinyPng.length, 0);
+      fs.ftruncateSync(fd, 60 * 1024 * 1024 - 522);
+      fs.closeSync(fd);
+      const r20LongNameBatch = path.join(tmpRoot, "r20-long-name.json");
+      fs.writeFileSync(
+        r20LongNameBatch,
+        JSON.stringify({
+          page: "r20-preflight-page",
+          archiveSlots: ["keep-r20"],
+          items: [{ file: longBasenamePng }],
+        })
+      );
+      assert.throws(
+        () => runCli(["batch", "--manifest", r20LongNameBatch, "--dry-run", "--json"]),
+        /80 MiB/i
+      );
+      assert.throws(
+        () => runCli(["batch", "--manifest", r20LongNameBatch, "--json"]),
+        /80 MiB/i
+      );
+      const r20AfterSize = runJson(["export", "--page", "r20-preflight-page", "--format", "json"]);
+      assert.equal(r20AfterSize.items.some((i) => i.slotKey === "keep-r20"), true);
+    } finally {
+      if (fs.existsSync(longBasenamePng)) fs.rmSync(longBasenamePng, { force: true });
+    }
+
+    // 2. High: `--archive-omitted 0` and unexpected positional arguments must fail BEFORE archiving
+    const r20ExtraPos = path.join(tmpRoot, "r20-extra-pos.json");
+    fs.writeFileSync(
+      r20ExtraPos,
+      JSON.stringify({
+        page: "r20-preflight-page",
+        notes: [{ slotKey: "new-r20", title: "New", body: "Body" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r20ExtraPos, "--archive-omitted", "0", "--json"]),
+      /must be .*true.*false/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r20ExtraPos, "--archive-omitted", "maybe", "--json"]),
+      /Unexpected positional argument/i
+    );
+    const r20AfterPos = runJson(["export", "--page", "r20-preflight-page", "--format", "json"]);
+    assert.equal(r20AfterPos.items.some((i) => i.slotKey === "keep-r20"), true);
+
+    // 3. Medium: Unsectioned root addition with autoLayout: false must NOT overlap existing sections
+    const r20SecInit = path.join(tmpRoot, "r20-sec-init.json");
+    fs.writeFileSync(
+      r20SecInit,
+      JSON.stringify({
+        page: "r20-root-avoid-sec",
+        sections: [{ title: "Top Section" }],
+        notes: [{ slotKey: "sec-n", section: "Top Section", title: "Sec Note", body: "Inside section" }],
+      })
+    );
+    runJson(["batch", "--manifest", r20SecInit]);
+    const r20RootImg = path.join(tmpRoot, "r20-root-420.png");
+    fs.writeFileSync(r20RootImg, makeSolidPng(420, 420, () => [90, 150, 210]));
+    const r20AddRoot = path.join(tmpRoot, "r20-add-root.json");
+    fs.writeFileSync(
+      r20AddRoot,
+      JSON.stringify({
+        page: "r20-root-avoid-sec",
+        autoLayout: false,
+        items: [{ file: r20RootImg, slotKey: "free-img", title: "Free Img" }],
+      })
+    );
+    const rootPub = runJson(["batch", "--manifest", r20AddRoot]);
+    const rootExp = runJson(["export", "--page", "r20-root-avoid-sec", "--format", "json"]);
+    const topSec = rootExp.sections.find((s) => s.title === "Top Section");
+    const freeImg = rootPub.items.find((i) => i.slotKey === "free-img");
+    assert.equal(
+      boxesOverlap(
+        { x: freeImg.x, y: freeImg.y, width: freeImg.width, height: freeImg.height + 76 },
+        { x: topSec.x, y: topSec.y, width: topSec.width, height: topSec.height }
+      ),
+      false,
+      "Unsectioned root addition must not overlap existing section"
+    );
+
+    // 4. Low: Whitespace-padded note & revised image titles must replay as unchanged
+    const r20PadV1 = path.join(tmpRoot, "r20-pad-v1.png");
+    const r20PadV2 = path.join(tmpRoot, "r20-pad-v2.png");
+    fs.writeFileSync(r20PadV1, makeSolidPng(120, 120, () => [10, 200, 10]));
+    fs.writeFileSync(r20PadV2, makeSolidPng(120, 120, () => [200, 10, 10]));
+    const r20PadInit = path.join(tmpRoot, "r20-pad-init.json");
+    fs.writeFileSync(
+      r20PadInit,
+      JSON.stringify({
+        page: "r20-padded-titles",
+        notes: [{ slotKey: "pad-note", title: "  Padded Note  ", body: "Hello" }],
+        items: [{ file: r20PadV1, slotKey: "pad-img", title: "  Padded Img  " }],
+      })
+    );
+    runJson(["batch", "--manifest", r20PadInit]);
+    const r20PadRev = path.join(tmpRoot, "r20-pad-rev.json");
+    fs.writeFileSync(
+      r20PadRev,
+      JSON.stringify({
+        page: "r20-padded-titles",
+        notes: [{ slotKey: "pad-note", title: "  Padded Note  ", body: "Hello" }],
+        items: [{ file: r20PadV2, slotKey: "pad-img", title: "  Padded Img  " }],
+      })
+    );
+    runJson(["batch", "--manifest", r20PadRev]);
+    const padReplayPrev = runJson(["batch", "--manifest", r20PadRev, "--dry-run"]);
+    assert.equal(padReplayPrev.summary.unchanged, 2, "Padded note & revised image titles must replay as unchanged");
+    assert.equal(padReplayPrev.summary.revised, 0);
+
+    // 5. Low: URL-targeted preview for a nonexistent page preserves resolved project & page slug
+    const r20UrlManifest = path.join(tmpRoot, "r20-url-new.json");
+    fs.writeFileSync(
+      r20UrlManifest,
+      JSON.stringify({
+        notes: [{ slotKey: "u-n", title: "URL Note", body: "Hi" }],
+      })
+    );
+    const urlPrev = runJson([
+      "batch",
+      "--manifest",
+      r20UrlManifest,
+      "--url",
+      `${baseUrl}/p/demo-shop/next-review`,
+      "--dry-run",
+    ]);
+    assert.equal(urlPrev.project.slug, "demo-shop");
+    assert.equal(urlPrev.page.slug, "next-review");
+    assert.equal(urlPrev.page.exists, false);
+  });
 });

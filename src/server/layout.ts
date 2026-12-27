@@ -31,7 +31,7 @@ export function computeNextPlacement(
   pageId: string,
   sectionId: string | null,
   itemWidth: number,
-  _itemHeight: number,
+  itemHeight: number,
   layout: LayoutMode = "column",
   pairGroup: string | null = null,
   excludeItemId?: string
@@ -40,12 +40,34 @@ export function computeNextPlacement(
     .listItems(pageId)
     .filter((i) => i.id !== excludeItemId && (i.sectionId ?? null) === (sectionId ?? null));
   const section = sectionId ? db.getSection(sectionId) : null;
+  const pageSections = sectionId ? [] : db.listSections(pageId);
 
   const originX = section ? section.x + SECTION_PAD_X : 80;
   const originY = section ? section.y + SECTION_PAD_TOP : 80;
 
+  const avoidRootSectionOverlap = (candidate: { x: number; y: number }): { x: number; y: number } => {
+    if (sectionId || pageSections.length === 0) return candidate;
+    const h = Math.max(1, itemHeight) + CARD_CHROME_HEIGHT;
+    const overlaps = pageSections.some(
+      (sec) =>
+        candidate.x < sec.x + sec.width &&
+        candidate.x + itemWidth > sec.x &&
+        candidate.y < sec.y + sec.height &&
+        candidate.y + h > sec.y
+    );
+    if (!overlaps) return candidate;
+    let maxBottom = 80;
+    for (const sec of pageSections) {
+      maxBottom = Math.max(maxBottom, sec.y + sec.height);
+    }
+    for (const it of items) {
+      maxBottom = Math.max(maxBottom, it.y + it.height + getCardChromeHeight(it));
+    }
+    return { x: originX, y: maxBottom + GAP_Y };
+  };
+
   if (items.length === 0) {
-    return { x: originX, y: originY };
+    return avoidRootSectionOverlap({ x: originX, y: originY });
   }
 
   // If this item belongs to a horizontal group that already has items in this container,
@@ -55,13 +77,13 @@ export function computeNextPlacement(
     if (siblings.length > 0) {
       const maxRight = Math.max(...siblings.map((i) => i.x + i.width));
       const rowY = Math.min(...siblings.map((i) => i.y));
-      return { x: maxRight + GAP_X, y: rowY };
+      return avoidRootSectionOverlap({ x: maxRight + GAP_X, y: rowY });
     }
   }
 
   if (layout === "row") {
     const maxRight = Math.max(...items.map((i) => i.x + i.width));
-    return { x: maxRight + GAP_X, y: originY };
+    return avoidRootSectionOverlap({ x: maxRight + GAP_X, y: originY });
   }
 
   if (layout === "grid") {
@@ -71,13 +93,13 @@ export function computeNextPlacement(
     const last = sorted[sorted.length - 1];
     const candidateX = last.x + last.width + GAP_X;
     if (candidateX + itemWidth <= maxRowWidth) {
-      return { x: candidateX, y: last.y };
+      return avoidRootSectionOverlap({ x: candidateX, y: last.y });
     }
   }
 
   // Default ("column" and first item of a "compare"/group row): stack cleanly below existing items
   const maxBottom = Math.max(...items.map((i) => i.y + i.height + getCardChromeHeight(i)));
-  return { x: originX, y: maxBottom + GAP_Y };
+  return avoidRootSectionOverlap({ x: originX, y: maxBottom + GAP_Y });
 }
 
 /**

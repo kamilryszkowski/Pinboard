@@ -617,6 +617,14 @@ describe("Shared utilities & image metadata unit tests", () => {
       () => parseArgs(["batch", "--archive-omitted", "--archive-omitted", "false"]),
       /Conflicting values/
     );
+    assert.throws(
+      () => parseArgs(["batch", "--archive-omitted", "0"]),
+      /must be "true" or "false"/
+    );
+    assert.throws(
+      () => parseArgs(["batch", "--dry-run", "no"]),
+      /must be "true" or "false"/
+    );
   });
 
   it("computePinCropBounds and cropPngBuffer accurately crop area boxes and point pins from real PNGs", () => {

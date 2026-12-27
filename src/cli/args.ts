@@ -52,6 +52,15 @@ export function parseArgs(argv: string[]): ParsedArgs {
           if (nextLower === "true" || nextLower === "false") {
             val = nextLower === "true";
             i++;
+          } else if (
+            nextLower === "0" ||
+            nextLower === "1" ||
+            nextLower === "yes" ||
+            nextLower === "no" ||
+            nextLower === "on" ||
+            nextLower === "off"
+          ) {
+            throw new Error(`Flag --${key} must be "true" or "false" (got "${next}")`);
           } else {
             val = true;
           }

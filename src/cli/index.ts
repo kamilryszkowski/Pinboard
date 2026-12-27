@@ -42,26 +42,60 @@ function estimateEncodedUploadBytes(rawByteSize: number, envelopeBytes = 2048): 
   return Math.ceil(rawByteSize / 3) * 4 + envelopeBytes;
 }
 
+function buildUploadPayload(
+  abs: string,
+  dataBase64: string,
+  opts: {
+    title?: string;
+    caption?: string | null;
+    sourcePath?: string | null;
+    badge?: string | null;
+    pairGroup?: string | null;
+    slotKey?: string;
+    replaceItemId?: string;
+    sectionTitle?: string | null;
+    layout?: string;
+    revisionLabel?: string;
+    commitSha?: string | null;
+    seedIfEmpty?: boolean;
+    fitSection?: boolean;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    actor: string;
+    actorType: ActorType;
+  }
+) {
+  return {
+    dataBase64,
+    filename: path.basename(abs),
+    title: opts.title ?? (opts.slotKey || opts.replaceItemId ? undefined : path.basename(abs, path.extname(abs))),
+    ...(opts.caption !== undefined ? { caption: opts.caption } : {}),
+    ...(opts.sourcePath !== undefined ? { sourcePath: opts.sourcePath } : {}),
+    ...(opts.badge !== undefined ? { badge: opts.badge } : {}),
+    ...(opts.pairGroup !== undefined ? { pairGroup: opts.pairGroup } : {}),
+    slotKey: opts.slotKey ?? null,
+    replaceItemId: opts.replaceItemId ?? null,
+    ...(opts.sectionTitle !== undefined ? { sectionTitle: opts.sectionTitle } : {}),
+    layout: opts.layout || "column",
+    revisionLabel: opts.revisionLabel ?? null,
+    commitSha: opts.commitSha ?? null,
+    seedIfEmpty: opts.seedIfEmpty ?? false,
+    fitSection: opts.fitSection,
+    x: opts.x,
+    y: opts.y,
+    width: opts.width,
+    height: opts.height,
+    actor: opts.actor,
+    actorType: opts.actorType,
+  };
+}
+
 function validateImageFilesUpFront(filePaths: string[], flags?: ParsedArgs["flags"]): void {
   const errors: string[] = [];
   const { actor, actorType } = flags ? getActor(flags) : { actor: "AI", actorType: "ai" as ActorType };
-  const extraEnvelope = flags
-    ? Buffer.byteLength(
-        JSON.stringify({
-          title: getStr(flags, "title") ?? "",
-          caption: getStr(flags, "caption") ?? null,
-          sourcePath: getStr(flags, "source-path") ?? null,
-          badge: getStr(flags, "badge") ?? null,
-          pairGroup: getStr(flags, "group") ?? null,
-          slotKey: getStr(flags, "slot") ?? null,
-          sectionTitle: getStr(flags, "section") ?? null,
-          revisionLabel: getStr(flags, "revision-label") ?? "After",
-          commitSha: getStr(flags, "commit") ?? "0".repeat(40),
-          actor,
-          actorType,
-        })
-      ) + 512
-    : 2048;
+  const multi = filePaths.length > 1;
   for (const fp of filePaths) {
     const abs = path.resolve(fp);
     if (!fs.existsSync(abs)) {
@@ -70,7 +104,29 @@ function validateImageFilesUpFront(filePaths: string[], flags?: ParsedArgs["flag
     }
     try {
       const stat = fs.statSync(abs);
-      const encodedBytes = estimateEncodedUploadBytes(stat.size, extraEnvelope);
+      const envelopeBytes = flags
+        ? Buffer.byteLength(
+            JSON.stringify(
+              buildUploadPayload(abs, "", {
+                title: !multi ? getStr(flags, "title") : undefined,
+                caption: getStr(flags, "caption"),
+                sourcePath: getStr(flags, "source-path"),
+                badge: getStr(flags, "badge"),
+                pairGroup: getStr(flags, "group"),
+                slotKey: !multi ? getStr(flags, "slot") : undefined,
+                replaceItemId: !multi ? getStr(flags, "replace") : "item_000000000000",
+                sectionTitle: getStr(flags, "section"),
+                layout: getStr(flags, "layout") || "column",
+                revisionLabel: getStr(flags, "revision-label") || "After",
+                commitSha: getStr(flags, "commit") || detectRepoContext().commitSha || "0".repeat(40),
+                seedIfEmpty: true,
+                actor,
+                actorType,
+              })
+            )
+          )
+        : 2048;
+      const encodedBytes = estimateEncodedUploadBytes(stat.size, envelopeBytes);
       if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
         errors.push(
           `File "${path.basename(abs)}" encoded upload payload (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
@@ -1197,54 +1253,103 @@ function validateBatchManifest(
         fileErrors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
       }
     }
-    // Check full JSON request size (base64 + actual resolved item/actor metadata) against the 80 MiB server limit
+    // Check exact serialized JSON request size using the shared buildUploadPayload serializer
+    // (including derived titles for unslotted items and separate before/after request envelopes).
     const resolvedActorFlags: ParsedArgs["flags"] = { ...cliFlags };
     if (!resolvedActorFlags.author && typeof manifest.author === "string" && manifest.author) {
       resolvedActorFlags.author = manifest.author;
     }
     const { actor: resolvedActor, actorType: resolvedActorType } = getActor(resolvedActorFlags);
     const resolvedDefaultCommit =
-      getStr(cliFlags, "commit") || (typeof manifest.commitSha === "string" ? manifest.commitSha : null) || "0".repeat(40);
+      getStr(cliFlags, "commit") ||
+      (typeof manifest.commitSha === "string" ? manifest.commitSha : null) ||
+      detectRepoContext().commitSha ||
+      "0".repeat(40);
+    const preserveOnWrite = manifest.autoLayout === false;
+    const checkUploadPayloadSize = (
+      abs: string,
+      info: LocalFileInfo,
+      entry: NonNullable<BatchManifest["items"]>[number],
+      payloadOpts: Parameters<typeof buildUploadPayload>[2]
+    ) => {
+      const envelopeBytes = Buffer.byteLength(JSON.stringify(buildUploadPayload(abs, "", payloadOpts)));
+      const encodedBytes = estimateEncodedUploadBytes(info.byteSize, envelopeBytes);
+      if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+        fileErrors.push(
+          `Upload "${path.basename(abs)}" for item "${entry.title || entry.slotKey || path.basename(abs)}" exceeds the server's 80 MiB JSON upload limit (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB encoded).`
+        );
+      }
+    };
     for (const entry of manifest.items || []) {
       if (entry.refSlotKey || entry.refSection) continue;
-      const entryFiles = [entry.file, entry.beforeFile, entry.afterFile].filter(
-        (f): f is string => typeof f === "string" && f.length > 0
-      );
-      for (const rel of entryFiles) {
-        const abs = path.resolve(baseDir, rel);
+      if (entry.beforeFile && entry.afterFile) {
+        const beforeAbs = path.resolve(baseDir, entry.beforeFile);
+        const beforeInfo = fileInfoByPath.get(beforeAbs);
+        if (beforeInfo) {
+          checkUploadPayloadSize(beforeAbs, beforeInfo, entry, {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            pairGroup: entry.group,
+            slotKey: entry.slotKey,
+            sectionTitle: entry.section,
+            revisionLabel: "Before",
+            commitSha: entry.beforeCommitSha ?? null,
+            seedIfEmpty: Boolean(entry.slotKey),
+            fitSection: !preserveOnWrite,
+            x: entry.x,
+            y: entry.y,
+            actor: resolvedActor,
+            actorType: resolvedActorType,
+          });
+        }
+        const afterAbs = path.resolve(baseDir, entry.afterFile);
+        const afterInfo = fileInfoByPath.get(afterAbs);
+        if (afterInfo) {
+          const afterDefaultDisplay = computeDisplaySize(afterInfo.width, afterInfo.height);
+          checkUploadPayloadSize(afterAbs, afterInfo, entry, {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            pairGroup: entry.group,
+            slotKey: entry.slotKey,
+            replaceItemId: "item_000000000000",
+            sectionTitle: entry.section,
+            revisionLabel: entry.revisionLabel || "After",
+            commitSha: entry.commitSha ?? resolvedDefaultCommit,
+            fitSection: !preserveOnWrite,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width ?? afterDefaultDisplay.width,
+            height: entry.height ?? afterDefaultDisplay.height,
+            actor: resolvedActor,
+            actorType: resolvedActorType,
+          });
+        }
+      } else if (entry.file) {
+        const abs = path.resolve(baseDir, entry.file);
         const info = fileInfoByPath.get(abs);
-        if (!info) continue;
-        const envelopeBytes =
-          Buffer.byteLength(
-            JSON.stringify({
-              dataBase64: "",
-              filename: path.basename(abs),
-              title: entry.title ?? "",
-              ...(entry.caption !== undefined ? { caption: entry.caption } : {}),
-              ...(entry.sourcePath !== undefined ? { sourcePath: entry.sourcePath } : {}),
-              ...(entry.badge !== undefined ? { badge: entry.badge } : {}),
-              ...(entry.group !== undefined ? { pairGroup: entry.group } : {}),
-              slotKey: entry.slotKey ?? null,
-              replaceItemId: "item_000000000000",
-              ...(entry.section !== undefined ? { sectionTitle: entry.section } : {}),
-              layout: "column",
-              revisionLabel: entry.revisionLabel || "After",
-              commitSha: entry.commitSha || entry.beforeCommitSha || resolvedDefaultCommit,
-              seedIfEmpty: true,
-              fitSection: true,
-              x: entry.x ?? 0,
-              y: entry.y ?? 0,
-              width: entry.width ?? 0,
-              height: entry.height ?? 0,
-              actor: resolvedActor,
-              actorType: resolvedActorType,
-            })
-          ) + 128;
-        const encodedBytes = estimateEncodedUploadBytes(info.byteSize, envelopeBytes);
-        if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
-          fileErrors.push(
-            `Upload "${path.basename(abs)}" for item "${entry.title || entry.slotKey || path.basename(abs)}" exceeds the server's 80 MiB JSON upload limit (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB encoded).`
-          );
+        if (info) {
+          checkUploadPayloadSize(abs, info, entry, {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            pairGroup: entry.group,
+            slotKey: entry.slotKey,
+            sectionTitle: entry.section,
+            revisionLabel: entry.revisionLabel,
+            commitSha: entry.commitSha ?? resolvedDefaultCommit,
+            fitSection: !preserveOnWrite,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+            actor: resolvedActor,
+            actorType: resolvedActorType,
+          });
         }
       }
     }
@@ -1356,29 +1461,7 @@ async function uploadSingleFile(
     `/api/pages/${encodeURIComponent(pageId)}/items/upload`,
     {
       method: "POST",
-      body: JSON.stringify({
-        dataBase64,
-        filename: path.basename(abs),
-        title: opts.title ?? (opts.slotKey || opts.replaceItemId ? undefined : path.basename(abs, path.extname(abs))),
-        ...(opts.caption !== undefined ? { caption: opts.caption } : {}),
-        ...(opts.sourcePath !== undefined ? { sourcePath: opts.sourcePath } : {}),
-        ...(opts.badge !== undefined ? { badge: opts.badge } : {}),
-        ...(opts.pairGroup !== undefined ? { pairGroup: opts.pairGroup } : {}),
-        slotKey: opts.slotKey ?? null,
-        replaceItemId: opts.replaceItemId ?? null,
-        ...(opts.sectionTitle !== undefined ? { sectionTitle: opts.sectionTitle } : {}),
-        layout: opts.layout || "column",
-        revisionLabel: opts.revisionLabel ?? null,
-        commitSha: opts.commitSha ?? null,
-        seedIfEmpty: opts.seedIfEmpty ?? false,
-        fitSection: opts.fitSection,
-        x: opts.x,
-        y: opts.y,
-        width: opts.width,
-        height: opts.height,
-        actor: opts.actor,
-        actorType: opts.actorType,
-      }),
+      body: JSON.stringify(buildUploadPayload(abs, dataBase64, opts)),
     }
   );
 }
@@ -2049,7 +2132,13 @@ export async function main(argv: string[]): Promise<void> {
 
     // ---------- Batch Manifest Upload / Preview ----------
     if (cmd === "batch") {
-      const isPreviewSubcmd = sub === "preview" && (Boolean(getStr(flags, "manifest")) || Boolean(positionals[2]));
+      const hasManifestFlag = Boolean(getStr(flags, "manifest"));
+      const isPreviewSubcmd = sub === "preview" && (hasManifestFlag || Boolean(positionals[2]));
+      const expectedMaxPositionals = isPreviewSubcmd ? (hasManifestFlag ? 2 : 3) : hasManifestFlag ? 1 : 2;
+      if (positionals.length > expectedMaxPositionals) {
+        const unexpected = positionals.slice(expectedMaxPositionals);
+        throw new Error(`Unexpected positional argument(s) for batch: ${unexpected.join(", ")}`);
+      }
       const isDryRun = isPreviewSubcmd || getBool(flags, "dry-run", "preview");
       const manifestArg = getStr(flags, "manifest") || (isPreviewSubcmd ? positionals[2] : positionals[1]);
       if (!manifestArg) {
@@ -2432,7 +2521,9 @@ export async function main(argv: string[]): Promise<void> {
       const projectNextPos = (
         sectionId: string | null,
         pairGroup: string | null,
-        layoutMode: "column" | "row"
+        layoutMode: "column" | "row",
+        itemWidth = 380,
+        itemHeight = 220
       ): { x: number; y: number } => {
         const sec = sectionId ? projectedSectionById.get(sectionId) : null;
         const originX = sec ? sec.x + 48 : 80;
@@ -2440,23 +2531,42 @@ export async function main(argv: string[]): Promise<void> {
         const siblings = Array.from(projectedById.values()).filter(
           (p) => (p.sectionId ?? null) === (sectionId ?? null)
         );
-        if (siblings.length === 0) return { x: originX, y: originY };
+        const avoidRootSectionOverlap = (candidate: { x: number; y: number }): { x: number; y: number } => {
+          if (sectionId || projectedSections.length === 0) return candidate;
+          const h = Math.max(1, itemHeight) + 76;
+          const overlaps = projectedSections.some((s) =>
+            rectsOverlap(candidate.x, candidate.y, itemWidth, h, s.x, s.y, s.width, s.height)
+          );
+          if (!overlaps) return candidate;
+          let maxBottom = 80;
+          for (const s of projectedSections) {
+            maxBottom = Math.max(maxBottom, s.y + s.height);
+          }
+          for (const sib of siblings) {
+            maxBottom = Math.max(maxBottom, sib.y + sib.height + (sib.kind === "image" ? 76 : 24));
+          }
+          return { x: originX, y: maxBottom + 72 };
+        };
+        if (siblings.length === 0) return avoidRootSectionOverlap({ x: originX, y: originY });
         if (pairGroup) {
           const groupSiblings = siblings.filter((p) => p.pairGroup === pairGroup);
           if (groupSiblings.length > 0) {
-            return {
+            return avoidRootSectionOverlap({
               x: Math.max(...groupSiblings.map((p) => p.x + p.width)) + 56,
               y: Math.min(...groupSiblings.map((p) => p.y)),
-            };
+            });
           }
         }
         if (layoutMode === "row") {
-          return { x: Math.max(...siblings.map((p) => p.x + p.width)) + 56, y: originY };
+          return avoidRootSectionOverlap({
+            x: Math.max(...siblings.map((p) => p.x + p.width)) + 56,
+            y: originY,
+          });
         }
         const maxBottom = Math.max(
           ...siblings.map((p) => p.y + p.height + (p.kind === "image" ? 76 : 24))
         );
-        return { x: originX, y: maxBottom + 72 };
+        return avoidRootSectionOverlap({ x: originX, y: maxBottom + 72 });
       };
 
       const rectsOverlap = (
@@ -2519,7 +2629,7 @@ export async function main(argv: string[]): Promise<void> {
           if (!outOfOwnSection && !overlapsAnyItem && !overlapsOtherSection) {
             return { x: existing.x, y: existing.y };
           }
-          const next = projectNextPos(targetSecId, pairGroup, "column");
+          const next = projectNextPos(targetSecId, pairGroup, "column", width, height);
           const siblings = others.filter((p) => p.sectionId === targetSecId);
           const overlappingSiblings = siblings.filter((other) =>
             rectsOverlap(
@@ -2583,7 +2693,7 @@ export async function main(argv: string[]): Promise<void> {
         if (!collides(existing.x, existing.y)) {
           return { x: existing.x, y: existing.y };
         }
-        const candidate = projectNextPos(null, pairGroup, layoutMode);
+        const candidate = projectNextPos(null, pairGroup, layoutMode, width, height);
         if (!collides(candidate.x, candidate.y)) {
           return candidate;
         }
@@ -2608,7 +2718,7 @@ export async function main(argv: string[]): Promise<void> {
             title: note.title,
             section: note.section ?? null,
           });
-          const pos = projectNextPos(targetSecId, null, "row");
+          const pos = projectNextPos(targetSecId, null, "row", 380, 220);
           const synthId = `new_note_${syntheticIdx++}`;
           projectedById.set(synthId, {
             id: synthId,
@@ -2631,7 +2741,7 @@ export async function main(argv: string[]): Promise<void> {
           const changed =
             wasArchived ||
             sectionChanged ||
-            existing.title !== note.title ||
+            existing.title !== note.title.trim() ||
             (existing.noteBody ?? "") !== note.body ||
             (note.color !== undefined && (existing.noteColor ?? "#FEF9C3") !== nextNoteColor);
           const entry = {
@@ -2763,7 +2873,7 @@ export async function main(argv: string[]): Promise<void> {
             const autoPos =
               entry.x !== undefined && entry.y !== undefined
                 ? null
-                : projectNextPos(targetSecId, entry.group ?? null, "column");
+                : projectNextPos(targetSecId, entry.group ?? null, "column", refW, refH);
             const pos = {
               x: entry.x ?? autoPos!.x,
               y: entry.y ?? autoPos!.y,
@@ -2885,7 +2995,7 @@ export async function main(argv: string[]): Promise<void> {
           const autoPos =
             entry.x !== undefined && entry.y !== undefined
               ? null
-              : projectNextPos(targetSecId, entry.group ?? null, "column");
+              : projectNextPos(targetSecId, entry.group ?? null, "column", nextW, nextH);
           const pos = {
             x: entry.x ?? autoPos!.x,
             y: entry.y ?? autoPos!.y,
@@ -3155,14 +3265,25 @@ export async function main(argv: string[]): Promise<void> {
         const omittedWithOpenComments = omittedSlots.filter(
           (s) => Number(s.openCommentCount || 0) > 0
         ).length;
+        const urlTargetStr = getStr(mergedFlags, "url");
+        const parsedPreviewUrl = urlTargetStr ? parsePinboardUrl(urlTargetStr) : null;
+        const flagProject = getStr(mergedFlags, "project");
+        const flagPage = getStr(mergedFlags, "page");
+        const flagParent = getStr(mergedFlags, "parent");
+        const resolvedPreviewProjectSlug = flagProject || parsedPreviewUrl?.project || detectRepoContext().slug;
+        const resolvedPreviewPageSlug = flagPage
+          ? flagParent && !flagPage.includes("/")
+            ? `${flagParent}/${flagPage}`
+            : flagPage
+          : parsedPreviewUrl?.page || parsedPreviewUrl?.pageId || null;
         const previewPayload = {
           dryRun: true,
           project: existingDetail
             ? existingDetail.project
-            : { slug: getStr(mergedFlags, "project") || detectRepoContext().slug, exists: false },
+            : { slug: resolvedPreviewProjectSlug, exists: false },
           page: existingDetail
             ? existingDetail.page
-            : { slug: getStr(mergedFlags, "page") || null, exists: false },
+            : { slug: resolvedPreviewPageSlug, exists: false },
           summary: {
             new: newSlots.length,
             revised: revisedSlots.length,

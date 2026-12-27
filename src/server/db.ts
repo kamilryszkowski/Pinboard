@@ -1457,7 +1457,7 @@ export class PinboardDB {
            WHERE id = ?`
         )
         .run(
-          input.title || existing.title,
+          (input.title || existing.title).trim(),
           nextCaption,
           nextSourcePath,
           nextBadge,
