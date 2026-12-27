@@ -4141,4 +4141,172 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(replayRefPub.items[0].refSectionId, betaSecObj.id);
     assert.equal(replayRefPub.items[0].refSectionTitle, "Beta");
   });
+
+  it("Round 19 review regressions: whitespace section rejection, resolved-author 80 MiB preflight, --archive-omitted false, ID+hyphenated columns, order-independent ref-to-ref preview, post-layout batch items, caption empty-string replay", () => {
+    // 1. High: Whitespace-only `section: "   "` on an item must fail preflight BEFORE archiving
+    const r19WsInit = path.join(tmpRoot, "r19-ws-init.json");
+    fs.writeFileSync(
+      r19WsInit,
+      JSON.stringify({
+        page: "r19-ws-sec",
+        notes: [{ slotKey: "ws-keep", title: "Keep", body: "Active" }],
+      })
+    );
+    runJson(["batch", "--manifest", r19WsInit]);
+    const r19WsImg = path.join(tmpRoot, "r19-ws.png");
+    fs.writeFileSync(r19WsImg, makeSolidPng(120, 120, () => [80, 120, 160]));
+    const r19WsBad = path.join(tmpRoot, "r19-ws-bad.json");
+    fs.writeFileSync(
+      r19WsBad,
+      JSON.stringify({
+        page: "r19-ws-sec",
+        archiveSlots: ["ws-keep"],
+        items: [{ file: r19WsImg, section: "   ", slotKey: "ws-img", title: "WS Img" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r19WsBad, "--dry-run", "--json"]),
+      /invalid .*section/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r19WsBad, "--json"]),
+      /invalid .*section/i
+    );
+    const r19WsAfter = runJson(["export", "--page", "r19-ws-sec", "--format", "json"]);
+    assert.equal(r19WsAfter.items.some((i) => i.slotKey === "ws-keep"), true);
+
+    // 2. High: 60 MiB - 1 KiB file with a 3,000-char manifest author must fail preflight BEFORE archiving
+    const borderlinePng = path.join(tmpRoot, "r19-borderline.png");
+    try {
+      const tinyPng = makeSolidPng(16, 16, () => [30, 40, 50]);
+      const fd = fs.openSync(borderlinePng, "w");
+      fs.writeSync(fd, tinyPng, 0, tinyPng.length, 0);
+      fs.ftruncateSync(fd, 60 * 1024 * 1024 - 1024);
+      fs.closeSync(fd);
+      const r19LongAuthor = path.join(tmpRoot, "r19-long-author.json");
+      fs.writeFileSync(
+        r19LongAuthor,
+        JSON.stringify({
+          page: "r19-ws-sec",
+          author: "A".repeat(3000),
+          archiveSlots: ["ws-keep"],
+          items: [{ file: borderlinePng, slotKey: "border-img", title: "Border" }],
+        })
+      );
+      assert.throws(
+        () => runCli(["batch", "--manifest", r19LongAuthor, "--dry-run", "--json"]),
+        /80 MiB/i
+      );
+      assert.throws(
+        () => runCli(["batch", "--manifest", r19LongAuthor, "--json"]),
+        /80 MiB/i
+      );
+      const afterBorder = runJson(["export", "--page", "r19-ws-sec", "--format", "json"]);
+      assert.equal(afterBorder.items.some((i) => i.slotKey === "ws-keep"), true);
+    } finally {
+      if (fs.existsSync(borderlinePng)) fs.rmSync(borderlinePng, { force: true });
+    }
+
+    // 3. High: `--archive-omitted false` must NOT archive omitted cards
+    const r19NoArch = path.join(tmpRoot, "r19-no-arch.json");
+    fs.writeFileSync(
+      r19NoArch,
+      JSON.stringify({
+        page: "r19-ws-sec",
+        notes: [{ slotKey: "ws-second", title: "Second", body: "Added" }],
+      })
+    );
+    runJson(["batch", "--manifest", r19NoArch, "--archive-omitted", "false"]);
+    const afterNoArch = runJson(["export", "--page", "r19-ws-sec", "--format", "json"]);
+    assert.equal(
+      afterNoArch.items.some((i) => i.slotKey === "ws-keep"),
+      true,
+      "--archive-omitted false must keep omitted cards active"
+    );
+
+    // 4. Medium: Existing section ID and its hyphenated counterpart in separate `columns` must both be allowed
+    const r19ColInit = path.join(tmpRoot, "r19-col-init.json");
+    fs.writeFileSync(
+      r19ColInit,
+      JSON.stringify({
+        page: "r19-id-hyphen-cols",
+        sections: [{ title: "Origin" }],
+        notes: [{ slotKey: "orig-n", section: "Origin", title: "Orig", body: "Col 0" }],
+      })
+    );
+    runJson(["batch", "--manifest", r19ColInit]);
+    const r19ColExp = runJson(["export", "--page", "r19-id-hyphen-cols", "--format", "json"]);
+    const originId = r19ColExp.sections.find((s) => s.title === "Origin").id;
+    const originHyphen = originId.replace(/_/g, "-");
+    const r19TwoCols = path.join(tmpRoot, "r19-two-cols.json");
+    fs.writeFileSync(
+      r19TwoCols,
+      JSON.stringify({
+        page: "r19-id-hyphen-cols",
+        columns: [[originId], [originHyphen]],
+        notes: [
+          { slotKey: "orig-n", section: originId, title: "Orig", body: "Col 0" },
+          { slotKey: "hyph-n", section: originHyphen, title: "Hyph", body: "Col 1" },
+        ],
+      })
+    );
+    const twoColsPrev = runJson(["batch", "--manifest", r19TwoCols, "--dry-run"]);
+    assert.equal(twoColsPrev.summary.new, 1);
+    const twoColsPub = runJson(["batch", "--manifest", r19TwoCols]);
+    const twoColsAfter = runJson(["export", "--page", "r19-id-hyphen-cols", "--format", "json"]);
+    const pubHyph = twoColsPub.items.find((i) => i.slotKey === "hyph-n");
+    const expHyph = twoColsAfter.items.find((i) => i.slotKey === "hyph-n");
+    // 6. Medium: Batch output coordinates must match final post-layout persisted coordinates!
+    assert.equal(pubHyph.x, expHyph.x, "Published item x must match final post-layout persisted x");
+    assert.equal(pubHyph.y, expHyph.y, "Published item y must match final post-layout persisted y");
+    assert.ok(pubHyph.x > twoColsPub.items.find((i) => i.slotKey === "orig-n").x, "Column 1 card must be right of Column 0");
+
+    // 5. Medium: Order-independent reference-to-reference preview & synced publish output
+    const r19ChainInit = path.join(tmpRoot, "r19-chain-init.json");
+    fs.writeFileSync(
+      r19ChainInit,
+      JSON.stringify({
+        page: "r19-ref-chain-move",
+        sections: [{ title: "Alpha" }, { title: "Beta" }],
+        notes: [{ slotKey: "base-n", section: "Alpha", title: "Base", body: "B" }],
+        items: [
+          { refSlotKey: "base-n", section: "Alpha", slotKey: "ref-1", title: "Ref 1" },
+          { refSlotKey: "ref-1", section: "Alpha", slotKey: "ref-2", title: "Ref 2" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r19ChainInit]);
+    const orderAB = path.join(tmpRoot, "r19-order-ab.json");
+    const orderBA = path.join(tmpRoot, "r19-order-ba.json");
+    const moveRef1 = { refSlotKey: "base-n", section: "Beta", slotKey: "ref-1", title: "Ref 1" };
+    const replayRef2 = { refSlotKey: "ref-1", section: "Alpha", slotKey: "ref-2", title: "Ref 2" };
+    fs.writeFileSync(orderAB, JSON.stringify({ page: "r19-ref-chain-move", autoLayout: false, items: [moveRef1, replayRef2] }));
+    fs.writeFileSync(orderBA, JSON.stringify({ page: "r19-ref-chain-move", autoLayout: false, items: [replayRef2, moveRef1] }));
+    const prevAB = runJson(["batch", "--manifest", orderAB, "--dry-run"]);
+    const prevBA = runJson(["batch", "--manifest", orderBA, "--dry-run"]);
+    assert.equal(prevAB.summary.revised, 2);
+    assert.equal(prevBA.summary.revised, 2, "Preview must be order-independent when a referenced reference moves sections");
+    const pubBA = runJson(["batch", "--manifest", orderBA]);
+    const expBA = runJson(["export", "--page", "r19-ref-chain-move", "--format", "json"]);
+    assert.equal(
+      pubBA.items.find((i) => i.slotKey === "ref-2").refSectionTitle,
+      "Beta",
+      "Publish output must reflect synced refSectionTitle"
+    );
+    assert.equal(expBA.items.find((i) => i.slotKey === "ref-2").refSectionTitle, "Beta");
+
+    // 7. Low: Identical replay with `caption: ""` must report unchanged (not revised)
+    const r19CapBatch = path.join(tmpRoot, "r19-empty-cap.json");
+    fs.writeFileSync(
+      r19CapBatch,
+      JSON.stringify({
+        page: "r19-empty-caption",
+        items: [{ file: r19WsImg, slotKey: "cap-img", title: "Cap Img", caption: "" }],
+      })
+    );
+    runJson(["batch", "--manifest", r19CapBatch]);
+    const capReplayPrev = runJson(["batch", "--manifest", r19CapBatch, "--dry-run"]);
+    assert.equal(capReplayPrev.summary.unchanged, 1, 'Replaying caption: "" must preview as unchanged');
+    assert.equal(capReplayPrev.summary.revised, 0);
+  });
 });

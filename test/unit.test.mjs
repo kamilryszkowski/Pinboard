@@ -609,6 +609,14 @@ describe("Shared utilities & image metadata unit tests", () => {
       actor: "Custom",
       actorType: "human",
     });
+    const spacedBool = parseArgs(["batch", "--archive-omitted", "false", "--dry-run", "true"]);
+    assert.equal(getBool(spacedBool.flags, "archive-omitted"), false);
+    assert.equal(getBool(spacedBool.flags, "dry-run"), true);
+    assert.deepEqual(spacedBool.positionals, ["batch"]);
+    assert.throws(
+      () => parseArgs(["batch", "--archive-omitted", "--archive-omitted", "false"]),
+      /Conflicting values/
+    );
   });
 
   it("computePinCropBounds and cropPngBuffer accurately crop area boxes and point pins from real PNGs", () => {

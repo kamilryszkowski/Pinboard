@@ -42,8 +42,26 @@ function estimateEncodedUploadBytes(rawByteSize: number, envelopeBytes = 2048): 
   return Math.ceil(rawByteSize / 3) * 4 + envelopeBytes;
 }
 
-function validateImageFilesUpFront(filePaths: string[]): void {
+function validateImageFilesUpFront(filePaths: string[], flags?: ParsedArgs["flags"]): void {
   const errors: string[] = [];
+  const { actor, actorType } = flags ? getActor(flags) : { actor: "AI", actorType: "ai" as ActorType };
+  const extraEnvelope = flags
+    ? Buffer.byteLength(
+        JSON.stringify({
+          title: getStr(flags, "title") ?? "",
+          caption: getStr(flags, "caption") ?? null,
+          sourcePath: getStr(flags, "source-path") ?? null,
+          badge: getStr(flags, "badge") ?? null,
+          pairGroup: getStr(flags, "group") ?? null,
+          slotKey: getStr(flags, "slot") ?? null,
+          sectionTitle: getStr(flags, "section") ?? null,
+          revisionLabel: getStr(flags, "revision-label") ?? "After",
+          commitSha: getStr(flags, "commit") ?? "0".repeat(40),
+          actor,
+          actorType,
+        })
+      ) + 512
+    : 2048;
   for (const fp of filePaths) {
     const abs = path.resolve(fp);
     if (!fs.existsSync(abs)) {
@@ -52,7 +70,7 @@ function validateImageFilesUpFront(filePaths: string[]): void {
     }
     try {
       const stat = fs.statSync(abs);
-      const encodedBytes = estimateEncodedUploadBytes(stat.size);
+      const encodedBytes = estimateEncodedUploadBytes(stat.size, extraEnvelope);
       if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
         errors.push(
           `File "${path.basename(abs)}" encoded upload payload (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
@@ -846,7 +864,11 @@ interface ValidatedBatch {
   normalizedArchiveSlots: BatchArchiveEntry[];
 }
 
-function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
+function validateBatchManifest(
+  raw: unknown,
+  baseDir: string,
+  cliFlags: ParsedArgs["flags"] = {}
+): ValidatedBatch {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Invalid batch manifest: root must be a JSON object.");
   }
@@ -886,7 +908,6 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
     if (!Array.isArray(manifest.columns)) {
       errors.push('Manifest "columns" must be an array of section lists.');
     } else {
-      const seenColSections = new Set<string>();
       const cols: string[][] = [];
       manifest.columns.forEach((col, colIdx) => {
         const list = Array.isArray(col)
@@ -904,12 +925,6 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
             errors.push(`columns[${colIdx}][${ordIdx}] must be a non-empty section title string.`);
             return;
           }
-          const s = slugify(name);
-          if (seenColSections.has(s)) {
-            errors.push(`Section "${name}" appears more than once in "columns".`);
-            return;
-          }
-          seenColSections.add(s);
           colNames.push(name.trim());
         });
         if (colNames.length > 0) cols.push(colNames);
@@ -1080,13 +1095,19 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         if (entry.height !== undefined && (typeof entry.height !== "number" || !Number.isFinite(entry.height) || entry.height <= 0)) {
           errors.push(`Batch item ${label} has an invalid "height".`);
         }
+        if (
+          entry.section !== undefined &&
+          entry.section !== null &&
+          (typeof entry.section !== "string" || !entry.section.trim())
+        ) {
+          errors.push(`Batch item ${label} has an invalid "section" (must be a non-empty string).`);
+        }
         const entryRecord = entry as unknown as Record<string, unknown>;
         for (const strField of [
           "caption",
           "sourcePath",
           "badge",
           "group",
-          "section",
           "revisionLabel",
           "commitSha",
           "beforeCommitSha",
@@ -1176,7 +1197,14 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         fileErrors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
       }
     }
-    // Check full JSON request size (base64 + item metadata envelope) against the 80 MiB server limit
+    // Check full JSON request size (base64 + actual resolved item/actor metadata) against the 80 MiB server limit
+    const resolvedActorFlags: ParsedArgs["flags"] = { ...cliFlags };
+    if (!resolvedActorFlags.author && typeof manifest.author === "string" && manifest.author) {
+      resolvedActorFlags.author = manifest.author;
+    }
+    const { actor: resolvedActor, actorType: resolvedActorType } = getActor(resolvedActorFlags);
+    const resolvedDefaultCommit =
+      getStr(cliFlags, "commit") || (typeof manifest.commitSha === "string" ? manifest.commitSha : null) || "0".repeat(40);
     for (const entry of manifest.items || []) {
       if (entry.refSlotKey || entry.refSection) continue;
       const entryFiles = [entry.file, entry.beforeFile, entry.afterFile].filter(
@@ -1192,26 +1220,26 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
               dataBase64: "",
               filename: path.basename(abs),
               title: entry.title ?? "",
-              caption: entry.caption ?? null,
-              sourcePath: entry.sourcePath ?? null,
-              badge: entry.badge ?? null,
-              pairGroup: entry.group ?? null,
+              ...(entry.caption !== undefined ? { caption: entry.caption } : {}),
+              ...(entry.sourcePath !== undefined ? { sourcePath: entry.sourcePath } : {}),
+              ...(entry.badge !== undefined ? { badge: entry.badge } : {}),
+              ...(entry.group !== undefined ? { pairGroup: entry.group } : {}),
               slotKey: entry.slotKey ?? null,
               replaceItemId: "item_000000000000",
-              sectionTitle: entry.section ?? null,
+              ...(entry.section !== undefined ? { sectionTitle: entry.section } : {}),
               layout: "column",
               revisionLabel: entry.revisionLabel || "After",
-              commitSha: entry.commitSha || entry.beforeCommitSha || "0".repeat(40),
+              commitSha: entry.commitSha || entry.beforeCommitSha || resolvedDefaultCommit,
               seedIfEmpty: true,
               fitSection: true,
               x: entry.x ?? 0,
               y: entry.y ?? 0,
               width: entry.width ?? 0,
               height: entry.height ?? 0,
-              actor: "AI",
-              actorType: "ai",
+              actor: resolvedActor,
+              actorType: resolvedActorType,
             })
-          ) + 256;
+          ) + 128;
         const encodedBytes = estimateEncodedUploadBytes(info.byteSize, envelopeBytes);
         if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
           fileErrors.push(
@@ -1920,7 +1948,7 @@ export async function main(argv: string[]): Promise<void> {
       }
 
       // Validate ALL image files up front before creating/mutating any board state
-      validateImageFilesUpFront(beforeFile ? [beforeFile, files[0]] : files);
+      validateImageFilesUpFront(beforeFile ? [beforeFile, files[0]] : files, flags);
 
       const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
       const { actor, actorType } = getActor(flags);
@@ -2042,7 +2070,8 @@ export async function main(argv: string[]): Promise<void> {
       // Validate manifest schema and ALL referenced image files BEFORE mutating Pinboard (atomic pre-flight check)
       const { manifest, fileInfoByPath, normalizedColumns, normalizedArchiveSlots } = validateBatchManifest(
         parsedManifest,
-        baseDir
+        baseDir,
+        flags
       );
 
       const mergedFlags: ParsedArgs["flags"] = { ...flags };
@@ -2066,8 +2095,10 @@ export async function main(argv: string[]): Promise<void> {
           explicitArchives.set(a.slotKey, a);
         }
       }
-      const archiveOmitted = manifest.archiveOmitted === true || getBool(flags, "archive-omitted");
-      const fitSections = manifest.fitSections === true || getBool(flags, "fit-sections");
+      const archiveOmitted =
+        "archive-omitted" in flags ? getBool(flags, "archive-omitted") : manifest.archiveOmitted === true;
+      const fitSections =
+        "fit-sections" in flags ? getBool(flags, "fit-sections") : manifest.fitSections === true;
 
       // Load existing page detail read-only for pre-flight validation, preview, and omitted-slot checks
       const existingDetail = await tryLoadExistingPageDetail(config, mergedFlags);
@@ -2687,6 +2718,30 @@ export async function main(argv: string[]): Promise<void> {
         return ordered;
       };
 
+      // Precompute final section ID per slotKey across all notes & items so reference preview comparison
+      // is completely independent of manifest order (even when a referenced reference moves sections).
+      const finalSectionIdBySlot = new Map<string, string | null>();
+      for (const it of existingActiveItems) {
+        if (it.slotKey) finalSectionIdBySlot.set(it.slotKey, it.sectionId ?? null);
+      }
+      for (const n of manifest.notes || []) {
+        if (!n.slotKey) continue;
+        const ex = existingBySlot.get(n.slotKey);
+        finalSectionIdBySlot.set(
+          n.slotKey,
+          n.section !== undefined ? resolveSectionIdByTitle(n.section) : (ex?.sectionId ?? null)
+        );
+      }
+      for (const it of manifest.items || []) {
+        if (!it.slotKey) continue;
+        const ex = existingBySlot.get(it.slotKey);
+        finalSectionIdBySlot.set(
+          it.slotKey,
+          it.section !== undefined ? resolveSectionIdByTitle(it.section) : (ex?.sectionId ?? null)
+        );
+      }
+      const normOptStr = (v?: string | null): string | null => (v ? v : null);
+
       const projectEntry = (entry: ManifestItemEntry) => {
         const existing = entry.slotKey ? existingBySlot.get(entry.slotKey) : undefined;
         const isRef = Boolean(entry.refSlotKey || entry.refSection);
@@ -2739,17 +2794,9 @@ export async function main(argv: string[]): Promise<void> {
             if (entry.refSection) {
               expectedRefSectionId = resolveSectionIdByTitle(entry.refSection);
             } else if (nextRefSlotKey) {
-              let projectedTargetSecId: string | null | undefined;
-              for (const p of projectedById.values()) {
-                if (p.slotKey === nextRefSlotKey) {
-                  projectedTargetSecId = p.sectionId;
-                  break;
-                }
-              }
-              expectedRefSectionId =
-                projectedTargetSecId !== undefined
-                  ? projectedTargetSecId
-                  : (existingBySlot.get(nextRefSlotKey)?.sectionId ?? null);
+              expectedRefSectionId = finalSectionIdBySlot.has(nextRefSlotKey)
+                ? finalSectionIdBySlot.get(nextRefSlotKey)!
+                : (existingBySlot.get(nextRefSlotKey)?.sectionId ?? null);
             }
             const targetSecChanged = expectedRefSectionId !== (existing.refSectionId ?? null);
             const geomChanged =
@@ -2761,12 +2808,12 @@ export async function main(argv: string[]): Promise<void> {
               wasArchived ||
               sectionChanged ||
               geomChanged ||
-              existing.title !== entry.title ||
+              existing.title !== entry.title.trim() ||
               targetSlotChanged ||
               targetSecChanged ||
-              (entry.caption !== undefined && (existing.caption ?? null) !== entry.caption) ||
-              (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
-              (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group);
+              (entry.caption !== undefined && (existing.caption ?? null) !== normOptStr(entry.caption)) ||
+              (entry.badge !== undefined && (existing.badge ?? null) !== normOptStr(entry.badge)) ||
+              (entry.group !== undefined && (existing.pairGroup ?? null) !== normOptStr(entry.group));
             const info = {
               kind: "reference",
               itemId: existing.id,
@@ -2881,11 +2928,11 @@ export async function main(argv: string[]): Promise<void> {
             projectedH !== existing.height;
           const metadataChanged =
             geomChanged ||
-            (entry.title && entry.title !== existing.title) ||
-            (entry.caption !== undefined && (existing.caption ?? null) !== entry.caption) ||
-            (entry.sourcePath !== undefined && (existing.sourcePath ?? null) !== entry.sourcePath) ||
-            (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
-            (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group) ||
+            (entry.title && entry.title.trim() !== existing.title) ||
+            (entry.caption !== undefined && (existing.caption ?? null) !== normOptStr(entry.caption)) ||
+            (entry.sourcePath !== undefined && (existing.sourcePath ?? null) !== normOptStr(entry.sourcePath)) ||
+            (entry.badge !== undefined && (existing.badge ?? null) !== normOptStr(entry.badge)) ||
+            (entry.group !== undefined && (existing.pairGroup ?? null) !== normOptStr(entry.group)) ||
             (entry.section !== undefined && targetSecId !== (existing.sectionId ?? null));
 
           const nextImgPairGroup = entry.group !== undefined ? entry.group : (existing.pairGroup ?? null);
@@ -3580,10 +3627,16 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
+      // Refresh published items after auto-layout, section fitting, and referrer section sync
+      // so the batch output reflects final persisted coordinates and reference destinations.
+      const finalDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+      const finalById = new Map(finalDetail.items.map((it) => [it.id, it]));
+      const finalItems = createdItems.map((it) => finalById.get(it.id) ?? it);
+
       commitBinding();
       const url = buildPageUrl(config, project, page!);
       const humanOut = [
-        `Published ${createdItems.length} item(s)${archivedItemsResult.length > 0 ? ` and archived ${archivedItemsResult.length} slot(s)` : ""} on "${page!.title}".`,
+        `Published ${finalItems.length} item(s)${archivedItemsResult.length > 0 ? ` and archived ${archivedItemsResult.length} slot(s)` : ""} on "${page!.title}".`,
         `Open in browser: ${url}`,
         ...(publishWarnings.length > 0 ? ["", "Warnings:", ...publishWarnings.map((w) => `  - ${w}`)] : []),
       ].join("\n");
@@ -3594,8 +3647,8 @@ export async function main(argv: string[]): Promise<void> {
           project,
           page,
           url,
-          count: createdItems.length,
-          items: createdItems,
+          count: finalItems.length,
+          items: finalItems,
           ...(archivedItemsResult.length > 0 ? { archived: archivedItemsResult } : {}),
           ...(remainingOverflows.length > 0 ? { sectionOverflows: remainingOverflows } : {}),
           ...(publishWarnings.length > 0 ? { warnings: publishWarnings } : {}),

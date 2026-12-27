@@ -47,7 +47,14 @@ export function parseArgs(argv: string[]): ParsedArgs {
       } else {
         key = token.slice(2);
         if (BOOLEAN_FLAGS.has(key)) {
-          val = true;
+          const next = argv[i + 1];
+          const nextLower = next !== undefined ? next.trim().toLowerCase() : "";
+          if (nextLower === "true" || nextLower === "false") {
+            val = nextLower === "true";
+            i++;
+          } else {
+            val = true;
+          }
         } else {
           const next = argv[i + 1];
           if (next !== undefined && !next.startsWith("--")) {

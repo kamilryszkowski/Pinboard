@@ -1312,11 +1312,12 @@ export class PinboardDB {
           // Still apply any non-null metadata updates (title/caption/sourcePath/badge/pairGroup/sectionId)
           // and unarchive if this slot had been archived previously
           const wasArchived = Boolean(existing.archivedAt);
-          const nextTitle = input.title || existing.title;
-          const nextCaption = input.caption !== undefined ? input.caption : existing.caption;
-          const nextSourcePath = input.sourcePath !== undefined ? input.sourcePath : existing.sourcePath;
-          const nextBadge = input.badge !== undefined ? input.badge : existing.badge;
-          const nextPairGroup = input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup;
+          const normOpt = (v?: string | null): string | null => (v ? v : null);
+          const nextTitle = (input.title || existing.title).trim();
+          const nextCaption = input.caption !== undefined ? normOpt(input.caption) : existing.caption;
+          const nextSourcePath = input.sourcePath !== undefined ? normOpt(input.sourcePath) : existing.sourcePath;
+          const nextBadge = input.badge !== undefined ? normOpt(input.badge) : existing.badge;
+          const nextPairGroup = input.pairGroup !== undefined ? normOpt(input.pairGroup) : existing.pairGroup;
           const nextSectionId = input.sectionId !== undefined ? input.sectionId : existing.sectionId;
           const dedupWidth =
             input.width !== undefined
@@ -1436,10 +1437,11 @@ export class PinboardDB {
           ? Math.max(1, Math.round(newWidth * aspect))
           : display.height);
 
-      const nextCaption = input.caption !== undefined ? input.caption : existing.caption;
-      const nextSourcePath = input.sourcePath !== undefined ? input.sourcePath : existing.sourcePath;
-      const nextBadge = input.badge !== undefined ? input.badge : existing.badge;
-      const nextPairGroup = input.pairGroup !== undefined ? input.pairGroup : existing.pairGroup;
+      const normOpt = (v?: string | null): string | null => (v ? v : null);
+      const nextCaption = input.caption !== undefined ? normOpt(input.caption) : existing.caption;
+      const nextSourcePath = input.sourcePath !== undefined ? normOpt(input.sourcePath) : existing.sourcePath;
+      const nextBadge = input.badge !== undefined ? normOpt(input.badge) : existing.badge;
+      const nextPairGroup = input.pairGroup !== undefined ? normOpt(input.pairGroup) : existing.pairGroup;
       const nextSectionId = input.sectionId !== undefined ? input.sectionId : existing.sectionId;
 
       this.db
@@ -1955,11 +1957,12 @@ export class PinboardDB {
     const actor = patch.actor || "You";
     const actorType: ActorType = patch.actorType || "human";
 
+    const normOpt = (v?: string | null): string | null => (v ? v : null);
     const title = patch.title !== undefined ? patch.title.trim() : existing.title;
-    const caption = patch.caption !== undefined ? patch.caption : existing.caption;
-    const sourcePath = patch.sourcePath !== undefined ? patch.sourcePath : existing.sourcePath;
-    const badge = patch.badge !== undefined ? patch.badge : existing.badge;
-    const pairGroup = patch.pairGroup !== undefined ? patch.pairGroup : existing.pairGroup;
+    const caption = patch.caption !== undefined ? normOpt(patch.caption) : existing.caption;
+    const sourcePath = patch.sourcePath !== undefined ? normOpt(patch.sourcePath) : existing.sourcePath;
+    const badge = patch.badge !== undefined ? normOpt(patch.badge) : existing.badge;
+    const pairGroup = patch.pairGroup !== undefined ? normOpt(patch.pairGroup) : existing.pairGroup;
     const sectionId = patch.sectionId !== undefined ? patch.sectionId : existing.sectionId;
     if (sectionId && sectionId !== existing.sectionId) {
       const sec = this.getSection(sectionId);
