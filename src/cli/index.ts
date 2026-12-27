@@ -2012,44 +2012,69 @@ export async function main(argv: string[]): Promise<void> {
       const existingSectionById = new Map<string, Section>(
         (existingDetail?.sections || []).map((s) => [s.id, s])
       );
-      const existingSectionSlugs = new Set<string>();
-      const existingSectionIds = new Set<string>();
-      for (const s of existingDetail?.sections || []) {
-        existingSectionIds.add(s.id);
-        existingSectionSlugs.add(s.slug);
-        existingSectionSlugs.add(slugify(s.title));
-      }
-      const findExistingSectionByName = (name: string): Section | undefined => {
-        const trimmed = name.trim();
+      // Project existing + newly ensured sections using the exact geometry & alias lookup of db.ensureSection
+      // BEFORE running preflight so `refSection` and `columns` validate against the exact resolved section set!
+      const projectedSections: Array<Pick<Section, "id" | "slug" | "title" | "x" | "y" | "width" | "height">> = (
+        existingDetail?.sections || []
+      ).map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        title: s.title,
+        x: s.x,
+        y: s.y,
+        width: s.width,
+        height: s.height,
+      }));
+      const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
+      const findProjectedSectionByName = (title: string) => {
+        const trimmed = title.trim();
         const lower = trimmed.toLowerCase();
         const sSlug = slugify(trimmed);
-        const list = existingDetail?.sections || [];
         return (
-          list.find((s) => s.id === trimmed) ||
-          list.find((s) => s.slug === sSlug) ||
-          list.find((s) => s.title.trim().toLowerCase() === lower) ||
-          list.find((s) => slugify(s.title) === sSlug)
+          projectedSections.find((s) => s.id === trimmed) ||
+          projectedSections.find((s) => s.slug === sSlug) ||
+          projectedSections.find((s) => s.title.trim().toLowerCase() === lower) ||
+          projectedSections.find((s) => slugify(s.title) === sSlug)
         );
       };
+      const ensureProjectedSection = (title: string) => {
+        if (findProjectedSectionByName(title)) return;
+        const sSlug = slugify(title);
+        const bottoms: number[] = projectedSections.map((s) => s.y + s.height);
+        for (const it of existingActiveItems) {
+          if (!it.sectionId) bottoms.push(it.y + it.height + 76);
+        }
+        const defaultY = bottoms.length > 0 ? Math.max(...bottoms) + 120 : 80;
+        const synthSec = {
+          id: `new_sec_${projectedSections.length}`,
+          slug: sSlug,
+          title: title.trim(),
+          x: 80,
+          y: defaultY,
+          width: 960,
+          height: 560,
+        };
+        projectedSections.push(synthSec);
+        projectedSectionById.set(synthSec.id, synthSec);
+      };
+      for (const sec of manifest.sections || []) ensureProjectedSection(sec.title);
+      for (const colNames of normalizedColumns || []) {
+        for (const name of colNames) ensureProjectedSection(name);
+      }
+      for (const n of manifest.notes || []) {
+        if (n.section) ensureProjectedSection(n.section);
+      }
+      for (const it of manifest.items || []) {
+        if (it.section) ensureProjectedSection(it.section);
+      }
 
-      // Collect all slotKeys and section slugs that will exist once this batch runs
+      // Collect all slotKeys that will exist once this batch runs
       const manifestSlotKeys = new Set<string>();
       for (const n of manifest.notes || []) {
         if (n.slotKey) manifestSlotKeys.add(n.slotKey);
       }
       for (const it of manifest.items || []) {
         if (it.slotKey) manifestSlotKeys.add(it.slotKey);
-      }
-      const manifestSectionSlugs = new Set<string>(existingSectionSlugs);
-      for (const sec of manifest.sections || []) manifestSectionSlugs.add(slugify(sec.title));
-      for (const col of normalizedColumns || []) {
-        for (const secName of col) manifestSectionSlugs.add(slugify(secName));
-      }
-      for (const it of manifest.items || []) {
-        if (it.section) manifestSectionSlugs.add(slugify(it.section));
-      }
-      for (const n of manifest.notes || []) {
-        if (n.section) manifestSectionSlugs.add(slugify(n.section));
       }
 
       // Compute the exact final active slot set (after explicit archives & archiveOmitted)
@@ -2081,8 +2106,8 @@ export async function main(argv: string[]): Promise<void> {
         const seenResolvedColSections = new Map<string, string>();
         for (const colNames of normalizedColumns) {
           for (const name of colNames) {
-            const existingSec = findExistingSectionByName(name);
-            const canonicalKey = existingSec ? `id:${existingSec.id}` : `slug:${slugify(name)}`;
+            const resolvedSec = findProjectedSectionByName(name);
+            const canonicalKey = resolvedSec ? `id:${resolvedSec.id}` : `slug:${slugify(name)}`;
             const prevName = seenResolvedColSections.get(canonicalKey);
             if (prevName) {
               preflightErrors.push(
@@ -2147,11 +2172,7 @@ export async function main(argv: string[]): Promise<void> {
         } else if (entry.slotKey && refEdgeBySlot.has(entry.slotKey)) {
           refEdgeBySlot.delete(entry.slotKey);
         }
-        if (
-          entry.refSection &&
-          !existingSectionIds.has(entry.refSection.trim()) &&
-          !manifestSectionSlugs.has(slugify(entry.refSection))
-        ) {
+        if (entry.refSection && !findProjectedSectionByName(entry.refSection)) {
           preflightErrors.push(
             `Reference item "${entry.title}" points to unknown refSection "${entry.refSection}" (not in batch or existing page).`
           );
@@ -2233,61 +2254,6 @@ export async function main(argv: string[]): Promise<void> {
         y: number;
         width: number;
         height: number;
-      }
-
-      // Project existing + newly ensured sections using the exact geometry of db.ensureSection
-      const projectedSections: Array<Pick<Section, "id" | "slug" | "title" | "x" | "y" | "width" | "height">> = (
-        existingDetail?.sections || []
-      ).map((s) => ({
-        id: s.id,
-        slug: s.slug,
-        title: s.title,
-        x: s.x,
-        y: s.y,
-        width: s.width,
-        height: s.height,
-      }));
-      const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
-      const findProjectedSectionByName = (title: string) => {
-        const trimmed = title.trim();
-        const lower = trimmed.toLowerCase();
-        const sSlug = slugify(trimmed);
-        return (
-          projectedSections.find((s) => s.id === trimmed) ||
-          projectedSections.find((s) => s.slug === sSlug) ||
-          projectedSections.find((s) => s.title.trim().toLowerCase() === lower) ||
-          projectedSections.find((s) => slugify(s.title) === sSlug)
-        );
-      };
-      const ensureProjectedSection = (title: string) => {
-        if (findProjectedSectionByName(title)) return;
-        const sSlug = slugify(title);
-        const bottoms: number[] = projectedSections.map((s) => s.y + s.height);
-        for (const it of existingActiveItems) {
-          if (!it.sectionId) bottoms.push(it.y + it.height + 76);
-        }
-        const defaultY = bottoms.length > 0 ? Math.max(...bottoms) + 120 : 80;
-        const synthSec = {
-          id: `new_sec_${projectedSections.length}`,
-          slug: sSlug,
-          title: title.trim(),
-          x: 80,
-          y: defaultY,
-          width: 960,
-          height: 560,
-        };
-        projectedSections.push(synthSec);
-        projectedSectionById.set(synthSec.id, synthSec);
-      };
-      for (const sec of manifest.sections || []) ensureProjectedSection(sec.title);
-      for (const colNames of normalizedColumns || []) {
-        for (const name of colNames) ensureProjectedSection(name);
-      }
-      for (const n of manifest.notes || []) {
-        if (n.section) ensureProjectedSection(n.section);
-      }
-      for (const it of manifest.items || []) {
-        if (it.section) ensureProjectedSection(it.section);
       }
 
       const resolveSectionIdByTitle = (title?: string | null): string | null => {

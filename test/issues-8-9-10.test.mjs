@@ -3544,4 +3544,83 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
       /resolves to the same section/i
     );
   });
+
+  it("Round 15 review regressions: slugified section ID in refSection rejected before archiving, unchanged references preserve custom dimensions", () => {
+    // 1. High: Supplying existing section ID in `columns` + its hyphenated form in `refSection` + `archiveSlots`
+    //    must abort in preflight BEFORE archiving any slots
+    const r15Init = path.join(tmpRoot, "r15-sec-init.json");
+    fs.writeFileSync(
+      r15Init,
+      JSON.stringify({
+        page: "r15-ref-sec-preflight",
+        sections: [{ title: "Checkout" }],
+        notes: [{ slotKey: "keep-alive", section: "Checkout", title: "Keep Alive", body: "Must not be archived" }],
+      })
+    );
+    runJson(["batch", "--manifest", r15Init]);
+    const r15Exp = runJson(["export", "--page", "r15-ref-sec-preflight", "--format", "json"]);
+    const realSecId = r15Exp.sections.find((s) => s.title === "Checkout").id;
+    const hyphenatedSecId = realSecId.replace(/_/g, "-");
+
+    const r15BadRef = path.join(tmpRoot, "r15-bad-ref.json");
+    fs.writeFileSync(
+      r15BadRef,
+      JSON.stringify({
+        page: "r15-ref-sec-preflight",
+        columns: [[realSecId]],
+        archiveSlots: ["keep-alive"],
+        items: [{ refSection: hyphenatedSecId, slotKey: "bad-ptr", title: "Bad Ptr" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r15BadRef, "--dry-run", "--json"]),
+      /unknown refSection/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r15BadRef, "--json"]),
+      /unknown refSection/i
+    );
+    // Verify `keep-alive` was NOT archived
+    const r15After = runJson(["export", "--page", "r15-ref-sec-preflight", "--format", "json"]);
+    assert.equal(r15After.items.some((i) => i.slotKey === "keep-alive"), true);
+
+    // 2. Major: Replaying a custom-sized 255x185 reference without width/height preserves 255x185 (no resize to 380x150)
+    const r15RefDimInit = path.join(tmpRoot, "r15-ref-dim-init.json");
+    fs.writeFileSync(
+      r15RefDimInit,
+      JSON.stringify({
+        page: "r15-ref-dims",
+        sections: [{ title: "RefSec" }],
+        notes: [{ slotKey: "target-n", section: "RefSec", title: "Target", body: "Dest" }],
+        items: [
+          {
+            refSlotKey: "target-n",
+            section: "RefSec",
+            slotKey: "custom-ref",
+            title: "Custom Ref",
+            width: 255,
+            height: 185,
+          },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r15RefDimInit]);
+
+    const r15RefReplay = path.join(tmpRoot, "r15-ref-dim-replay.json");
+    fs.writeFileSync(
+      r15RefReplay,
+      JSON.stringify({
+        page: "r15-ref-dims",
+        autoLayout: false,
+        items: [{ refSlotKey: "target-n", section: "RefSec", slotKey: "custom-ref", title: "Custom Ref" }],
+      })
+    );
+    const replayPrev = runJson(["batch", "--manifest", r15RefReplay, "--dry-run"]);
+    assert.equal(replayPrev.summary.unchanged, 1);
+    assert.equal(replayPrev.sectionOverflows, undefined);
+    const replayPub = runJson(["batch", "--manifest", r15RefReplay]);
+    assert.equal(replayPub.items[0].width, 255);
+    assert.equal(replayPub.items[0].height, 185);
+    assert.equal(replayPub.sectionOverflows, undefined);
+  });
 });

@@ -1230,8 +1230,8 @@ async function handleRequest(
 
     const pairGroup = body.pairGroup !== undefined ? body.pairGroup : body.group;
     const existingRef = body.slotKey ? db.getItemBySlot(pageId, body.slotKey) : null;
-    const width = body.width ?? 380;
-    const height = body.height ?? 150;
+    const width = body.width ?? existingRef?.width ?? 380;
+    const height = body.height ?? existingRef?.height ?? 150;
     let x = body.x;
     let y = body.y;
     if (!existingRef && (x === undefined || y === undefined)) {
@@ -1256,8 +1256,8 @@ async function handleRequest(
         refSectionId,
         x,
         y,
-        width,
-        height,
+        width: existingRef ? body.width : width,
+        height: existingRef ? body.height : height,
         actor: body.actor,
         actorType: body.actorType,
       });
