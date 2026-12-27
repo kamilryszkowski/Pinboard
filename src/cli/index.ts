@@ -544,7 +544,9 @@ async function resolveExistingProjectAndPage(
 
   const target = parseCanonicalPageTarget(pageInput, flagParent);
   validateUrlPageConflict(project.pages, flagPage, flagParent, urlParsed.page);
-  const page = findMatchingPageInProject(project.pages, target, { strictPath: opts?.strictPath });
+  const page = findMatchingPageInProject(project.pages, target, {
+    strictPath: Boolean(opts?.strictPath || rawUrl),
+  });
   if (!page) {
     throw new TargetNotFoundError(`Page not found: ${project.slug}/${target.canonicalPath}`);
   }
@@ -2011,10 +2013,24 @@ export async function main(argv: string[]): Promise<void> {
         (existingDetail?.sections || []).map((s) => [s.id, s])
       );
       const existingSectionSlugs = new Set<string>();
+      const existingSectionIds = new Set<string>();
       for (const s of existingDetail?.sections || []) {
+        existingSectionIds.add(s.id);
         existingSectionSlugs.add(s.slug);
         existingSectionSlugs.add(slugify(s.title));
       }
+      const findExistingSectionByName = (name: string): Section | undefined => {
+        const trimmed = name.trim();
+        const lower = trimmed.toLowerCase();
+        const sSlug = slugify(trimmed);
+        const list = existingDetail?.sections || [];
+        return (
+          list.find((s) => s.id === trimmed) ||
+          list.find((s) => s.slug === sSlug) ||
+          list.find((s) => s.title.trim().toLowerCase() === lower) ||
+          list.find((s) => slugify(s.title) === sSlug)
+        );
+      };
 
       // Collect all slotKeys and section slugs that will exist once this batch runs
       const manifestSlotKeys = new Set<string>();
@@ -2057,8 +2073,27 @@ export async function main(argv: string[]): Promise<void> {
         }
       }
 
-      // Validate slot kind compatibility, active reference destinations, and reference acyclicity up front
+      // Validate slot kind compatibility, active reference destinations, reference acyclicity,
+      // and resolved section uniqueness in `columns` up front
       const preflightErrors: string[] = [];
+
+      if (normalizedColumns) {
+        const seenResolvedColSections = new Map<string, string>();
+        for (const colNames of normalizedColumns) {
+          for (const name of colNames) {
+            const existingSec = findExistingSectionByName(name);
+            const canonicalKey = existingSec ? `id:${existingSec.id}` : `slug:${slugify(name)}`;
+            const prevName = seenResolvedColSections.get(canonicalKey);
+            if (prevName) {
+              preflightErrors.push(
+                `Section "${name}" resolves to the same section as "${prevName}" and cannot appear more than once in "columns".`
+              );
+            } else {
+              seenResolvedColSections.set(canonicalKey, name);
+            }
+          }
+        }
+      }
 
       for (const note of manifest.notes || []) {
         if (note.slotKey) {
@@ -2112,7 +2147,11 @@ export async function main(argv: string[]): Promise<void> {
         } else if (entry.slotKey && refEdgeBySlot.has(entry.slotKey)) {
           refEdgeBySlot.delete(entry.slotKey);
         }
-        if (entry.refSection && !manifestSectionSlugs.has(slugify(entry.refSection))) {
+        if (
+          entry.refSection &&
+          !existingSectionIds.has(entry.refSection.trim()) &&
+          !manifestSectionSlugs.has(slugify(entry.refSection))
+        ) {
           preflightErrors.push(
             `Reference item "${entry.title}" points to unknown refSection "${entry.refSection}" (not in batch or existing page).`
           );
@@ -2210,9 +2249,11 @@ export async function main(argv: string[]): Promise<void> {
       }));
       const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
       const findProjectedSectionByName = (title: string) => {
-        const lower = title.trim().toLowerCase();
-        const sSlug = slugify(title);
+        const trimmed = title.trim();
+        const lower = trimmed.toLowerCase();
+        const sSlug = slugify(trimmed);
         return (
+          projectedSections.find((s) => s.id === trimmed) ||
           projectedSections.find((s) => s.slug === sSlug) ||
           projectedSections.find((s) => s.title.trim().toLowerCase() === lower) ||
           projectedSections.find((s) => slugify(s.title) === sSlug)
@@ -3489,7 +3530,10 @@ export async function main(argv: string[]): Promise<void> {
             getStr(flags, "repo-path")
         );
         if (targetId && (slotKey || hasTargetFlags)) {
-          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          const { page } = await resolveExistingProjectAndPage(config, flags, {
+            requirePage: true,
+            strictPath: true,
+          });
           expectedPageId = page!.id;
           const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
           const all = [...detail.items, ...(detail.archivedItems || [])];
@@ -3505,7 +3549,10 @@ export async function main(argv: string[]): Promise<void> {
             );
           }
         } else if (!targetId && slotKey) {
-          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          const { page } = await resolveExistingProjectAndPage(config, flags, {
+            requirePage: true,
+            strictPath: true,
+          });
           expectedPageId = page!.id;
           const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
           const all = [...detail.items, ...(detail.archivedItems || [])];

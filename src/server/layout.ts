@@ -1,5 +1,5 @@
 import type { CanvasItem, Section, SectionOverflowItem, SectionOverflowReport } from "../shared/types.js";
-import { computeDisplaySize, slugify } from "../shared/utils.js";
+import { computeDisplaySize } from "../shared/utils.js";
 import type { PinboardDB } from "./db.js";
 
 export const SECTION_PAD_X = 48;
@@ -420,12 +420,10 @@ export function autoLayoutPage(
 ): void {
   // Apply explicit column ordering onto matching sections if provided
   if (opts?.columns && opts.columns.length > 0) {
-    const existingSections = db.listSections(pageId);
-    const bySlug = new Map(existingSections.map((s) => [s.slug, s]));
     for (let colIdx = 0; colIdx < opts.columns.length; colIdx++) {
       const colNames = opts.columns[colIdx];
       for (let ord = 0; ord < colNames.length; ord++) {
-        const sec = bySlug.get(slugify(colNames[ord]));
+        const sec = db.findSectionByNameOrSlug(pageId, colNames[ord]);
         if (sec) {
           db.updateSection(sec.id, {
             columnIndex: colIdx,

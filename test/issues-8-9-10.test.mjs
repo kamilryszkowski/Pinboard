@@ -2467,7 +2467,7 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     runJson(["batch", "--manifest", amb2]);
     assert.throws(
       () => runCli(["item", "archive", "--page", "r8-review", "--slot", "common"]),
-      /Ambiguous --page/i
+      /Page not found|Ambiguous --page/i
     );
 
     // 3. Critical: SlotKey whitespace trimming prevents duplicate "k" and " k " slots
@@ -3442,5 +3442,106 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(aliasPub.items.find((i) => i.slotKey === "pay-ref").refSectionId, chkSecId);
     const afterAlias = runJson(["export", "--page", "r13-sec-alias", "--format", "json"]);
     assert.equal(afterAlias.sections.length, 1, "Using slug alias of renamed section must not create a duplicate section");
+  });
+
+  it("Round 14 review regressions: strict standalone archive/unarchive URL resolution, section ID parity in preview & preflight, duplicate renamed-section alias in columns", async () => {
+    // 1. Critical: Standalone item archive/unarchive with explicit URL /p/shop/review must NOT touch team/flow/review
+    const r14Init = path.join(tmpRoot, "r14-nested.json");
+    fs.writeFileSync(
+      r14Init,
+      JSON.stringify({
+        project: "r14-shop",
+        page: "team/flow/review",
+        notes: [{ slotKey: "checkout", title: "Checkout Card", body: "Nested card" }],
+      })
+    );
+    runJson(["batch", "--manifest", r14Init]);
+    const wrongUrl = `${baseUrl}/p/r14-shop/review`;
+    assert.throws(
+      () => runCli(["item", "archive", "--url", wrongUrl, "--slot", "checkout"]),
+      /Page not found/i
+    );
+    assert.throws(
+      () => runCli(["item", "archive", "--project", "r14-shop", "--page", "review", "--slot", "checkout"]),
+      /Page not found/i
+    );
+    // Verify nested card is untouched, and exact path archive + unarchive both succeed
+    const nestedCheck = runJson(["export", "--project", "r14-shop", "--page", "team/flow/review", "--format", "json"]);
+    assert.equal(nestedCheck.items.some((i) => i.slotKey === "checkout"), true);
+    const exactUrl = `${baseUrl}/p/r14-shop/team/flow/review`;
+    runJson(["item", "archive", "--url", exactUrl, "--slot", "checkout"]);
+    assert.throws(
+      () => runCli(["item", "unarchive", "--url", wrongUrl, "--slot", "checkout"]),
+      /Page not found/i
+    );
+    runJson(["item", "unarchive", "--url", exactUrl, "--slot", "checkout"]);
+
+    // 2. Major: Existing section ID passed as `section` reports unchanged (not revised) and works as `refSection`
+    const r14SecInit = path.join(tmpRoot, "r14-sec-id.json");
+    fs.writeFileSync(
+      r14SecInit,
+      JSON.stringify({
+        page: "r14-sec-id-page",
+        sections: [{ title: "Checkout" }],
+        notes: [{ slotKey: "s-note", section: "Checkout", title: "Note", body: "Body" }],
+      })
+    );
+    runJson(["batch", "--manifest", r14SecInit]);
+    const r14SecExp = runJson(["export", "--page", "r14-sec-id-page", "--format", "json"]);
+    const secId = r14SecExp.sections.find((s) => s.title === "Checkout").id;
+
+    const r14ById = path.join(tmpRoot, "r14-by-sec-id.json");
+    fs.writeFileSync(
+      r14ById,
+      JSON.stringify({
+        page: "r14-sec-id-page",
+        notes: [{ slotKey: "s-note", section: secId, title: "Note", body: "Body" }],
+        items: [{ refSection: secId, slotKey: "ref-by-id", title: "Jump By ID" }],
+      })
+    );
+    const byIdPrev = runJson(["batch", "--manifest", r14ById, "--dry-run"]);
+    assert.equal(byIdPrev.summary.unchanged, 1, "Existing section ID as `section` must preview as unchanged");
+    assert.equal(byIdPrev.summary.revised, 0);
+    assert.equal(byIdPrev.summary.new, 1, "Existing section ID as `refSection` must pass preflight");
+    const byIdPub = runJson(["batch", "--manifest", r14ById]);
+    assert.equal(byIdPub.items.find((i) => i.slotKey === "ref-by-id").refSectionId, secId);
+
+    // 3. Major: Renamed section aliases ("Checkout" & "Payment Details") in `columns` rejected atomically
+    const http = await import("node:http");
+    await new Promise((resolve, reject) => {
+      const payload = JSON.stringify({ title: "Payment Details" });
+      const req = http.request(
+        `${baseUrl}/api/sections/${encodeURIComponent(secId)}`,
+        {
+          method: "PATCH",
+          agent: false,
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", resolve);
+        }
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
+
+    const dupAliasCols = path.join(tmpRoot, "r14-dup-alias-cols.json");
+    fs.writeFileSync(
+      dupAliasCols,
+      JSON.stringify({
+        page: "r14-sec-id-page",
+        columns: [["Checkout"], ["Payment Details"]],
+        notes: [{ slotKey: "s-note", section: "Payment Details", title: "Note", body: "Body" }],
+      })
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", dupAliasCols, "--dry-run", "--json"]),
+      /resolves to the same section/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", dupAliasCols, "--json"]),
+      /resolves to the same section/i
+    );
   });
 });
