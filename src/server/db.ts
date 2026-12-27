@@ -292,14 +292,14 @@ export class PinboardDB {
     }
 
     // Collision-aware normalization of legacy whitespace-padded slot_key / ref_slot_key rows
-    const paddedRows = this.db
+    // (using JS .trim() so tabs, newlines, and Unicode whitespace are normalized, not just ASCII spaces)
+    const slottedRows = this.db
       .prepare(
         `SELECT id, page_id, slot_key, ref_slot_key FROM items
-         WHERE (slot_key IS NOT NULL AND slot_key != TRIM(slot_key))
-            OR (ref_slot_key IS NOT NULL AND ref_slot_key != TRIM(ref_slot_key))`
+         WHERE slot_key IS NOT NULL OR ref_slot_key IS NOT NULL`
       )
       .all() as Array<{ id: string; page_id: string; slot_key: string | null; ref_slot_key: string | null }>;
-    for (const row of paddedRows) {
+    for (const row of slottedRows) {
       if (row.slot_key !== null && row.slot_key !== row.slot_key.trim()) {
         const trimmed = row.slot_key.trim();
         if (trimmed) {
@@ -1163,14 +1163,15 @@ export class PinboardDB {
   getItemBySlot(pageId: string, slotKey: string): CanvasItem | null {
     const trimmed = slotKey.trim();
     if (!trimmed) return null;
-    const row = (this.db
+    const exactRow = this.db
       .prepare(`SELECT id FROM items WHERE page_id = ? AND slot_key = ?`)
-      .get(pageId, trimmed) ||
-      this.db
-        .prepare(`SELECT id FROM items WHERE page_id = ? AND TRIM(slot_key) = ?`)
-        .get(pageId, trimmed)) as { id: string } | undefined;
-    if (!row) return null;
-    return this.getItem(row.id);
+      .get(pageId, trimmed) as { id: string } | undefined;
+    if (exactRow) return this.getItem(exactRow.id);
+    const candidates = this.db
+      .prepare(`SELECT id, slot_key FROM items WHERE page_id = ? AND slot_key IS NOT NULL`)
+      .all(pageId) as Array<{ id: string; slot_key: string }>;
+    const legacy = candidates.find((r) => r.slot_key.trim() === trimmed);
+    return legacy ? this.getItem(legacy.id) : null;
   }
 
   saveAssetFile(buffer: Buffer, ext: string): { filename: string; contentHash: string } {
@@ -1218,7 +1219,8 @@ export class PinboardDB {
       input.naturalHeight > 0
     ) {
       const expectedH = Math.max(1, Math.round(input.width * (input.naturalHeight / input.naturalWidth)));
-      if (Math.abs(input.height - expectedH) > 2) {
+      const expectedW = Math.max(1, Math.round(input.height * (input.naturalWidth / input.naturalHeight)));
+      if (Math.abs(input.height - expectedH) > 2 && Math.abs(input.width - expectedW) > 2) {
         throw new Error(
           `Image "${input.title}" explicit dimensions (${input.width}x${input.height}) do not match its natural aspect ratio (${input.naturalWidth}x${input.naturalHeight}, expected height ~${expectedH}).`
         );

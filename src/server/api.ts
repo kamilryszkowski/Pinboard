@@ -841,7 +841,24 @@ async function handleRequest(
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : "Unsupported or invalid image file");
     }
-    const { filename: assetFilename, contentHash } = db.saveAssetFile(buffer, meta.ext);
+
+    // Validate explicit dimensions, sectionId ownership, and existing slot kind BEFORE saving assets or creating sections
+    const displaySize = computeDisplaySize(meta.width, meta.height);
+    if (
+      body.width !== undefined &&
+      body.height !== undefined &&
+      meta.width > 0 &&
+      meta.height > 0
+    ) {
+      const expectedH = Math.max(1, Math.round(body.width * (meta.height / meta.width)));
+      const expectedW = Math.max(1, Math.round(body.height * (meta.width / meta.height)));
+      if (Math.abs(body.height - expectedH) > 2 && Math.abs(body.width - expectedW) > 2) {
+        throw new HttpError(
+          400,
+          `Explicit image dimensions (${body.width}x${body.height}) do not match natural aspect ratio (${meta.width}x${meta.height}, expected height ~${expectedH}).`
+        );
+      }
+    }
 
     const hasSectionInput = body.sectionId !== undefined || body.sectionTitle !== undefined;
     let sectionId: string | null | undefined = hasSectionInput ? (body.sectionId ?? null) : undefined;
@@ -851,6 +868,22 @@ async function handleRequest(
         throw new HttpError(400, "Section does not belong to this page");
       }
     }
+
+    const existingForSlot =
+      body.replaceItemId
+        ? db.getItem(body.replaceItemId)
+        : body.slotKey
+          ? db.getItemBySlot(pageId, body.slotKey)
+          : null;
+    if (existingForSlot && existingForSlot.kind !== "image") {
+      throw new HttpError(
+        400,
+        `Slot "${existingForSlot.slotKey || existingForSlot.id}" already exists as kind "${existingForSlot.kind}" and cannot be updated as an image`
+      );
+    }
+
+    const { filename: assetFilename, contentHash } = db.saveAssetFile(buffer, meta.ext);
+
     if (!sectionId && body.sectionTitle) {
       const sec = db.ensureSection({
         pageId,
@@ -862,40 +895,16 @@ async function handleRequest(
       sectionId = sec.id;
     }
 
-    const displaySize = computeDisplaySize(meta.width, meta.height);
-    if (
-      body.width !== undefined &&
-      body.height !== undefined &&
-      meta.width > 0 &&
-      meta.height > 0
-    ) {
-      const expectedH = Math.max(1, Math.round(body.width * (meta.height / meta.width)));
-      if (Math.abs(body.height - expectedH) > 2) {
-        throw new HttpError(
-          400,
-          `Explicit image dimensions (${body.width}x${body.height}) do not match natural aspect ratio (${meta.width}x${meta.height}, expected height ~${expectedH}).`
-        );
-      }
-    }
-    const explicitWidth =
+    const placementWidth =
       body.width ??
       (body.height !== undefined && meta.height > 0
         ? Math.max(1, Math.round(body.height * (meta.width / meta.height)))
-        : undefined);
-    const explicitHeight =
+        : displaySize.width);
+    const placementHeight =
       body.height ??
       (body.width !== undefined && meta.width > 0
         ? Math.max(1, Math.round(body.width * (meta.height / meta.width)))
-        : undefined);
-    const width = explicitWidth ?? displaySize.width;
-    const height = explicitHeight ?? displaySize.height;
-
-    const existingForSlot =
-      body.replaceItemId
-        ? db.getItem(body.replaceItemId)
-        : body.slotKey
-          ? db.getItemBySlot(pageId, body.slotKey)
-          : null;
+        : displaySize.height);
 
     const pairGroup = body.pairGroup !== undefined ? body.pairGroup : body.group;
 
@@ -906,8 +915,8 @@ async function handleRequest(
         db,
         pageId,
         sectionId ?? null,
-        width,
-        height,
+        placementWidth,
+        placementHeight,
         body.layout || "column",
         pairGroup ?? null
       );
@@ -935,8 +944,8 @@ async function handleRequest(
         pairGroup,
         x,
         y,
-        width: explicitWidth,
-        height: explicitHeight,
+        width: body.width,
+        height: body.height,
         assetFilename,
         contentHash,
         mimeType: meta.mimeType,

@@ -2859,4 +2859,214 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(nmPrev2.summary.unchanged, 2);
     assert.equal(nmPrev2.summary.revised, 0);
   });
+
+  it("Round 10 review regressions: conflicting page ID/slug URL & /pages/<id>+parent, before/after differing aspect ratios, ultra-tall height-only sizing, atomic failed upload cleanup, legacy tab-padded slot upgrade, clearing Untitled section", async () => {
+    // 1. Critical: Conflicting --url /p/<proj>/page-abc + --page page_abc AND /pages/<id> --page <id> --parent wrong
+    const r10A = path.join(tmpRoot, "r10-pg-a.json");
+    fs.writeFileSync(
+      r10A,
+      JSON.stringify({
+        project: "r10-pg-conflict",
+        page: "real-a",
+        notes: [{ slotKey: "a-only", title: "A Only", body: "Page A" }],
+      })
+    );
+    const resA = runJson(["batch", "--manifest", r10A]);
+    const pageAId = resA.page.id;
+    const pageASlugified = pageAId.replace(/_/g, "-");
+
+    const r10B = path.join(tmpRoot, "r10-pg-b.json");
+    fs.writeFileSync(
+      r10B,
+      JSON.stringify({
+        project: "r10-pg-conflict",
+        page: pageASlugified,
+        notes: [{ slotKey: "b-only", title: "B Only", body: "Page B" }],
+      })
+    );
+    runJson(["batch", "--manifest", r10B]);
+
+    const r10ConflictBatch = path.join(tmpRoot, "r10-conflict-batch.json");
+    fs.writeFileSync(
+      r10ConflictBatch,
+      JSON.stringify({
+        archiveOmitted: true,
+        notes: [{ slotKey: "x", title: "X", body: "Should fail" }],
+      })
+    );
+    const urlB = `${baseUrl}/p/r10-pg-conflict/${pageASlugified}`;
+    assert.throws(
+      () => runCli(["batch", "--manifest", r10ConflictBatch, "--url", urlB, "--page", pageAId, "--dry-run", "--json"]),
+      /Conflicting targets/i
+    );
+    assert.throws(
+      () => runCli(["batch", "--manifest", r10ConflictBatch, "--url", urlB, "--page", pageAId, "--json"]),
+      /Conflicting targets/i
+    );
+    const urlPageA = `${baseUrl}/pages/${pageAId}`;
+    assert.throws(
+      () =>
+        runCli([
+          "batch",
+          "--manifest",
+          r10ConflictBatch,
+          "--url",
+          urlPageA,
+          "--page",
+          pageAId,
+          "--parent",
+          "wrong",
+          "--dry-run",
+          "--json",
+        ]),
+      /Conflicting targets/i
+    );
+    const pgAAfter = runJson(["export", "--project", "r10-pg-conflict", "--page", pageAId, "--format", "json"]);
+    assert.equal(pgAAfter.items.some((i) => i.slotKey === "a-only"), true);
+
+    // 2. Critical: Before (400x600) + After (400x800) with explicit after dimensions (200x400) succeeds cleanly
+    const imgBefore400x600 = path.join(tmpRoot, "r10-before-400x600.png");
+    const imgAfter400x800 = path.join(tmpRoot, "r10-after-400x800.png");
+    fs.writeFileSync(imgBefore400x600, makeSolidPng(400, 600, () => [180, 120, 40]));
+    fs.writeFileSync(imgAfter400x800, makeSolidPng(400, 800, () => [40, 160, 180]));
+    const baDiffAspect = path.join(tmpRoot, "r10-ba-diff-aspect.json");
+    fs.writeFileSync(
+      baDiffAspect,
+      JSON.stringify({
+        page: "r10-ba-aspect",
+        items: [
+          {
+            beforeFile: imgBefore400x600,
+            afterFile: imgAfter400x800,
+            slotKey: "ba-diff",
+            title: "Diff Aspect BA",
+            width: 200,
+            height: 400,
+          },
+        ],
+      })
+    );
+    const baDiffPrev = runJson(["batch", "--manifest", baDiffAspect, "--dry-run"]);
+    assert.equal(baDiffPrev.summary.new, 1);
+    const baDiffPub = runJson(["batch", "--manifest", baDiffAspect]);
+    assert.equal(baDiffPub.items[0].width, 200);
+    assert.equal(baDiffPub.items[0].height, 400);
+
+    // 3. Major: Height-only sizing on ultra-tall 390x6500 PNG with height: 1240 succeeds cleanly
+    const imgUltraTall = path.join(tmpRoot, "r10-tall-390x6500.png");
+    fs.writeFileSync(imgUltraTall, makeSolidPng(390, 6500, () => [60, 90, 210]));
+    const tallHeightOnly = path.join(tmpRoot, "r10-tall-honly.json");
+    fs.writeFileSync(
+      tallHeightOnly,
+      JSON.stringify({
+        page: "r10-tall-honly",
+        items: [{ file: imgUltraTall, slotKey: "tall-1240", title: "Ultra Tall", height: 1240 }],
+      })
+    );
+    const tallPrev = runJson(["batch", "--manifest", tallHeightOnly, "--dry-run"]);
+    assert.equal(tallPrev.summary.new, 1);
+    const tallPub = runJson(["batch", "--manifest", tallHeightOnly]);
+    assert.equal(tallPub.items[0].width, 74);
+    assert.equal(tallPub.items[0].height, 1240);
+
+    // 4. Major: Rejected aspect-mismatched API upload leaves NO created section and NO leaked asset file
+    const assetsDir = path.join(pinboardHome, "assets");
+    const assetCountBefore = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir).length : 0;
+    const stripB64 = makeSolidPng(150, 900, () => [200, 40, 120]).toString("base64");
+    const http = await import("node:http");
+    const badUploadStatus = await new Promise((resolve, reject) => {
+      const payload = JSON.stringify({
+        dataBase64: stripB64,
+        filename: "strip.png",
+        title: "Bad Aspect",
+        sectionTitle: "Ghost Section",
+        width: 150,
+        height: 150,
+      });
+      const req = http.request(
+        `${baseUrl}/api/pages/${encodeURIComponent(tallPub.page.id)}/items/upload`,
+        {
+          method: "POST",
+          agent: false,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        }
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
+    assert.equal(badUploadStatus, 400);
+    const afterBadUpload = runJson(["export", "--page", "r10-tall-honly", "--format", "json"]);
+    assert.equal(afterBadUpload.sections.some((s) => s.title === "Ghost Section"), false);
+    const assetCountAfter = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir).length : 0;
+    assert.equal(assetCountAfter, assetCountBefore, "Rejected upload must not leave orphaned asset files on disk");
+
+    // 5. Major: Legacy tab-padded slot_key ("\ttab-slot\t") normalizes in-place without duplicating
+    const tabInit = path.join(tmpRoot, "r10-tab-init.json");
+    fs.writeFileSync(
+      tabInit,
+      JSON.stringify({
+        page: "r10-tab-slot",
+        notes: [{ slotKey: "tab-slot", title: "Tab Slot", body: "Initial" }],
+      })
+    );
+    const tabRes = runJson(["batch", "--manifest", tabInit]);
+    const tabItemId = tabRes.items[0].id;
+    const { DatabaseSync } = await import("node:sqlite");
+    const rawDb = new DatabaseSync(path.join(pinboardHome, "pinboard.db"));
+    rawDb.prepare("UPDATE items SET slot_key = '\ttab-slot\t' WHERE id = ?").run(tabItemId);
+    rawDb.close();
+    runCli(["stop"]);
+
+    const tabRepub = path.join(tmpRoot, "r10-tab-repub.json");
+    fs.writeFileSync(
+      tabRepub,
+      JSON.stringify({
+        page: "r10-tab-slot",
+        notes: [{ slotKey: "\ttab-slot\t", title: "Tab Slot", body: "Updated" }],
+      })
+    );
+    const tabPrev = runJson(["batch", "--manifest", tabRepub, "--dry-run"]);
+    assert.equal(tabPrev.summary.new, 0);
+    assert.equal(tabPrev.summary.revised, 1);
+    assert.equal(tabPrev.summary.omitted, 0);
+    const tabPub = runJson(["batch", "--manifest", tabRepub]);
+    assert.equal(tabPub.items[0].id, tabItemId);
+    assert.equal(tabPub.items[0].slotKey, "tab-slot");
+
+    // 6. Moderate: Clearing an "Untitled" section with section: null reports revised (and preserves null in preview)
+    const untitledInit = path.join(tmpRoot, "r10-untitled-init.json");
+    fs.writeFileSync(
+      untitledInit,
+      JSON.stringify({
+        page: "r10-untitled-sec",
+        sections: [{ title: "Untitled" }],
+        notes: [{ slotKey: "u-note", section: "Untitled", title: "Note", body: "Inside Untitled" }],
+      })
+    );
+    runJson(["batch", "--manifest", untitledInit]);
+
+    const untitledClear = path.join(tmpRoot, "r10-untitled-clear.json");
+    fs.writeFileSync(
+      untitledClear,
+      JSON.stringify({
+        page: "r10-untitled-sec",
+        notes: [{ slotKey: "u-note", section: null, title: "Note", body: "Inside Untitled" }],
+      })
+    );
+    const uPrev1 = runJson(["batch", "--manifest", untitledClear, "--dry-run"]);
+    assert.equal(uPrev1.summary.revised, 1);
+    assert.equal(uPrev1.summary.unchanged, 0);
+    assert.equal(uPrev1.slots.revised[0].section, null);
+    runJson(["batch", "--manifest", untitledClear]);
+    const uPrev2 = runJson(["batch", "--manifest", untitledClear, "--dry-run"]);
+    assert.equal(uPrev2.summary.unchanged, 1);
+    assert.equal(uPrev2.summary.revised, 0);
+  });
 });

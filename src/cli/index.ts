@@ -193,7 +193,7 @@ async function validateUrlPageIdConflicts(
   if (flagPage || flagParent) {
     const target = parseCanonicalPageTarget(flagPage || "", flagParent);
     const pageMatches =
-      target.cleaned === detail.page.id ||
+      (target.parentPath === null && target.cleaned === detail.page.id) ||
       target.canonicalPath === detail.page.path ||
       (target.parentPath === null && detail.page.parentId === null && target.leafSlug === detail.page.slug);
     if (!pageMatches) {
@@ -201,6 +201,34 @@ async function validateUrlPageIdConflicts(
         `Conflicting targets: --page "${flagParent ? `${flagParent}/${flagPage || ""}` : flagPage}" does not match --url page "${detail.page.path}" (${detail.page.id})`
       );
     }
+  }
+}
+
+function validateUrlPageConflict(
+  projectPages: Page[],
+  flagPage: string | undefined,
+  flagParent: string | undefined,
+  urlPage: string | undefined
+): void {
+  if (!urlPage || (!flagPage && !flagParent)) return;
+  const urlTarget = parseCanonicalPageTarget(urlPage);
+  const flagTarget = parseCanonicalPageTarget(flagPage || urlPage, flagParent);
+  if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+    throw new Error(
+      `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+    );
+  }
+  const byUrl = findMatchingPageInProject(projectPages, urlTarget, { strictPath: true });
+  const byFlag = findMatchingPageInProject(projectPages, flagTarget, { strictPath: true });
+  if (byUrl && byFlag && byUrl.id !== byFlag.id) {
+    throw new Error(
+      `Conflicting targets: --page "${flagPage}" (${byFlag.id}) does not match --url page "${urlPage}" (${byUrl.id})`
+    );
+  }
+  if (Boolean(byUrl) !== Boolean(byFlag)) {
+    throw new Error(
+      `Conflicting targets: --page "${flagPage || ""}" does not resolve to the same page as --url page "${urlPage}"`
+    );
   }
 }
 
@@ -318,10 +346,16 @@ async function ensureProjectAndPage(
   }
 
   const explicitProject = flagProject || urlParsed.project;
-  if ((flagProject && urlParsed.project) || (explicitProject && flagRepoPath)) {
+  if ((flagProject && urlParsed.project) || (explicitProject && flagRepoPath) || (urlParsed.page && (flagPage || flagParent))) {
     const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
     validateUrlProjectConflict(ws, flagProject, urlParsed.project);
     validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
+    if (urlParsed.page && (flagPage || flagParent)) {
+      const proj = findMatchingProjectInTree(ws, ctx, explicitProject);
+      if (proj) {
+        validateUrlPageConflict(proj.pages, flagPage, flagParent, urlParsed.page);
+      }
+    }
   }
 
   const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
@@ -497,6 +531,7 @@ async function resolveExistingProjectAndPage(
   }
 
   const target = parseCanonicalPageTarget(pageInput, flagParent);
+  validateUrlPageConflict(project.pages, flagPage, flagParent, urlParsed.page);
   const page = findMatchingPageInProject(project.pages, target, { strictPath: opts?.strictPath });
   if (!page) {
     throw new TargetNotFoundError(`Page not found: ${project.slug}/${target.canonicalPath}`);
@@ -1119,7 +1154,8 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
       const info = fileInfoByPath.get(primary);
       if (info && info.width > 0 && info.height > 0) {
         const expectedH = Math.max(1, Math.round(entry.width * (info.height / info.width)));
-        if (Math.abs(entry.height - expectedH) > 2) {
+        const expectedW = Math.max(1, Math.round(entry.height * (info.width / info.height)));
+        if (Math.abs(entry.height - expectedH) > 2 && Math.abs(entry.width - expectedW) > 2) {
           aspectErrors.push(
             `Batch item "${entry.title || entry.slotKey || path.basename(primary)}" explicit dimensions (${entry.width}x${entry.height}) do not match natural aspect ratio (${info.width}x${info.height}, expected height ~${expectedH}). Specify only "width" or "height", or aspect-matched dimensions.`
           );
@@ -2443,7 +2479,7 @@ export async function main(argv: string[]): Promise<void> {
           const wasArchived = Boolean(existing.archivedAt);
           const existingSecTitle = existing.sectionId ? existingSectionById.get(existing.sectionId)?.title ?? null : null;
           const sectionChanged =
-            note.section !== undefined && slugify(note.section || "") !== slugify(existingSecTitle || "");
+            note.section !== undefined && targetSecId !== (existing.sectionId ?? null);
           const nextNoteColor = note.color || "#FEF9C3";
           const changed =
             wasArchived ||
@@ -2456,7 +2492,7 @@ export async function main(argv: string[]): Promise<void> {
             itemId: existing.id,
             slotKey: note.slotKey ?? null,
             title: note.title,
-            section: note.section ?? existingSecTitle,
+            section: note.section !== undefined ? note.section : existingSecTitle,
             ...(wasArchived ? { wasArchived: true } : {}),
           };
           if (changed) revisedSlots.push(entry);
@@ -2580,7 +2616,7 @@ export async function main(argv: string[]): Promise<void> {
               ? existingSectionById.get(existing.sectionId)?.title ?? null
               : null;
             const sectionChanged =
-              entry.section !== undefined && slugify(entry.section || "") !== slugify(existingSecTitle || "");
+              entry.section !== undefined && targetSecId !== (existing.sectionId ?? null);
             const nextRefSlotKey = entry.refSlotKey ?? null;
             const targetSlotChanged = nextRefSlotKey !== (existing.refSlotKey ?? null);
             const nextRefSectionSlug = entry.refSection ? slugify(entry.refSection) : "";
@@ -2608,7 +2644,7 @@ export async function main(argv: string[]): Promise<void> {
               itemId: existing.id,
               slotKey: entry.slotKey ?? null,
               title: entry.title,
-              section: entry.section ?? existingSecTitle,
+              section: entry.section !== undefined ? entry.section : existingSecTitle,
               refSlotKey: entry.refSlotKey ?? null,
               refSection: entry.refSection ?? null,
               ...(wasArchived ? { wasArchived: true } : {}),
@@ -2714,14 +2750,14 @@ export async function main(argv: string[]): Promise<void> {
             (entry.sourcePath !== undefined && (existing.sourcePath ?? null) !== entry.sourcePath) ||
             (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
             (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group) ||
-            (entry.section !== undefined && slugify(entry.section || "") !== slugify(existingSecTitle || ""));
+            (entry.section !== undefined && targetSecId !== (existing.sectionId ?? null));
 
           const info = {
             kind: "image",
             itemId: existing.id,
             slotKey: entry.slotKey ?? null,
             title: entry.title,
-            section: entry.section ?? existingSecTitle,
+            section: entry.section !== undefined ? entry.section : existingSecTitle,
             pairGroup: entry.group ?? existing.pairGroup ?? null,
             currentVersion: activeRev?.version ?? existing.revisions.length,
             nextVersion: sameContent ? (activeRev?.version ?? existing.revisions.length) : existing.revisions.length + 1,
@@ -3239,8 +3275,6 @@ export async function main(argv: string[]): Promise<void> {
               fitSection: !preserveSectionsOnWrite,
               x: entry.x,
               y: entry.y,
-              width: entry.width,
-              height: entry.height,
               actor,
               actorType,
             }
