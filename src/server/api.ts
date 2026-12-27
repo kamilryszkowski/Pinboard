@@ -448,6 +448,7 @@ async function handleRequest(
     const body = await readJsonBody<{
       columns?: string[][];
       itemOrder?: string[];
+      preserveItemSizes?: boolean;
       actor?: string;
       actorType?: ActorType;
     }>(req);
@@ -470,6 +471,7 @@ async function handleRequest(
     autoLayoutPage(db, pageId, body.actor || "You", body.actorType || "human", {
       columns: body.columns,
       itemOrder: body.itemOrder,
+      preserveItemSizes: body.preserveItemSizes === true,
     });
     events.broadcast({
       type: "page:changed",

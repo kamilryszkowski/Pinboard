@@ -2228,4 +2228,172 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     const baAfterExport = runJson(["export", "--page", "r6-ba-pos", "--format", "json"]);
     assert.equal(baAfterExport.items.find((i) => i.slotKey === "ba-slot").x, 1200);
   });
+
+  it("Round 7 review regressions: project-ID/repo-path conflict, whitespace IDs, invalid manifest field types, tall pair restore row-shift, autoLayout explicit sizing, sourcePath-only diff", () => {
+    const boxesOverlap = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+
+    // 1. Critical: Conflicting project A ID + project B repoPath (where B's slug === slugify(A.id)) is rejected
+    const conflictAInit = path.join(tmpRoot, "r7-conf-a.json");
+    fs.writeFileSync(
+      conflictAInit,
+      JSON.stringify({
+        project: "r7-conf-alpha",
+        page: "board",
+        notes: [{ slotKey: "ca-card", title: "A Card", body: "In A" }],
+      })
+    );
+    const confARes = runJson(["batch", "--manifest", conflictAInit]);
+    const confAId = confARes.project.id;
+    const confASlugified = confAId.replace(/_/g, "-");
+
+    const confBRepo = path.join(tmpRoot, "r7-conf-b-repo");
+    fs.mkdirSync(confBRepo, { recursive: true });
+    const conflictBInit = path.join(tmpRoot, "r7-conf-b.json");
+    fs.writeFileSync(
+      conflictBInit,
+      JSON.stringify({
+        project: confASlugified,
+        repoPath: confBRepo,
+        page: "board",
+        notes: [{ slotKey: "cb-card", title: "B Card", body: "In B" }],
+      })
+    );
+    runJson(["batch", "--manifest", conflictBInit]);
+
+    const conflictAttack = path.join(tmpRoot, "r7-conf-attack.json");
+    fs.writeFileSync(
+      conflictAttack,
+      JSON.stringify({
+        project: confAId,
+        repoPath: confBRepo,
+        page: "board",
+        archiveOmitted: true,
+        notes: [{ slotKey: "attacker", title: "Attacker", body: "Should fail" }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", conflictAttack, "--dry-run", "--json"]), /Conflicting targets/i);
+    assert.throws(() => runCli(["batch", "--manifest", conflictAttack, "--json"]), /Conflicting targets/i);
+    const confBAfter = runJson(["export", "--project", confASlugified, "--page", "board", "--format", "json"]);
+    assert.equal(confBAfter.items.some((i) => i.slotKey === "cb-card"), true);
+
+    // 2. Critical: Whitespace around project & page IDs preserves exact preview/publish parity
+    const wsPageId = confARes.page.id;
+    const wsManifest = path.join(tmpRoot, "r7-ws-ids.json");
+    fs.writeFileSync(
+      wsManifest,
+      JSON.stringify({
+        project: ` ${confAId} `,
+        page: ` ${wsPageId} `,
+        archiveOmitted: true,
+        notes: [{ slotKey: "ca-next", title: "A Next", body: "Trimmed match" }],
+      })
+    );
+    const wsPrev = runJson(["batch", "--manifest", wsManifest, "--dry-run"]);
+    const wsPub = runJson(["batch", "--manifest", wsManifest]);
+    assert.equal(wsPrev.project.id, confAId);
+    assert.equal(wsPub.project.id, confAId);
+    assert.equal(wsPrev.page.id, wsPageId);
+    assert.equal(wsPub.page.id, wsPageId);
+    assert.deepEqual(
+      wsPrev.slots.toArchive.map((s) => s.slotKey),
+      wsPub.archived.map((s) => s.slotKey)
+    );
+
+    // 3. Critical: Invalid non-string target/metadata fields reject atomically BEFORE any archive/mutation
+    const badPageManifest = path.join(tmpRoot, "r7-bad-page.json");
+    fs.writeFileSync(
+      badPageManifest,
+      JSON.stringify({
+        page: { bad: true },
+        notes: [{ slotKey: "x", title: "X", body: "Y" }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", badPageManifest, "--json"]), /Manifest.*page.*non-empty string/i);
+
+    const img150 = path.join(tmpRoot, "r7-sq-150.png");
+    fs.writeFileSync(img150, makeSolidPng(150, 150, () => [80, 140, 220]));
+    const badCaptionManifest = path.join(tmpRoot, "r7-bad-caption.json");
+    fs.writeFileSync(
+      badCaptionManifest,
+      JSON.stringify({
+        project: confAId,
+        page: wsPageId,
+        archiveOmitted: true,
+        items: [{ file: img150, slotKey: "bad-cap", title: "Bad Cap", caption: { nope: 1 } }],
+      })
+    );
+    assert.throws(() => runCli(["batch", "--manifest", badCaptionManifest, "--json"]), /non-string.*caption/i);
+    // Ensure ca-next was NOT archived when bad-caption failed
+    const afterBadCap = runJson(["export", "--project", confAId, "--page", wsPageId, "--format", "json"]);
+    assert.equal(afterBadCap.items.some((i) => i.slotKey === "ca-next"), true);
+
+    // 4. Major: Restoring taller pair member (200x110 / 250x900) shifts following row (700x120) cleanly with zero overlap
+    const imgShort = path.join(tmpRoot, "r7-short-200x110.png");
+    const imgTall = path.join(tmpRoot, "r7-tall-250x900.png");
+    const imgRow2 = path.join(tmpRoot, "r7-row2-700x120.png");
+    fs.writeFileSync(imgShort, makeSolidPng(200, 110, () => [30, 180, 90]));
+    fs.writeFileSync(imgTall, makeSolidPng(250, 900, () => [200, 70, 70]));
+    fs.writeFileSync(imgRow2, makeSolidPng(700, 120, () => [70, 90, 200]));
+    const tallPairInit = path.join(tmpRoot, "r7-tall-pair.json");
+    fs.writeFileSync(
+      tallPairInit,
+      JSON.stringify({
+        page: "r7-tall-pair",
+        sections: [{ title: "TallPairSec" }],
+        items: [
+          { file: imgShort, section: "TallPairSec", group: "tp", slotKey: "tp-short", title: "Short", width: 200, height: 110 },
+          { file: imgTall, section: "TallPairSec", group: "tp", slotKey: "tp-tall", title: "Tall", width: 250, height: 900 },
+          { file: imgRow2, section: "TallPairSec", slotKey: "tp-row2", title: "Row 2", width: 700, height: 120 },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", tallPairInit]);
+    runJson(["item", "archive", "--page", "r7-tall-pair", "--slot", "tp-tall"]);
+    runJson(["page", "auto-layout", "--page", "r7-tall-pair"]);
+    runJson(["item", "unarchive", "--page", "r7-tall-pair", "--slot", "tp-tall"]);
+
+    const tpExport = runJson(["export", "--page", "r7-tall-pair", "--format", "json"]);
+    const tpTall = tpExport.items.find((i) => i.slotKey === "tp-tall");
+    const tpRow2 = tpExport.items.find((i) => i.slotKey === "tp-row2");
+    assert.equal(
+      boxesOverlap(
+        { x: tpTall.x, y: tpTall.y, width: tpTall.width, height: tpTall.height + 76 },
+        { x: tpRow2.x, y: tpRow2.y, width: tpRow2.width, height: tpRow2.height + 76 }
+      ),
+      false,
+      `Restored tall pair card (${tpTall.y}..${tpTall.y + tpTall.height + 76}) must not overlap Row 2 (${tpRow2.y}..${tpRow2.y + tpRow2.height + 76})`
+    );
+
+    // 5. Major: Default auto-layout preserves explicit width: 100 on 150x150 image & identical rerun is unchanged
+    const expSizeManifest = path.join(tmpRoot, "r7-exp-size.json");
+    fs.writeFileSync(
+      expSizeManifest,
+      JSON.stringify({
+        page: "r7-exp-size",
+        items: [{ file: img150, slotKey: "sized-100", title: "Sized 100", width: 100, sourcePath: "src/a.tsx" }],
+      })
+    );
+    runJson(["batch", "--manifest", expSizeManifest]);
+    const expExport = runJson(["export", "--page", "r7-exp-size", "--format", "json"]);
+    const sized = expExport.items.find((i) => i.slotKey === "sized-100");
+    assert.equal(sized.width, 100);
+    assert.equal(sized.height, 100);
+    const expRerunPrev = runJson(["batch", "--manifest", expSizeManifest, "--dry-run"]);
+    assert.equal(expRerunPrev.summary.unchanged, 1);
+    assert.equal(expRerunPrev.summary.revised, 0);
+
+    // 6. Moderate: Source-path-only revision is classified as revised in preview
+    const srcOnlyManifest = path.join(tmpRoot, "r7-src-only.json");
+    fs.writeFileSync(
+      srcOnlyManifest,
+      JSON.stringify({
+        page: "r7-exp-size",
+        items: [{ file: img150, slotKey: "sized-100", title: "Sized 100", width: 100, sourcePath: "src/b.tsx" }],
+      })
+    );
+    const srcOnlyPrev = runJson(["batch", "--manifest", srcOnlyManifest, "--dry-run"]);
+    assert.equal(srcOnlyPrev.summary.revised, 1);
+    assert.equal(srcOnlyPrev.summary.unchanged, 0);
+  });
 });

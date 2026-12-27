@@ -339,6 +339,8 @@ export interface AutoLayoutOptions {
   columns?: string[][];
   /** Optional preferred item ID ordering for deterministic placement within sections. */
   itemOrder?: string[];
+  /** When true, preserve explicit stored image widths/heights instead of resetting to computeDisplaySize. */
+  preserveItemSizes?: boolean;
 }
 
 /**
@@ -418,7 +420,7 @@ export function autoLayoutPage(
     }
 
     if (nonNotes.length > 0) {
-      const placed = planItemRows(nonNotes);
+      const placed = planItemRows(nonNotes, opts?.preserveItemSizes);
       applyPlannedItems(db, placed, startX, cursorY, actor, actorType);
       cursorY += placed.totalHeight + SECTION_GAP_Y;
     }
@@ -472,7 +474,7 @@ export function autoLayoutPage(
           reqHeight: 420,
         };
       }
-      const plan = planItemRows(secItems);
+      const plan = planItemRows(secItems, opts?.preserveItemSizes);
       const reqWidth = Math.max(720, plan.maxWidth + SECTION_PAD_X * 2);
       const reqHeight = Math.max(320, plan.totalHeight + SECTION_PAD_TOP + SECTION_PAD_BOTTOM);
       return { sec, plan, reqWidth, reqHeight };
@@ -514,9 +516,15 @@ interface PlannedRows {
   totalHeight: number;
 }
 
-function resolveItemTargetSize(item: CanvasItem): { width: number; height: number } {
+function resolveItemTargetSize(
+  item: CanvasItem,
+  preserveItemSizes = false
+): { width: number; height: number } {
   let width = item.width;
   let height = item.height;
+  if (preserveItemSizes && width > 0 && height > 0) {
+    return { width, height };
+  }
   if (item.kind === "image" && item.revisions.length > 0) {
     const curRev =
       item.revisions.find((r) => r.id === item.currentRevisionId) ||
@@ -530,7 +538,7 @@ function resolveItemTargetSize(item: CanvasItem): { width: number; height: numbe
   return { width, height };
 }
 
-function planItemRows(items: CanvasItem[]): PlannedRows {
+function planItemRows(items: CanvasItem[], preserveItemSizes = false): PlannedRows {
   // Group related items sharing a `pairGroup` side-by-side horizontally on one row;
   // stack every ungrouped item vertically on its own row.
   const groups = new Map<string, CanvasItem[]>();
@@ -564,7 +572,7 @@ function planItemRows(items: CanvasItem[]): PlannedRows {
     let relX = 0;
     let rowH = 0;
     for (const item of row) {
-      const { width, height } = resolveItemTargetSize(item);
+      const { width, height } = resolveItemTargetSize(item, preserveItemSizes);
       placements.push({ item, relX, relY, width, height });
       relX += width + GAP_X;
       rowH = Math.max(rowH, height + getCardChromeHeight(item));
@@ -648,6 +656,47 @@ export function findCollisionFreePlacement(
       item.pairGroup,
       item.id
     );
+    // Re-check the candidate position against siblings in the same section: e.g., when restoring
+    // the taller member of a pair next to its shorter partner, subsequent rows below may now overlap.
+    const siblings = allActive.filter((other) => other.sectionId === item.sectionId);
+    const overlappingSiblings = siblings.filter((other) =>
+      rectsOverlap(
+        next.x,
+        next.y,
+        item.width,
+        item.height + itemChrome,
+        other.x,
+        other.y,
+        other.width,
+        other.height + getCardChromeHeight(other)
+      )
+    );
+    if (overlappingSiblings.length > 0) {
+      const overlapsSameOrAbove = overlappingSiblings.some((other) => other.y <= next.y);
+      if (!overlapsSameOrAbove) {
+        // Shift all rows starting at or below the earliest overlapping sibling downward cleanly
+        const minOverlapY = Math.min(...overlappingSiblings.map((o) => o.y));
+        const requiredTop = next.y + item.height + itemChrome + GAP_Y;
+        const dy = requiredTop - minOverlapY;
+        if (dy > 0) {
+          for (const sib of siblings) {
+            if (sib.y >= minOverlapY) {
+              db.updateItem(sib.id, {
+                y: sib.y + dy,
+                actor: "System",
+                actorType: "ai",
+                silentHistory: true,
+              });
+            }
+          }
+        }
+        return { x: next.x, y: next.y, repositioned: true };
+      }
+      // Fallback: place cleanly below every sibling in the section
+      const originX = ownSec ? ownSec.x + SECTION_PAD_X : 80;
+      const maxBottom = Math.max(...siblings.map((o) => o.y + o.height + getCardChromeHeight(o)));
+      return { x: originX, y: maxBottom + GAP_Y, repositioned: true };
+    }
     return { x: next.x, y: next.y, repositioned: true };
   }
 

@@ -407,6 +407,7 @@ export class PinboardDB {
   }
 
   getProject(idOrSlug: string): Project | null {
+    const key = idOrSlug.trim();
     const row = this.db
       .prepare(
         `SELECT p.*,
@@ -417,7 +418,7 @@ export class PinboardDB {
          ORDER BY CASE WHEN p.id = ? THEN 0 ELSE 1 END
          LIMIT 1`
       )
-      .get(idOrSlug, idOrSlug, idOrSlug) as Record<string, unknown> | undefined;
+      .get(key, key, key) as Record<string, unknown> | undefined;
     return row ? this.mapProject(row) : null;
   }
 

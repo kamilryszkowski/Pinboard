@@ -138,10 +138,11 @@ export function findMatchingProjectInTree(
   explicitProject?: string
 ): (Project & { pages: Page[] }) | null {
   if (explicitProject) {
-    const targetSlug = slugify(explicitProject);
+    const key = explicitProject.trim();
+    const targetSlug = slugify(key);
     return (
-      ws.projects.find((p) => p.id === explicitProject) ||
-      ws.projects.find((p) => p.slug === explicitProject) ||
+      ws.projects.find((p) => p.id === key) ||
+      ws.projects.find((p) => p.slug === key) ||
       ws.projects.find((p) => p.slug === targetSlug) ||
       null
     );

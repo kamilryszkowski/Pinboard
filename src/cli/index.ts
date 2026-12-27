@@ -76,8 +76,8 @@ interface CanonicalPageTarget {
 }
 
 function parseCanonicalPageTarget(pageInput: string, parentInput?: string | null): CanonicalPageTarget {
-  const cleaned = pageInput.replace(/^\/+|\/+$/g, "");
-  const cleanedParent = parentInput ? parentInput.replace(/^\/+|\/+$/g, "") : "";
+  const cleaned = pageInput.trim().replace(/^\/+|\/+$/g, "");
+  const cleanedParent = parentInput ? parentInput.trim().replace(/^\/+|\/+$/g, "") : "";
   if (cleanedParent) {
     const leafSlug = slugify(cleaned.replace(/\//g, "-"));
     return {
@@ -137,22 +137,28 @@ function validateProjectRepoConflict(
   flagRepoPath: string | undefined
 ): void {
   if (!explicitProject || !flagRepoPath) return;
-  const resolvedRepo = path.resolve(flagRepoPath);
-  const explicitSlug = slugify(explicitProject);
+  const explicitTrimmed = explicitProject.trim();
+  const resolvedRepo = path.resolve(flagRepoPath.trim());
+  const explicitSlug = slugify(explicitTrimmed);
   const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo);
   const byProject =
-    ws.projects.find((p) => p.id === explicitProject) ||
-    ws.projects.find((p) => p.slug === explicitProject) ||
+    ws.projects.find((p) => p.id === explicitTrimmed) ||
+    ws.projects.find((p) => p.slug === explicitTrimmed) ||
     ws.projects.find((p) => p.slug === explicitSlug);
 
-  if (byProject?.repoPath && path.resolve(byProject.repoPath) !== resolvedRepo) {
+  if (byProject && byRepo && byProject.id !== byRepo.id) {
     throw new Error(
-      `Conflicting targets: --project "${explicitProject}" belongs to repo "${byProject.repoPath}", not --repo-path "${resolvedRepo}"`
+      `Conflicting targets: --project "${explicitTrimmed}" (${byProject.id}) does not match --repo-path "${resolvedRepo}" (project "${byRepo.slug}", ${byRepo.id})`
     );
   }
-  if (byRepo && byRepo.id !== explicitProject && byRepo.slug !== explicitSlug) {
+  if (byProject?.repoPath && path.resolve(byProject.repoPath) !== resolvedRepo) {
     throw new Error(
-      `Conflicting targets: --repo-path "${resolvedRepo}" belongs to project "${byRepo.slug}", not --project "${explicitProject}"`
+      `Conflicting targets: --project "${explicitTrimmed}" belongs to repo "${byProject.repoPath}", not --repo-path "${resolvedRepo}"`
+    );
+  }
+  if (byRepo && byRepo.id !== explicitTrimmed && byRepo.slug !== explicitSlug) {
+    throw new Error(
+      `Conflicting targets: --repo-path "${resolvedRepo}" belongs to project "${byRepo.slug}", not --project "${explicitTrimmed}"`
     );
   }
 }
@@ -180,9 +186,9 @@ async function ensureProjectAndPage(
     };
   }
 
-  const flagProject = getStr(flags, "project");
-  const flagPage = getStr(flags, "page");
-  const flagRepoPath = getStr(flags, "repo-path");
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
   if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
     throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
   }
@@ -297,10 +303,10 @@ async function resolveExistingProjectAndPage(
     return { project: detail.project, page: detail.page };
   }
 
-  const flagProject = getStr(flags, "project");
-  const flagPage = getStr(flags, "page");
-  const flagParent = getStr(flags, "parent");
-  const flagRepoPath = getStr(flags, "repo-path");
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
   if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
     throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
   }
@@ -661,6 +667,21 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
   const normalizedArchiveSlots: BatchArchiveEntry[] = [];
   let normalizedColumns: string[][] | undefined;
 
+  const manifestRecord = raw as Record<string, unknown>;
+  for (const field of ["project", "repoPath", "page", "pageTitle", "parent", "author", "commitSha"] as const) {
+    const val = manifestRecord[field];
+    if (val !== undefined && (typeof val !== "string" || !val.trim())) {
+      errors.push(`Manifest "${field}" must be a non-empty string.`);
+    }
+  }
+  if (
+    manifestRecord.pageDescription !== undefined &&
+    manifestRecord.pageDescription !== null &&
+    typeof manifestRecord.pageDescription !== "string"
+  ) {
+    errors.push('Manifest "pageDescription" must be a string.');
+  }
+
   if (manifest.autoLayout !== undefined && typeof manifest.autoLayout !== "boolean") {
     errors.push('Manifest "autoLayout" must be a boolean (true or false).');
   }
@@ -730,6 +751,12 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         if (sec.columnOrder !== undefined && !Number.isInteger(sec.columnOrder)) {
           errors.push(`sections[${idx}] ("${sec.title || idx}") has an invalid "columnOrder" (must be an integer).`);
         }
+        if (sec.description !== undefined && sec.description !== null && typeof sec.description !== "string") {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has a non-string "description".`);
+        }
+        if (sec.color !== undefined && sec.color !== null && typeof sec.color !== "string") {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has a non-string "color".`);
+        }
       });
 
       if (!normalizedColumns && manifest.sections.some((s) => s && typeof s.column === "number")) {
@@ -771,6 +798,12 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         }
         if (typeof note.body !== "string" || !note.body.trim()) {
           errors.push(`notes[${idx}] is missing a non-empty "body".`);
+        }
+        if (note.section !== undefined && note.section !== null && (typeof note.section !== "string" || !note.section.trim())) {
+          errors.push(`notes[${idx}] has an invalid "section" (must be a non-empty string).`);
+        }
+        if (note.color !== undefined && note.color !== null && typeof note.color !== "string") {
+          errors.push(`notes[${idx}] has a non-string "color".`);
         }
         if (note.slotKey !== undefined) {
           if (typeof note.slotKey !== "string" || !note.slotKey.trim()) {
@@ -867,6 +900,22 @@ function validateBatchManifest(raw: unknown, baseDir: string): ValidatedBatch {
         }
         if (entry.height !== undefined && (typeof entry.height !== "number" || !Number.isFinite(entry.height) || entry.height <= 0)) {
           errors.push(`Batch item ${label} has an invalid "height".`);
+        }
+        const entryRecord = entry as unknown as Record<string, unknown>;
+        for (const strField of [
+          "caption",
+          "sourcePath",
+          "badge",
+          "group",
+          "section",
+          "revisionLabel",
+          "commitSha",
+          "beforeCommitSha",
+        ] as const) {
+          const val = entryRecord[strField];
+          if (val !== undefined && val !== null && typeof val !== "string") {
+            errors.push(`Batch item ${label} has a non-string "${strField}".`);
+          }
         }
       });
     }
@@ -2488,9 +2537,10 @@ export async function main(argv: string[]): Promise<void> {
           const metadataChanged =
             geomChanged ||
             (entry.title && entry.title !== existing.title) ||
-            (entry.caption !== undefined && entry.caption !== existing.caption) ||
-            (entry.badge !== undefined && entry.badge !== existing.badge) ||
-            (entry.group !== undefined && entry.group !== existing.pairGroup) ||
+            (entry.caption !== undefined && (existing.caption ?? null) !== entry.caption) ||
+            (entry.sourcePath !== undefined && (existing.sourcePath ?? null) !== entry.sourcePath) ||
+            (entry.badge !== undefined && (existing.badge ?? null) !== entry.badge) ||
+            (entry.group !== undefined && (existing.pairGroup ?? null) !== entry.group) ||
             (entry.section !== undefined && slugify(entry.section) !== slugify(existingSecTitle || ""));
 
           const info = {
@@ -3127,6 +3177,7 @@ export async function main(argv: string[]): Promise<void> {
           body: JSON.stringify({
             ...(normalizedColumns ? { columns: normalizedColumns } : {}),
             itemOrder: createdItems.map((it) => it.id),
+            preserveItemSizes: true,
             actor,
             actorType,
           }),
