@@ -114,12 +114,10 @@ function findMatchingPageInProject(
 ): Page | undefined {
   if (target.parentPath) {
     const parentCleaned = target.parentPath;
-    const flatParent = slugify(parentCleaned.replace(/\//g, "-"));
     let parentPage =
       pages.find((p) => p.id === parentCleaned) ||
-      pages.find((p) => p.path === parentCleaned) ||
-      pages.find((p) => p.parentId === null && p.slug === flatParent);
-    if (!parentPage) {
+      pages.find((p) => p.path === parentCleaned);
+    if (!parentPage && !parentCleaned.includes("/")) {
       const slugMatches = pages.filter((p) => p.slug === parentCleaned);
       if (slugMatches.length > 1) {
         throw new Error(
@@ -2008,7 +2006,11 @@ export async function main(argv: string[]): Promise<void> {
       const existingSectionById = new Map<string, Section>(
         (existingDetail?.sections || []).map((s) => [s.id, s])
       );
-      const existingSectionSlugs = new Set((existingDetail?.sections || []).map((s) => s.slug));
+      const existingSectionSlugs = new Set<string>();
+      for (const s of existingDetail?.sections || []) {
+        existingSectionSlugs.add(s.slug);
+        existingSectionSlugs.add(slugify(s.title));
+      }
 
       // Collect all slotKeys and section slugs that will exist once this batch runs
       const manifestSlotKeys = new Set<string>();
@@ -2203,10 +2205,18 @@ export async function main(argv: string[]): Promise<void> {
         height: s.height,
       }));
       const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
-      const projectedSectionBySlug = new Map(projectedSections.map((s) => [s.slug, s]));
-      const ensureProjectedSection = (title: string) => {
+      const findProjectedSectionByName = (title: string) => {
+        const lower = title.trim().toLowerCase();
         const sSlug = slugify(title);
-        if (projectedSectionBySlug.has(sSlug)) return;
+        return (
+          projectedSections.find((s) => s.slug === sSlug) ||
+          projectedSections.find((s) => s.title.trim().toLowerCase() === lower) ||
+          projectedSections.find((s) => slugify(s.title) === sSlug)
+        );
+      };
+      const ensureProjectedSection = (title: string) => {
+        if (findProjectedSectionByName(title)) return;
+        const sSlug = slugify(title);
         const bottoms: number[] = projectedSections.map((s) => s.y + s.height);
         for (const it of existingActiveItems) {
           if (!it.sectionId) bottoms.push(it.y + it.height + 76);
@@ -2223,7 +2233,6 @@ export async function main(argv: string[]): Promise<void> {
         };
         projectedSections.push(synthSec);
         projectedSectionById.set(synthSec.id, synthSec);
-        projectedSectionBySlug.set(synthSec.slug, synthSec);
       };
       for (const sec of manifest.sections || []) ensureProjectedSection(sec.title);
       for (const colNames of normalizedColumns || []) {
@@ -2238,7 +2247,7 @@ export async function main(argv: string[]): Promise<void> {
 
       const resolveSectionIdByTitle = (title?: string | null): string | null => {
         if (!title) return null;
-        return projectedSectionBySlug.get(slugify(title))?.id ?? null;
+        return findProjectedSectionByName(title)?.id ?? null;
       };
 
       // Mirror Stage A vs Stage C archive deferral so placement during Stage B sees the exact

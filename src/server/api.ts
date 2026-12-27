@@ -345,15 +345,24 @@ async function handleRequest(
         if (parentResolved) {
           parentId = parentResolved.page.id;
         } else {
-          // Auto-create parent path segments cleanly
-          const parentPage = db.ensurePage({
-            projectId: project.id,
-            title: body.parentPath.split("/").pop()!.replace(/[-_]+/g, " "),
-            slug: body.parentPath,
-            actor: body.actor,
-            actorType: body.actorType,
-          });
-          parentId = parentPage.id;
+          // Auto-create nested parent hierarchy segment-by-segment (never flattening "a/b" into "a-b")
+          const segments = body.parentPath
+            .split("/")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          let curParentId: string | null = null;
+          for (const seg of segments) {
+            const segPage = db.ensurePage({
+              projectId: project.id,
+              title: seg.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+              slug: seg,
+              parentId: curParentId,
+              actor: body.actor,
+              actorType: body.actorType,
+            });
+            curParentId = segPage.id;
+          }
+          parentId = curParentId;
         }
       }
 

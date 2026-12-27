@@ -3188,4 +3188,142 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
       gcPub.sectionOverflows[0].requiredBounds.height
     );
   });
+
+  it("Round 12 review regressions: nested parent path never flattens into hyphenated sibling, same-byte resize emits SSE page:changed, renamed sections can be referenced by current title", async () => {
+    // 1. Critical: With only team-flow/review present, /p/<proj>/team/flow/review must NOT touch team-flow/review
+    const flatInit = path.join(tmpRoot, "r12-flat-init.json");
+    fs.writeFileSync(
+      flatInit,
+      JSON.stringify({
+        project: "r12-nested-url",
+        page: "team-flow/review",
+        notes: [{ slotKey: "flat-card", title: "Flat Card", body: "In team-flow/review" }],
+      })
+    );
+    runJson(["batch", "--manifest", flatInit]);
+
+    const deepBatch = path.join(tmpRoot, "r12-deep-batch.json");
+    fs.writeFileSync(
+      deepBatch,
+      JSON.stringify({
+        archiveOmitted: true,
+        notes: [{ slotKey: "deep-card", title: "Deep Card", body: "In team/flow/review" }],
+      })
+    );
+    const deepUrl = `${baseUrl}/p/r12-nested-url/team/flow/review`;
+    const deepPrev = runJson(["batch", "--manifest", deepBatch, "--url", deepUrl, "--dry-run"]);
+    assert.equal(deepPrev.page.exists, false);
+    assert.equal(deepPrev.summary.toArchive, 0);
+    const deepPub = runJson(["batch", "--manifest", deepBatch, "--url", deepUrl]);
+    assert.equal(deepPub.page.path, "team/flow/review");
+    assert.equal(deepPub.archived, undefined);
+    // Original team-flow/review must remain completely untouched
+    const flatAfter = runJson(["export", "--project", "r12-nested-url", "--page", "team-flow/review", "--format", "json"]);
+    assert.equal(flatAfter.items.some((i) => i.slotKey === "flat-card"), true);
+
+    // 2. Major: Same-byte resize with autoLayout: false emits an SSE page:changed event
+    const imgSse = path.join(tmpRoot, "r12-sse-400x800.png");
+    fs.writeFileSync(imgSse, makeSolidPng(400, 800, () => [90, 120, 220]));
+    const sseInit = path.join(tmpRoot, "r12-sse-init.json");
+    fs.writeFileSync(
+      sseInit,
+      JSON.stringify({
+        page: "r12-sse-resize",
+        autoLayout: false,
+        items: [{ file: imgSse, slotKey: "sse-card", title: "SSE Card", width: 150 }],
+      })
+    );
+    const sseRes = runJson(["batch", "--manifest", sseInit]);
+    const ssePageId = sseRes.page.id;
+
+    // Subscribe to /api/events and verify same-byte resize broadcasts page:changed
+    const http = await import("node:http");
+    let sseReceived = false;
+    const sseWait = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for SSE page:changed on same-byte resize")), 4000);
+      const req = http.get(`${baseUrl}/api/events`, { agent: false }, (res) => {
+        let buf = "";
+        res.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          if (buf.includes(`"pageId":"${ssePageId}"`) && buf.includes(`"type":"page:changed"`)) {
+            sseReceived = true;
+            clearTimeout(timer);
+            req.destroy();
+            resolve();
+          }
+        });
+      });
+      req.on("error", (err) => {
+        if (!sseReceived) {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    });
+
+    // Give SSE client a brief moment to connect before triggering the same-byte resize
+    await new Promise((r) => setTimeout(r, 150));
+    const sseResize = path.join(tmpRoot, "r12-sse-resize.json");
+    fs.writeFileSync(
+      sseResize,
+      JSON.stringify({
+        page: "r12-sse-resize",
+        autoLayout: false,
+        items: [{ file: imgSse, slotKey: "sse-card", title: "SSE Card", width: 400 }],
+      })
+    );
+    runJson(["batch", "--manifest", sseResize]);
+    await sseWait;
+    assert.equal(sseReceived, true);
+
+    // 3. Moderate: Renamed section ("Checkout" -> "Payment") can be referenced by its current title in preview & publish
+    const renameInit = path.join(tmpRoot, "r12-rename-init.json");
+    fs.writeFileSync(
+      renameInit,
+      JSON.stringify({
+        page: "r12-renamed-sec",
+        sections: [{ title: "Checkout" }],
+        notes: [{ slotKey: "chk-note", section: "Checkout", title: "Step", body: "Checkout step" }],
+      })
+    );
+    runJson(["batch", "--manifest", renameInit]);
+    const renameExport = runJson(["export", "--page", "r12-renamed-sec", "--format", "json"]);
+    const checkoutSecId = renameExport.sections.find((s) => s.title === "Checkout").id;
+
+    // Rename Checkout -> Payment via HTTP PATCH
+    await new Promise((resolve, reject) => {
+      const payload = JSON.stringify({ title: "Payment" });
+      const req = http.request(
+        `${baseUrl}/api/sections/${encodeURIComponent(checkoutSecId)}`,
+        {
+          method: "PATCH",
+          agent: false,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", resolve);
+        }
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
+
+    const refRenamed = path.join(tmpRoot, "r12-ref-renamed.json");
+    fs.writeFileSync(
+      refRenamed,
+      JSON.stringify({
+        page: "r12-renamed-sec",
+        items: [{ refSection: "Payment", slotKey: "jump-pay", title: "Jump to Payment" }],
+      })
+    );
+    const refRenamedPrev = runJson(["batch", "--manifest", refRenamed, "--dry-run"]);
+    assert.equal(refRenamedPrev.summary.new, 1);
+    const refRenamedPub = runJson(["batch", "--manifest", refRenamed]);
+    assert.equal(refRenamedPub.items[0].refSectionId, checkoutSecId);
+    assert.equal(refRenamedPub.items[0].refSectionTitle, "Payment");
+  });
 });

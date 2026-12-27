@@ -879,9 +879,13 @@ export class PinboardDB {
     const page = this.getPageById(input.pageId);
     if (!page) throw new Error(`Page not found: ${input.pageId}`);
     const slug = slugify(input.slug || input.title);
-    const existingRow = this.db
+    const trimmedTitle = input.title.trim();
+    const existingRow = (this.db
       .prepare(`SELECT * FROM sections WHERE page_id = ? AND slug = ?`)
-      .get(input.pageId, slug) as Record<string, unknown> | undefined;
+      .get(input.pageId, slug) ||
+      this.db
+        .prepare(`SELECT * FROM sections WHERE page_id = ? AND LOWER(title) = LOWER(?)`)
+        .get(input.pageId, trimmedTitle)) as Record<string, unknown> | undefined;
     const existingSections = this.listSections(input.pageId);
     const nextOrderInCol = (colIdx: number, excludeId?: string): number => {
       const orders = existingSections
@@ -1295,6 +1299,7 @@ export class PinboardDB {
           // Still apply any non-null metadata updates (title/caption/sourcePath/badge/pairGroup/sectionId)
           // and unarchive if this slot had been archived previously
           const wasArchived = Boolean(existing.archivedAt);
+          const nextTitle = input.title || existing.title;
           const nextCaption = input.caption !== undefined ? input.caption : existing.caption;
           const nextSourcePath = input.sourcePath !== undefined ? input.sourcePath : existing.sourcePath;
           const nextBadge = input.badge !== undefined ? input.badge : existing.badge;
@@ -1312,6 +1317,18 @@ export class PinboardDB {
               : input.width !== undefined && input.naturalWidth > 0
                 ? Math.max(1, Math.round(input.width * (input.naturalHeight / input.naturalWidth)))
                 : null;
+          const metadataOrGeomChanged =
+            wasArchived ||
+            nextTitle !== existing.title ||
+            nextCaption !== existing.caption ||
+            nextSourcePath !== existing.sourcePath ||
+            nextBadge !== existing.badge ||
+            nextPairGroup !== existing.pairGroup ||
+            nextSectionId !== existing.sectionId ||
+            (input.x !== undefined && input.x !== existing.x) ||
+            (input.y !== undefined && input.y !== existing.y) ||
+            (dedupWidth !== null && dedupWidth !== existing.width) ||
+            (dedupHeight !== null && dedupHeight !== existing.height);
           this.db
             .prepare(
               `UPDATE items
@@ -1325,7 +1342,7 @@ export class PinboardDB {
                WHERE id = ?`
             )
             .run(
-              input.title || existing.title,
+              nextTitle,
               nextCaption,
               nextSourcePath,
               nextBadge,
@@ -1347,7 +1364,7 @@ export class PinboardDB {
               action: "unarchived",
               actor,
               actorType,
-              summary: `Restored archived "${input.title || existing.title}"`,
+              summary: `Restored archived "${nextTitle}"`,
               payload: { slotKey: existing.slotKey },
             });
           }
@@ -1355,7 +1372,7 @@ export class PinboardDB {
           const activeRev =
             updatedItem.revisions.find((r) => r.id === updatedItem.currentRevisionId) ||
             updatedItem.revisions[updatedItem.revisions.length - 1];
-          return { item: updatedItem, revision: activeRev, created: false, deduped: !wasArchived };
+          return { item: updatedItem, revision: activeRev, created: false, deduped: !metadataOrGeomChanged };
         }
       }
 
