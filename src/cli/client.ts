@@ -155,6 +155,22 @@ export async function stopServer(config = getConfig()): Promise<{ stopped: boole
   return { stopped: true, pid };
 }
 
+function readCliToken(config: PinboardConfig): string | null {
+  try {
+    if (!fs.existsSync(config.pidFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(config.pidFile, "utf8")) as {
+      homeDir?: string;
+      cliToken?: string;
+    };
+    if (raw.homeDir && path.resolve(raw.homeDir) !== path.resolve(config.homeDir)) {
+      return null;
+    }
+    return typeof raw.cliToken === "string" && raw.cliToken.length > 0 ? raw.cliToken : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function apiRequest<T>(
   config: PinboardConfig,
   endpoint: string,
@@ -165,6 +181,10 @@ export async function apiRequest<T>(
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
+  }
+  const cliToken = readCliToken(config);
+  if (cliToken) {
+    headers["X-Pinboard-Token"] = cliToken;
   }
   if (init?.headers) {
     Object.assign(headers, init.headers);

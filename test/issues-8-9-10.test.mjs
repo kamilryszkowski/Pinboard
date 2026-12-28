@@ -4455,4 +4455,269 @@ describe("Issues #8, #9, and #10 end-to-end regressions", () => {
     assert.equal(urlPrev.page.slug, "next-review");
     assert.equal(urlPrev.page.exists, false);
   });
+
+  it("Round 21 & transactional server batch regressions: page_ prefix parent parity, standalone upload preflight, root overlap & fitSections push, tall grouped row shift, existing project dry-run, and atomic rollback", async () => {
+    const http = await import("node:http");
+    const reqJson = (method, urlPath, body, extraHeaders = {}) =>
+      new Promise((resolve, reject) => {
+        const payload = body === undefined ? null : JSON.stringify(body);
+        const req = http.request(
+          `${baseUrl}${urlPath}`,
+          {
+            method,
+            agent: false,
+            headers: {
+              ...(payload
+                ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }
+                : {}),
+              ...extraHeaders,
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c) => {
+              data += c;
+            });
+            res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+          }
+        );
+        req.on("error", reject);
+        if (payload) req.end(payload);
+        else req.end();
+      });
+
+    // 1. High: `--page page_one/review` must resolve `page-one/review` identically in preview & publish
+    const r21PrefixInit = path.join(tmpRoot, "r21-prefix-init.json");
+    fs.writeFileSync(
+      r21PrefixInit,
+      JSON.stringify({
+        page: "page-one/review",
+        notes: [{ slotKey: "existing-slot", title: "Existing", body: "Active" }],
+      })
+    );
+    runJson(["batch", "--manifest", r21PrefixInit]);
+    const r21PrefixNext = path.join(tmpRoot, "r21-prefix-next.json");
+    fs.writeFileSync(
+      r21PrefixNext,
+      JSON.stringify({
+        page: "page_one/review",
+        archiveOmitted: true,
+        notes: [{ slotKey: "replacement-slot", title: "Replacement", body: "New" }],
+      })
+    );
+    const prefixPrev = runJson(["batch", "--manifest", r21PrefixNext, "--dry-run"]);
+    assert.equal(prefixPrev.page.path, "page-one/review");
+    assert.equal(prefixPrev.summary.toArchive, 1, "Preview must see the exact archive on page-one/review");
+    const prefixPub = runJson(["batch", "--manifest", r21PrefixNext]);
+    assert.equal(prefixPub.archived.length, 1);
+    assert.equal(prefixPub.archived[0].slotKey, "existing-slot");
+
+    // 2. High: Standalone `upload` preflight catches >80 MiB on BOTH multi-file & `--before` without persisting first file
+    const smallOk = path.join(tmpRoot, "r21-small-ok.png");
+    fs.writeFileSync(smallOk, makeSolidPng(80, 80, () => [40, 160, 80]));
+    const longMultiBig = path.join(tmpRoot, `${"m".repeat(246)}.png`);
+    try {
+      const tinyPng = makeSolidPng(16, 16, () => [10, 20, 30]);
+      const fd = fs.openSync(longMultiBig, "w");
+      fs.writeSync(fd, tinyPng, 0, tinyPng.length, 0);
+      fs.ftruncateSync(fd, 60 * 1024 * 1024 - 450);
+      fs.closeSync(fd);
+
+      assert.throws(
+        () => runCli(["upload", smallOk, longMultiBig, "--page", "r21-upload-atomic", "--json"]),
+        /80 MiB/i
+      );
+      assert.throws(
+        () =>
+          runCli([
+            "upload",
+            longMultiBig,
+            "--before",
+            smallOk,
+            "--page",
+            "r21-upload-atomic",
+            "--json",
+          ]),
+        /80 MiB/i
+      );
+      // Confirm page was NOT even created / mutated
+      assert.throws(
+        () => runCli(["export", "--page", "r21-upload-atomic", "--format", "json"]),
+        /Page not found/i
+      );
+    } finally {
+      if (fs.existsSync(longMultiBig)) fs.rmSync(longMultiBig, { force: true });
+    }
+
+    // 3. Medium: Root Before (200x100) -> After (500x900) avoids section overlap,
+    //    AND `fitSections: true` pushes newly placed root card cleanly down below the expanded section
+    const r21SecSetup = path.join(tmpRoot, "r21-root-sec.json");
+    fs.writeFileSync(
+      r21SecSetup,
+      JSON.stringify({
+        page: "r21-root-fit",
+        sections: [{ title: "Upper Box" }],
+        notes: [{ slotKey: "u-note", section: "Upper Box", title: "Upper", body: "In box" }],
+      })
+    );
+    runJson(["batch", "--manifest", r21SecSetup]);
+    const r21Exp0 = runJson(["export", "--page", "r21-root-fit", "--format", "json"]);
+    const upperSec0 = r21Exp0.sections.find((s) => s.title === "Upper Box");
+    // Move Upper Box down to y=300 so a 200x100 Before fits at (80,80) above it, while 500x900 After would collide!
+    const moveRes = await reqJson("PATCH", `/api/sections/${encodeURIComponent(upperSec0.id)}`, {
+      y: 300,
+      moveChildrenBy: { dx: 0, dy: 300 - upperSec0.y },
+    });
+    assert.equal(moveRes.status, 200);
+
+    const smallBefore = path.join(tmpRoot, "r21-ba-200x100.png");
+    const tallAfter = path.join(tmpRoot, "r21-ba-500x900.png");
+    const tallCardInSec = path.join(tmpRoot, "r21-sec-tall-800.png");
+    fs.writeFileSync(smallBefore, makeSolidPng(200, 100, () => [120, 40, 40]));
+    fs.writeFileSync(tallAfter, makeSolidPng(500, 900, () => [40, 120, 40]));
+    fs.writeFileSync(tallCardInSec, makeSolidPng(400, 800, () => [40, 40, 180]));
+
+    const r21BaRoot = path.join(tmpRoot, "r21-ba-root.json");
+    fs.writeFileSync(
+      r21BaRoot,
+      JSON.stringify({
+        page: "r21-root-fit",
+        autoLayout: false,
+        fitSections: true,
+        items: [
+          { beforeFile: smallBefore, afterFile: tallAfter, slotKey: "root-ba", title: "Root BA" },
+          { file: tallCardInSec, section: "Upper Box", slotKey: "sec-tall", title: "Sec Tall" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r21BaRoot]);
+    const r21Exp1 = runJson(["export", "--page", "r21-root-fit", "--format", "json"]);
+    const upperSec1 = r21Exp1.sections.find((s) => s.title === "Upper Box");
+    const rootBa = r21Exp1.items.find((i) => i.slotKey === "root-ba");
+    assert.equal(
+      boxesOverlap(
+        { x: rootBa.x, y: rootBa.y, width: rootBa.width, height: rootBa.height + 76 },
+        { x: upperSec1.x, y: upperSec1.y, width: upperSec1.width, height: upperSec1.height }
+      ),
+      false,
+      "Root before/after card and fitted section must not overlap"
+    );
+
+    // 4. Medium: Adding a 900px-tall grouped card beside a 100px-tall card with autoLayout: false
+    //    must shift subsequent rows cleanly down so no cards overlap
+    const shortImg = path.join(tmpRoot, "r21-short-200x100.png");
+    const nextRowImg = path.join(tmpRoot, "r21-next-row-200x120.png");
+    const tallPartner = path.join(tmpRoot, "r21-tall-300x900.png");
+    fs.writeFileSync(shortImg, makeSolidPng(200, 100, () => [100, 100, 200]));
+    fs.writeFileSync(nextRowImg, makeSolidPng(200, 120, () => [200, 100, 100]));
+    fs.writeFileSync(tallPartner, makeSolidPng(300, 900, () => [100, 200, 100]));
+
+    const r21PairInit = path.join(tmpRoot, "r21-pair-init.json");
+    fs.writeFileSync(
+      r21PairInit,
+      JSON.stringify({
+        page: "r21-tall-pair-row",
+        sections: [{ title: "Rows Box" }],
+        items: [
+          { file: shortImg, section: "Rows Box", slotKey: "row1-left", group: "row1", title: "Row 1 Left" },
+          { file: nextRowImg, section: "Rows Box", slotKey: "row2-card", title: "Row 2 Card" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r21PairInit]);
+
+    const r21AddTallPartner = path.join(tmpRoot, "r21-add-tall-partner.json");
+    fs.writeFileSync(
+      r21AddTallPartner,
+      JSON.stringify({
+        page: "r21-tall-pair-row",
+        autoLayout: false,
+        fitSections: true,
+        items: [
+          { file: tallPartner, section: "Rows Box", slotKey: "row1-right", group: "row1", title: "Row 1 Tall Partner" },
+        ],
+      })
+    );
+    runJson(["batch", "--manifest", r21AddTallPartner]);
+    const r21RowsExp = runJson(["export", "--page", "r21-tall-pair-row", "--format", "json"]);
+    const row1Right = r21RowsExp.items.find((i) => i.slotKey === "row1-right");
+    const row2Card = r21RowsExp.items.find((i) => i.slotKey === "row2-card");
+    assert.equal(
+      boxesOverlap(
+        { x: row1Right.x, y: row1Right.y, width: row1Right.width, height: row1Right.height + 76 },
+        { x: row2Card.x, y: row2Card.y, width: row2Card.width, height: row2Card.height + 76 }
+      ),
+      false,
+      "Tall grouped partner must shift subsequent row down instead of overlapping it"
+    );
+
+    // 5. Low: Missing page under an EXISTING project reports existing project (not `exists: false`)
+    const r21ExistingProjPrev = path.join(tmpRoot, "r21-new-page-existing-proj.json");
+    fs.writeFileSync(
+      r21ExistingProjPrev,
+      JSON.stringify({
+        page: "brand-new-page-r21",
+        notes: [{ slotKey: "np-1", title: "NP", body: "Hello" }],
+      })
+    );
+    const existingProjPrev = runJson(["batch", "--manifest", r21ExistingProjPrev, "--dry-run"]);
+    assert.ok(existingProjPrev.project.id, "Existing project must return real project id in dry-run");
+    assert.equal(existingProjPrev.project.exists, undefined);
+    assert.equal(existingProjPrev.page.exists, false);
+    assert.equal(existingProjPrev.page.slug, "brand-new-page-r21");
+
+    // 6. Transactional server batch rollback: direct POST /api/batch with valid archive + late invalid upload
+    //    must roll back the entire SQLite transaction so zero slots are archived and zero sections are created!
+    const r21TxInit = path.join(tmpRoot, "r21-tx-init.json");
+    fs.writeFileSync(
+      r21TxInit,
+      JSON.stringify({
+        page: "r21-tx-rollback",
+        notes: [{ slotKey: "tx-keep", title: "TX Keep", body: "Must survive rollback" }],
+      })
+    );
+    runJson(["batch", "--manifest", r21TxInit]);
+    const txExpBefore = runJson(["export", "--page", "r21-tx-rollback", "--format", "json"]);
+
+    const badTxRes = await reqJson("POST", "/api/batch", {
+      dryRun: false,
+      target: {
+        projectId: txExpBefore.project.id,
+        projectSlug: txExpBefore.project.slug,
+        pageId: txExpBefore.page.id,
+        pageSlug: txExpBefore.page.slug,
+      },
+      manifest: {
+        sections: [{ title: "Phantom Rollback Section" }],
+        archiveSlots: [{ slotKey: "tx-keep", reason: "Should be rolled back" }],
+        items: [
+          {
+            slotKey: "bad-aspect",
+            title: "Bad Aspect",
+            section: "Phantom Rollback Section",
+            width: 400,
+            height: 100, // mismatched aspect ratio for 200x200 image -> fails inside transaction!
+            file: {
+              filename: "square.png",
+              dataBase64: makeSolidPng(200, 200, () => [50, 50, 50]).toString("base64"),
+            },
+          },
+        ],
+      },
+      actor: "AI",
+      actorType: "ai",
+    });
+    assert.equal(badTxRes.status, 400);
+    const txExpAfter = runJson(["export", "--page", "r21-tx-rollback", "--format", "json"]);
+    assert.equal(
+      txExpAfter.items.some((i) => i.slotKey === "tx-keep"),
+      true,
+      "Archived slot must be rolled back on transactional batch failure"
+    );
+    assert.equal(
+      txExpAfter.sections.some((s) => s.title === "Phantom Rollback Section"),
+      false,
+      "Created section must be rolled back on transactional batch failure"
+    );
+  });
 });

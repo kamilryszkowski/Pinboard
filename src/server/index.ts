@@ -29,6 +29,7 @@ export async function startServer(overrides?: { port?: number; host?: string; ho
     port: config.port,
     url: getBaseUrl(config),
     homeDir: config.homeDir,
+    cliToken: handle.cliToken,
     startedAt: new Date().toISOString(),
   };
   fs.writeFileSync(config.pidFile, JSON.stringify(state, null, 2), { mode: 0o600 });

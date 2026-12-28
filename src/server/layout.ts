@@ -18,6 +18,67 @@ function getCardChromeHeight(item: CanvasItem): number {
   return item.kind === "image" ? CARD_CHROME_HEIGHT : NON_IMAGE_CHROME_HEIGHT;
 }
 
+function rectsOverlap(
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number
+): boolean {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+/**
+ * When a sectioned card is placed or grows taller without explicit coordinates (e.g. adding
+ * a tall partner to an existing grouped row with autoLayout: false), shift any overlapping
+ * cards on subsequent rows cleanly downward so sibling rows never overlap.
+ */
+export function shiftOverlappingRowsDown(
+  db: PinboardDB,
+  item: CanvasItem,
+  actor = "System",
+  actorType: "human" | "ai" = "ai"
+): boolean {
+  if (!item.sectionId) return false;
+  const itemChrome = getCardChromeHeight(item);
+  const siblings = db
+    .listItems(item.pageId)
+    .filter((other) => other.id !== item.id && other.sectionId === item.sectionId);
+  const overlappingBelow = siblings.filter(
+    (other) =>
+      other.y > item.y &&
+      rectsOverlap(
+        item.x,
+        item.y,
+        item.width,
+        item.height + itemChrome,
+        other.x,
+        other.y,
+        other.width,
+        other.height + getCardChromeHeight(other)
+      )
+  );
+  if (overlappingBelow.length === 0) return false;
+  const minOverlapY = Math.min(...overlappingBelow.map((o) => o.y));
+  const requiredTop = item.y + item.height + itemChrome + GAP_Y;
+  const dy = requiredTop - minOverlapY;
+  if (dy <= 0) return false;
+  for (const sib of siblings) {
+    if (sib.y >= minOverlapY) {
+      db.updateItem(sib.id, {
+        y: sib.y + dy,
+        actor,
+        actorType,
+        silentHistory: true,
+      });
+    }
+  }
+  return true;
+}
+
 /**
  * Computes a clean next position for a newly added item on a page (inside a section or free canvas).
  *
@@ -269,150 +330,204 @@ export function pushOverlappingSections(
   if (!grewLeft && !grewUp && !grewRight && !grewDown) return;
 
   const sections = db.listSections(expanded.pageId);
-  if (sections.length < 2) return;
+  if (sections.length === 0) return;
   const byId = new Map(sections.map((s) => [s.id, { ...s }]));
   const curExpanded = byId.get(expandedSectionId)!;
 
-  // If the section expanded leftward into an existing left-hand neighbor, shift the expanded
-  // section (and its children) rightward clear of that neighbor instead of pushing neighbors negative.
-  if (grewLeft) {
-    const leftBlockers = Array.from(byId.values()).filter(
-      (other) =>
-        other.id !== curExpanded.id &&
-        other.x + other.width <= prevBounds.x + 1 &&
-        other.y < curExpanded.y + curExpanded.height &&
-        other.y + other.height > curExpanded.y &&
-        other.x + other.width + SECTION_GAP_X > curExpanded.x
-    );
-    if (leftBlockers.length > 0) {
-      const minX = Math.max(...leftBlockers.map((b) => b.x + b.width)) + SECTION_GAP_X;
-      const dx = minX - curExpanded.x;
-      if (dx > 0) {
-        db.updateSection(curExpanded.id, {
-          x: minX,
-          moveChildrenBy: { dx, dy: 0 },
-          actor,
-          actorType,
-          silentHistory: true,
-        });
-        curExpanded.x = minX;
-        grewRight = true;
-      }
-    }
-  }
-
-  // Similarly, if the section expanded upward into an existing upper neighbor, shift it downward clear.
-  if (grewUp) {
-    const topBlockers = Array.from(byId.values()).filter(
-      (other) =>
-        other.id !== curExpanded.id &&
-        other.y + other.height <= prevBounds.y + 1 &&
-        other.x < curExpanded.x + curExpanded.width &&
-        other.x + other.width > curExpanded.x &&
-        other.y + other.height + SECTION_GAP_Y > curExpanded.y
-    );
-    if (topBlockers.length > 0) {
-      const minY = Math.max(...topBlockers.map((b) => b.y + b.height)) + SECTION_GAP_Y;
-      const dy = minY - curExpanded.y;
-      if (dy > 0) {
-        db.updateSection(curExpanded.id, {
-          y: minY,
-          moveChildrenBy: { dx: 0, dy },
-          actor,
-          actorType,
-          silentHistory: true,
-        });
-        curExpanded.y = minY;
-        grewDown = true;
-      }
-    }
-  }
-
-  if (!grewRight && !grewDown) return;
-
-  interface PushStep {
-    id: string;
-    axis: "right" | "down" | "both";
-    prevRight: number;
-    prevBottom: number;
-  }
-  const queue: PushStep[] = [
-    {
-      id: expandedSectionId,
-      axis: grewRight && grewDown ? "both" : grewRight ? "right" : "down",
-      prevRight: prevBounds.x + prevBounds.width,
-      prevBottom: prevBounds.y + prevBounds.height,
-    },
-  ];
-
-  while (queue.length > 0) {
-    const step = queue.shift()!;
-    const cur = byId.get(step.id);
-    if (!cur) continue;
-    const curRight = cur.x + cur.width;
-    const curBottom = cur.y + cur.height;
-
-    if (step.axis === "right" || step.axis === "both") {
-      const rightCandidates = Array.from(byId.values())
-        .filter(
-          (other) =>
-            other.id !== cur.id &&
-            other.x >= cur.x &&
-            other.y < curBottom &&
-            other.y + other.height > cur.y &&
-            (step.axis === "both"
-              ? other.x >= step.prevRight - 1 || (other.x > cur.x && other.y < step.prevBottom)
-              : true)
-        )
-        .sort((a, b) => a.x - b.x);
-
-      for (const other of rightCandidates) {
-        const minX = curRight + SECTION_GAP_X;
-        if (other.x < minX) {
-          const dx = minX - other.x;
-          const prevRight = other.x + other.width;
-          const prevBottom = other.y + other.height;
-          db.updateSection(other.id, {
+  if (sections.length >= 2) {
+    // If the section expanded leftward into an existing left-hand neighbor, shift the expanded
+    // section (and its children) rightward clear of that neighbor instead of pushing neighbors negative.
+    if (grewLeft) {
+      const leftBlockers = Array.from(byId.values()).filter(
+        (other) =>
+          other.id !== curExpanded.id &&
+          other.x + other.width <= prevBounds.x + 1 &&
+          other.y < curExpanded.y + curExpanded.height &&
+          other.y + other.height > curExpanded.y &&
+          other.x + other.width + SECTION_GAP_X > curExpanded.x
+      );
+      if (leftBlockers.length > 0) {
+        const minX = Math.max(...leftBlockers.map((b) => b.x + b.width)) + SECTION_GAP_X;
+        const dx = minX - curExpanded.x;
+        if (dx > 0) {
+          db.updateSection(curExpanded.id, {
             x: minX,
             moveChildrenBy: { dx, dy: 0 },
             actor,
             actorType,
             silentHistory: true,
           });
-          other.x = minX;
-          queue.push({ id: other.id, axis: "right", prevRight, prevBottom });
+          curExpanded.x = minX;
+          grewRight = true;
         }
       }
     }
 
-    if (step.axis === "down" || step.axis === "both") {
-      const downCandidates = Array.from(byId.values())
-        .filter(
-          (other) =>
-            other.id !== cur.id &&
-            other.x < curRight &&
-            other.x + other.width > cur.x &&
-            other.y >= cur.y &&
-            (step.axis === "both" ? other.y >= step.prevBottom - 1 || other.x < step.prevRight : true)
-        )
-        .sort((a, b) => a.y - b.y);
-
-      for (const other of downCandidates) {
-        const minY = curBottom + SECTION_GAP_Y;
-        if (other.y < minY) {
-          const dy = minY - other.y;
-          const prevRight = other.x + other.width;
-          const prevBottom = other.y + other.height;
-          db.updateSection(other.id, {
+    // Similarly, if the section expanded upward into an existing upper neighbor, shift it downward clear.
+    if (grewUp) {
+      const topBlockers = Array.from(byId.values()).filter(
+        (other) =>
+          other.id !== curExpanded.id &&
+          other.y + other.height <= prevBounds.y + 1 &&
+          other.x < curExpanded.x + curExpanded.width &&
+          other.x + other.width > curExpanded.x &&
+          other.y + other.height + SECTION_GAP_Y > curExpanded.y
+      );
+      if (topBlockers.length > 0) {
+        const minY = Math.max(...topBlockers.map((b) => b.y + b.height)) + SECTION_GAP_Y;
+        const dy = minY - curExpanded.y;
+        if (dy > 0) {
+          db.updateSection(curExpanded.id, {
             y: minY,
             moveChildrenBy: { dx: 0, dy },
             actor,
             actorType,
             silentHistory: true,
           });
-          other.y = minY;
-          queue.push({ id: other.id, axis: "down", prevRight, prevBottom });
+          curExpanded.y = minY;
+          grewDown = true;
         }
+      }
+    }
+
+    if (grewRight || grewDown) {
+      interface PushStep {
+        id: string;
+        axis: "right" | "down" | "both";
+        prevRight: number;
+        prevBottom: number;
+      }
+      const queue: PushStep[] = [
+        {
+          id: expandedSectionId,
+          axis: grewRight && grewDown ? "both" : grewRight ? "right" : "down",
+          prevRight: prevBounds.x + prevBounds.width,
+          prevBottom: prevBounds.y + prevBounds.height,
+        },
+      ];
+
+      while (queue.length > 0) {
+        const step = queue.shift()!;
+        const cur = byId.get(step.id);
+        if (!cur) continue;
+        const curRight = cur.x + cur.width;
+        const curBottom = cur.y + cur.height;
+
+        if (step.axis === "right" || step.axis === "both") {
+          const rightCandidates = Array.from(byId.values())
+            .filter(
+              (other) =>
+                other.id !== cur.id &&
+                other.x >= cur.x &&
+                other.y < curBottom &&
+                other.y + other.height > cur.y &&
+                (step.axis === "both"
+                  ? other.x >= step.prevRight - 1 || (other.x > cur.x && other.y < step.prevBottom)
+                  : true)
+            )
+            .sort((a, b) => a.x - b.x);
+
+          for (const other of rightCandidates) {
+            const minX = curRight + SECTION_GAP_X;
+            if (other.x < minX) {
+              const dx = minX - other.x;
+              const prevRight = other.x + other.width;
+              const prevBottom = other.y + other.height;
+              db.updateSection(other.id, {
+                x: minX,
+                moveChildrenBy: { dx, dy: 0 },
+                actor,
+                actorType,
+                silentHistory: true,
+              });
+              other.x = minX;
+              queue.push({ id: other.id, axis: "right", prevRight, prevBottom });
+            }
+          }
+        }
+
+        if (step.axis === "down" || step.axis === "both") {
+          const downCandidates = Array.from(byId.values())
+            .filter(
+              (other) =>
+                other.id !== cur.id &&
+                other.x < curRight &&
+                other.x + other.width > cur.x &&
+                other.y >= cur.y &&
+                (step.axis === "both" ? other.y >= step.prevBottom - 1 || other.x < step.prevRight : true)
+            )
+            .sort((a, b) => a.y - b.y);
+
+          for (const other of downCandidates) {
+            const minY = curBottom + SECTION_GAP_Y;
+            if (other.y < minY) {
+              const dy = minY - other.y;
+              const prevRight = other.x + other.width;
+              const prevBottom = other.y + other.height;
+              db.updateSection(other.id, {
+                y: minY,
+                moveChildrenBy: { dx: 0, dy },
+                actor,
+                actorType,
+                silentHistory: true,
+              });
+              other.y = minY;
+              queue.push({ id: other.id, axis: "down", prevRight, prevBottom });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Push any active unsectioned (root) cards that now overlap an expanded/shifted section cleanly downward
+  const rootItems = db
+    .listItems(expanded.pageId)
+    .filter((it) => !it.sectionId)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  if (rootItems.length > 0) {
+    const finalSections = Array.from(byId.values());
+    const rootState = rootItems.map((it) => ({
+      item: it,
+      x: it.x,
+      y: it.y,
+      w: it.width,
+      h: it.height + getCardChromeHeight(it),
+    }));
+    for (let i = 0; i < rootState.length; i++) {
+      const cur = rootState[i];
+      let targetY = cur.y;
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const sec of finalSections) {
+          if (rectsOverlap(cur.x, targetY, cur.w, cur.h, sec.x, sec.y, sec.width, sec.height)) {
+            const nextY = sec.y + sec.height + GAP_Y;
+            if (nextY > targetY) {
+              targetY = nextY;
+              changed = true;
+            }
+          }
+        }
+        for (let j = 0; j < i; j++) {
+          const prev = rootState[j];
+          if (rectsOverlap(cur.x, targetY, cur.w, cur.h, prev.x, prev.y, prev.w, prev.h)) {
+            const nextY = prev.y + prev.h + GAP_Y;
+            if (nextY > targetY) {
+              targetY = nextY;
+              changed = true;
+            }
+          }
+        }
+      }
+      if (targetY !== cur.y) {
+        db.updateItem(cur.item.id, {
+          y: targetY,
+          actor,
+          actorType,
+          silentHistory: true,
+        });
+        cur.y = targetY;
       }
     }
   }

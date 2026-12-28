@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ServerBatchRequest, ServerBatchTarget } from "../server/batch.js";
 import { getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js";
 import { parseImageMetadata } from "../server/image-meta.js";
 import type {
@@ -92,10 +93,94 @@ function buildUploadPayload(
   };
 }
 
-function validateImageFilesUpFront(filePaths: string[], flags?: ParsedArgs["flags"]): void {
+function validateImageFilesUpFront(
+  filePaths: string[],
+  flags?: ParsedArgs["flags"],
+  opts?: { beforeFile?: string }
+): void {
   const errors: string[] = [];
   const { actor, actorType } = flags ? getActor(flags) : { actor: "AI", actorType: "ai" as ActorType };
-  const multi = filePaths.length > 1;
+  const beforeFile = opts?.beforeFile;
+  const multi = !beforeFile && filePaths.length > 1;
+  const layout = flags ? getStr(flags, "layout") || (beforeFile ? "compare" : "column") : "column";
+  const resolvedCommit = flags
+    ? getStr(flags, "commit") || detectRepoContext().commitSha || "0".repeat(40)
+    : null;
+
+  if (beforeFile && flags) {
+    const afterFile = filePaths[0];
+    const beforeAbs = path.resolve(beforeFile);
+    const afterAbs = path.resolve(afterFile);
+    const baseTitle = getStr(flags, "title") || path.basename(afterAbs, path.extname(afterAbs));
+    const slotKey = getStr(flags, "slot")?.trim();
+    const shared = {
+      title: baseTitle,
+      caption: getStr(flags, "caption"),
+      sourcePath: getStr(flags, "source-path"),
+      badge: getStr(flags, "badge"),
+      pairGroup: getStr(flags, "group"),
+      slotKey,
+      sectionTitle: getStr(flags, "section"),
+      layout,
+      actor,
+      actorType,
+    };
+
+    const validateOne = (
+      abs: string,
+      makePayload: (meta: { width: number; height: number } | null) => Record<string, unknown>
+    ) => {
+      if (!fs.existsSync(abs)) {
+        errors.push(`File not found: ${abs}`);
+        return;
+      }
+      try {
+        const stat = fs.statSync(abs);
+        if (Math.ceil(stat.size / 3) * 4 >= MAX_UPLOAD_BODY_BYTES) {
+          errors.push(
+            `File "${path.basename(abs)}" encoded upload payload (~${((Math.ceil(stat.size / 3) * 4) / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+          );
+          return;
+        }
+        const buf = fs.readFileSync(abs);
+        const meta = parseImageMetadata(buf, path.basename(abs));
+        const envelopeBytes = Buffer.byteLength(JSON.stringify(makePayload(meta)));
+        const encodedBytes = estimateEncodedUploadBytes(stat.size, envelopeBytes);
+        if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+          errors.push(
+            `File "${path.basename(abs)}" encoded upload payload (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+          );
+        }
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
+      }
+    };
+
+    validateOne(beforeAbs, () =>
+      buildUploadPayload(beforeAbs, "", {
+        ...shared,
+        revisionLabel: getStr(flags, "before-label") || "Before",
+        commitSha: getStr(flags, "before-commit") || null,
+        seedIfEmpty: Boolean(slotKey),
+      })
+    );
+    validateOne(afterAbs, (meta) => {
+      const display = meta ? computeDisplaySize(meta.width, meta.height) : undefined;
+      return buildUploadPayload(afterAbs, "", {
+        ...shared,
+        replaceItemId: "item_000000000000",
+        revisionLabel: getStr(flags, "revision-label") || "After",
+        commitSha: resolvedCommit,
+        ...(display ? { width: display.width, height: display.height } : {}),
+      });
+    });
+
+    if (errors.length > 0) {
+      throw new Error(`Upload aborted before modifying Pinboard:\n- ${errors.join("\n- ")}`);
+    }
+    return;
+  }
+
   for (const fp of filePaths) {
     const abs = path.resolve(fp);
     if (!fs.existsSync(abs)) {
@@ -114,12 +199,11 @@ function validateImageFilesUpFront(filePaths: string[], flags?: ParsedArgs["flag
                 badge: getStr(flags, "badge"),
                 pairGroup: getStr(flags, "group"),
                 slotKey: !multi ? getStr(flags, "slot") : undefined,
-                replaceItemId: !multi ? getStr(flags, "replace") : "item_000000000000",
+                replaceItemId: !multi ? getStr(flags, "replace") : undefined,
                 sectionTitle: getStr(flags, "section"),
-                layout: getStr(flags, "layout") || "column",
-                revisionLabel: getStr(flags, "revision-label") || "After",
-                commitSha: getStr(flags, "commit") || detectRepoContext().commitSha || "0".repeat(40),
-                seedIfEmpty: true,
+                layout,
+                revisionLabel: getStr(flags, "revision-label"),
+                commitSha: resolvedCommit,
                 actor,
                 actorType,
               })
@@ -214,9 +298,13 @@ function findMatchingPageInProject(
 ): Page | undefined {
   if (target.parentPath) {
     const parentCleaned = target.parentPath;
+    const parentSlugPath = parentCleaned
+      .split("/")
+      .map((s) => slugify(s))
+      .join("/");
     const parentPage =
       pages.find((p) => p.id === parentCleaned) ||
-      pages.find((p) => p.path === parentCleaned);
+      pages.find((p) => p.path === parentSlugPath);
     if (!parentPage) return undefined;
     return pages.find((p) => p.parentId === parentPage.id && p.slug === target.leafSlug);
   }
@@ -291,9 +379,13 @@ async function validateUrlPageIdConflicts(
         );
       }
     }
+    const canonicalSlugPath = target.parentPath
+      ? `${target.parentPath.split("/").map((s) => slugify(s)).join("/")}/${target.leafSlug}`
+      : target.canonicalPath;
     const pageMatches =
       (target.parentPath === null && target.cleaned === detail.page.id) ||
       target.canonicalPath === detail.page.path ||
+      canonicalSlugPath === detail.page.path ||
       (target.parentPath === null && detail.page.parentId === null && target.leafSlug === detail.page.slug);
     if (!pageMatches) {
       throw new Error(
@@ -1383,32 +1475,142 @@ function validateBatchManifest(
   return { manifest, files, fileInfoByPath, normalizedColumns, normalizedArchiveSlots };
 }
 
-function itemMatchesContentHash(item: CanvasItem, contentHash: string): boolean {
-  const activeRev =
-    item.revisions.find((r) => r.id === item.currentRevisionId) ||
-    item.revisions[item.revisions.length - 1];
-  if (!activeRev) return false;
-  if (activeRev.contentHash) return activeRev.contentHash === contentHash;
-  return activeRev.assetFilename.startsWith(`${contentHash.slice(0, 12)}-`);
-}
-
-async function tryLoadExistingPageDetail(
+async function resolveBatchTargetForServer(
   config: PinboardConfig,
   flags: ParsedArgs["flags"]
-): Promise<PageDetail | null> {
-  try {
-    const resolved = await resolveExistingProjectAndPage(config, flags, {
-      requirePage: true,
-      strictPath: true,
-    });
-    if (!resolved.page) return null;
-    return await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(resolved.page.id)}`);
-  } catch (err) {
-    if (err instanceof TargetNotFoundError) {
-      return null;
-    }
-    throw err;
+): Promise<{
+  target: ServerBatchTarget;
+  autoCommitSha: string | null;
+  commitBinding: (project: Project, page: Page) => void;
+}> {
+  const ctx = detectRepoContext();
+  const binding = readWorktreeBinding(ctx);
+  const rawUrl = getStr(flags, "url");
+  const urlParsed = rawUrl ? parsePinboardUrl(rawUrl) : {};
+
+  if (urlParsed.pageId) {
+    const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    await validateUrlPageIdConflicts(config, detail, flags);
+    const matchesCurrent =
+      Boolean(detail.project.repoPath) &&
+      path.resolve(detail.project.repoPath!) === path.resolve(ctx.repoPath);
+    return {
+      target: {
+        projectId: detail.project.id,
+        projectSlug: detail.project.slug,
+        projectName: detail.project.name,
+        repoPath: detail.project.repoPath ?? null,
+        pageId: detail.page.id,
+        pageSlug: detail.page.slug,
+        pageTitle: detail.page.title,
+        pageDisplaySlug: detail.page.path,
+      },
+      autoCommitSha: matchesCurrent ? ctx.commitSha : null,
+      commitBinding: () => {},
+    };
   }
+
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const urlTarget = parseCanonicalPageTarget(urlParsed.page);
+    const flagTarget = parseCanonicalPageTarget(flagPage || urlParsed.page, flagParent);
+    if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+      throw new Error(
+        `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+      );
+    }
+  }
+
+  const explicitProject = flagProject || urlParsed.project;
+  const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+  validateUrlProjectConflict(ws, flagProject, urlParsed.project);
+  validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const proj = findMatchingProjectInTree(ws, ctx, explicitProject);
+    if (proj) {
+      validateUrlPageConflict(proj.pages, flagPage, flagParent, urlParsed.page);
+    }
+  }
+
+  const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
+  const rawRepoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
+  const repoPath = rawRepoPath ? path.resolve(rawRepoPath) : null;
+
+  const existingProj = (() => {
+    if (repoPath) {
+      const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === repoPath);
+      if (byRepo) return byRepo;
+    }
+    if (projectInput) {
+      const byId = ws.projects.find((p) => p.id === projectInput);
+      if (byId) return byId;
+      const bySlug =
+        ws.projects.find((p) => p.slug === projectInput) ||
+        ws.projects.find((p) => p.slug === slugify(projectInput));
+      if (bySlug && (!repoPath || !bySlug.repoPath || path.resolve(bySlug.repoPath) === repoPath)) {
+        return bySlug;
+      }
+    }
+    return findMatchingProjectInTree(ws, ctx, projectInput);
+  })();
+
+  let pageInput = flagPage || urlParsed.page;
+  let pageTitleFallback: string | undefined;
+  if (!pageInput) {
+    if (rawUrl) {
+      throw new Error(`Pinboard URL "${rawUrl}" is missing a page segment (expected /p/<project>/<page>)`);
+    }
+    const effectiveProjSlug = existingProj?.slug || slugify(projectInput || ctx.name);
+    if (binding && binding.project === effectiveProjSlug) {
+      pageInput = binding.page;
+    } else if (isFeatureBranch(ctx.branch)) {
+      pageInput = branchToPageSlug(ctx.branch);
+      pageTitleFallback = ctx.branch;
+    }
+  }
+  if (!pageInput) {
+    throw new Error(
+      "Missing --page <slug> (pass --page <name>, --url <pinboard-url>, or run from a feature branch/bound worktree)"
+    );
+  }
+
+  const canonical = parseCanonicalPageTarget(pageInput, flagParent);
+  const pageTitle =
+    getStr(flags, "page-title") ||
+    pageTitleFallback ||
+    canonical.leafSlug
+      .replace(/[-_]+/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  const pageDisplaySlug = canonical.parentPath
+    ? `${canonical.parentPath}/${canonical.leafSlug}`
+    : canonical.cleaned;
+
+  return {
+    target: {
+      projectId: existingProj?.id,
+      projectSlug: projectInput || existingProj?.slug || ctx.slug,
+      projectName: projectInput || existingProj?.name || ctx.name,
+      repoPath,
+      pageSlug: canonical.parentPath ? canonical.leafSlug : canonical.cleaned,
+      pageTitle,
+      pageDescription: getStr(flags, "page-description") || null,
+      parentPath: canonical.parentPath,
+      pageDisplaySlug,
+    },
+    autoCommitSha: !urlParsed.project ? ctx.commitSha : null,
+    commitBinding: (project: Project, page: Page) => {
+      const matchesCurrentRepo =
+        !urlParsed.project &&
+        ((project.repoPath && path.resolve(project.repoPath) === path.resolve(ctx.repoPath)) ||
+          (!project.repoPath && !explicitProject && project.slug === ctx.slug));
+      if (matchesCurrentRepo) {
+        writeWorktreeBinding(ctx, project.slug, page.path);
+      }
+    },
+  };
 }
 
 async function uploadSingleFile(
@@ -2031,7 +2233,7 @@ export async function main(argv: string[]): Promise<void> {
       }
 
       // Validate ALL image files up front before creating/mutating any board state
-      validateImageFilesUpFront(beforeFile ? [beforeFile, files[0]] : files, flags);
+      validateImageFilesUpFront(files, flags, { beforeFile });
 
       const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
       const { actor, actorType } = getActor(flags);
@@ -2157,7 +2359,7 @@ export async function main(argv: string[]): Promise<void> {
       const baseDir = manifestArg === "-" ? process.cwd() : path.dirname(path.resolve(manifestArg));
 
       // Validate manifest schema and ALL referenced image files BEFORE mutating Pinboard (atomic pre-flight check)
-      const { manifest, fileInfoByPath, normalizedColumns, normalizedArchiveSlots } = validateBatchManifest(
+      const { manifest, normalizedColumns, normalizedArchiveSlots } = validateBatchManifest(
         parsedManifest,
         baseDir,
         flags
@@ -2174,14 +2376,16 @@ export async function main(argv: string[]): Promise<void> {
       }
       if (!mergedFlags.author && manifest.author) mergedFlags.author = manifest.author;
 
-      const cliArchiveSlots = getStrList(flags, "archive-slot").map((s) => ({
-        slotKey: s.trim(),
+      const cliArchiveSlots = getStrList(flags, "archive-slot").map((sk) => ({
+        slotKey: sk.trim(),
         reason: getStr(flags, "archive-reason") || undefined,
       }));
-      const explicitArchives = new Map<string, BatchArchiveEntry>();
+      const archiveSlotsDedup: Array<{ slotKey: string; reason?: string }> = [];
+      const seenArchiveKeys = new Set<string>();
       for (const a of [...normalizedArchiveSlots, ...cliArchiveSlots]) {
-        if (a.slotKey && !explicitArchives.has(a.slotKey)) {
-          explicitArchives.set(a.slotKey, a);
+        if (a.slotKey && !seenArchiveKeys.has(a.slotKey)) {
+          seenArchiveKeys.add(a.slotKey);
+          archiveSlotsDedup.push({ slotKey: a.slotKey, reason: a.reason });
         }
       }
       const archiveOmitted =
@@ -2189,1575 +2393,86 @@ export async function main(argv: string[]): Promise<void> {
       const fitSections =
         "fit-sections" in flags ? getBool(flags, "fit-sections") : manifest.fitSections === true;
 
-      // Load existing page detail read-only for pre-flight validation, preview, and omitted-slot checks
-      const existingDetail = await tryLoadExistingPageDetail(config, mergedFlags);
-      const existingActiveItems = existingDetail?.items || [];
-      const existingArchivedItems = existingDetail?.archivedItems || [];
-      const existingAllItems = [...existingActiveItems, ...existingArchivedItems];
-      const existingBySlot = new Map<string, CanvasItem>();
-      for (const it of existingAllItems) {
-        if (it.slotKey) existingBySlot.set(it.slotKey, it);
-      }
-      const existingSectionById = new Map<string, Section>(
-        (existingDetail?.sections || []).map((s) => [s.id, s])
-      );
-      // Project existing + newly ensured sections using the exact geometry & alias lookup of db.ensureSection
-      // BEFORE running preflight so `refSection` and `columns` validate against the exact resolved section set!
-      const projectedSections: Array<Pick<Section, "id" | "slug" | "title" | "x" | "y" | "width" | "height">> = (
-        existingDetail?.sections || []
-      ).map((s) => ({
-        id: s.id,
-        slug: s.slug,
-        title: s.title,
-        x: s.x,
-        y: s.y,
-        width: s.width,
-        height: s.height,
-      }));
-      const persistedSectionIds = new Set((existingDetail?.sections || []).map((s) => s.id));
-      const projectedSectionById = new Map(projectedSections.map((s) => [s.id, s]));
-      const findProjectedSectionByName = (title: string) => {
-        const trimmed = title.trim();
-        const lower = trimmed.toLowerCase();
-        const sSlug = slugify(trimmed);
-        return (
-          projectedSections.find((s) => persistedSectionIds.has(s.id) && s.id === trimmed) ||
-          projectedSections.find((s) => s.slug === sSlug) ||
-          projectedSections.find((s) => s.title.trim().toLowerCase() === lower) ||
-          projectedSections.find((s) => slugify(s.title) === sSlug)
-        );
-      };
-      const ensureProjectedSection = (title: string) => {
-        if (findProjectedSectionByName(title)) return;
-        const sSlug = slugify(title);
-        const bottoms: number[] = projectedSections.map((s) => s.y + s.height);
-        for (const it of existingActiveItems) {
-          if (!it.sectionId) bottoms.push(it.y + it.height + 76);
-        }
-        const defaultY = bottoms.length > 0 ? Math.max(...bottoms) + 120 : 80;
-        const synthSec = {
-          id: `new_sec_${projectedSections.length}`,
-          slug: sSlug,
-          title: title.trim(),
-          x: 80,
-          y: defaultY,
-          width: 960,
-          height: 560,
-        };
-        projectedSections.push(synthSec);
-        projectedSectionById.set(synthSec.id, synthSec);
-      };
-      for (const sec of manifest.sections || []) ensureProjectedSection(sec.title);
-      for (const colNames of normalizedColumns || []) {
-        for (const name of colNames) ensureProjectedSection(name);
-      }
-      for (const n of manifest.notes || []) {
-        if (n.section) ensureProjectedSection(n.section);
-      }
-      for (const it of manifest.items || []) {
-        if (it.section) ensureProjectedSection(it.section);
-      }
+      // Resolve canonical target (including URL/flag/repo conflict checks) identically for dry-run and publish
+      const { target, autoCommitSha, commitBinding } = await resolveBatchTargetForServer(config, mergedFlags);
+      const { actor, actorType } = getActor(mergedFlags);
+      const batchCommitSha = getStr(mergedFlags, "commit") || manifest.commitSha || autoCommitSha;
 
-      // Collect all slotKeys that will exist once this batch runs
-      const manifestSlotKeys = new Set<string>();
-      for (const n of manifest.notes || []) {
-        if (n.slotKey) manifestSlotKeys.add(n.slotKey);
-      }
-      for (const it of manifest.items || []) {
-        if (it.slotKey) manifestSlotKeys.add(it.slotKey);
-      }
-
-      // Compute the exact final active slot set (after explicit archives & archiveOmitted)
-      const finalArchivedSlotKeys = new Set<string>(explicitArchives.keys());
-      if (archiveOmitted) {
-        for (const it of existingActiveItems) {
-          if (it.slotKey && !manifestSlotKeys.has(it.slotKey)) {
-            finalArchivedSlotKeys.add(it.slotKey);
-          }
-        }
-      }
-      const finalActiveSlotKeys = new Set<string>();
-      for (const it of existingActiveItems) {
-        if (it.slotKey && !finalArchivedSlotKeys.has(it.slotKey)) {
-          finalActiveSlotKeys.add(it.slotKey);
-        }
-      }
-      for (const sk of manifestSlotKeys) {
-        if (!finalArchivedSlotKeys.has(sk)) {
-          finalActiveSlotKeys.add(sk);
-        }
-      }
-
-      // Validate slot kind compatibility, active reference destinations, reference acyclicity,
-      // and resolved section uniqueness in `columns` up front
-      const preflightErrors: string[] = [];
-
-      if (normalizedColumns) {
-        const seenResolvedColSections = new Map<string, string>();
-        for (const colNames of normalizedColumns) {
-          for (const name of colNames) {
-            const resolvedSec = findProjectedSectionByName(name);
-            const canonicalKey = resolvedSec ? `id:${resolvedSec.id}` : `slug:${slugify(name)}`;
-            const prevName = seenResolvedColSections.get(canonicalKey);
-            if (prevName) {
-              preflightErrors.push(
-                `Section "${name}" resolves to the same section as "${prevName}" and cannot appear more than once in "columns".`
-              );
-            } else {
-              seenResolvedColSections.set(canonicalKey, name);
-            }
-          }
-        }
-      }
-
-      for (const note of manifest.notes || []) {
-        if (note.slotKey) {
-          const existing = existingBySlot.get(note.slotKey);
-          if (existing && existing.kind !== "note") {
-            preflightErrors.push(
-              `Note slot "${note.slotKey}" already exists as kind "${existing.kind}" and cannot be replaced with a note.`
-            );
-          }
-        }
-      }
-
-      const existingActiveByIdForGraph = new Map(existingActiveItems.map((it) => [it.id, it]));
-      const nodeKeyForItem = (it: CanvasItem) => (it.slotKey ? `slot:${it.slotKey}` : `id:${it.id}`);
-      const refEdgeByNode = new Map<string, string>();
-      const nodeDisplayLabel = new Map<string, string>();
-      for (const it of existingActiveItems) {
-        if (it.slotKey && finalArchivedSlotKeys.has(it.slotKey)) continue;
-        const fromNode = nodeKeyForItem(it);
-        nodeDisplayLabel.set(fromNode, it.slotKey || it.title || it.id);
-        if (it.kind !== "reference") continue;
-        let toNode: string | null = null;
-        if (it.refSlotKey) {
-          toNode = `slot:${it.refSlotKey}`;
-        } else if (it.refItemId) {
-          const tgt = existingActiveByIdForGraph.get(it.refItemId);
-          if (tgt) toNode = nodeKeyForItem(tgt);
-        }
-        if (toNode) refEdgeByNode.set(fromNode, toNode);
-      }
-
-      for (const entry of manifest.items || []) {
-        const isRef = Boolean(entry.refSlotKey || entry.refSection);
-        const expectedKind = isRef ? "reference" : "image";
-        if (entry.slotKey) {
-          const existing = existingBySlot.get(entry.slotKey);
-          if (existing && existing.kind !== expectedKind) {
-            preflightErrors.push(
-              `Slot "${entry.slotKey}" already exists as kind "${existing.kind}" and cannot be replaced with kind "${expectedKind}".`
-            );
-          }
-        }
-        if (entry.refSlotKey) {
-          if (finalArchivedSlotKeys.has(entry.refSlotKey)) {
-            preflightErrors.push(
-              `Reference item "${entry.title}" points to refSlotKey "${entry.refSlotKey}" which will be archived by this batch.`
-            );
-          } else if (!finalActiveSlotKeys.has(entry.refSlotKey)) {
-            const existingTarget = existingBySlot.get(entry.refSlotKey);
-            if (existingTarget?.archivedAt) {
-              preflightErrors.push(
-                `Reference item "${entry.title}" points to archived refSlotKey "${entry.refSlotKey}" (restore it first or include it in this batch).`
-              );
-            } else {
-              preflightErrors.push(
-                `Reference item "${entry.title}" points to unknown refSlotKey "${entry.refSlotKey}" (not in batch or active page).`
-              );
-            }
-          }
-          if (entry.slotKey) {
-            const fromNode = `slot:${entry.slotKey}`;
-            nodeDisplayLabel.set(fromNode, entry.slotKey);
-            refEdgeByNode.set(fromNode, `slot:${entry.refSlotKey}`);
-          }
-        } else if (entry.slotKey) {
-          refEdgeByNode.delete(`slot:${entry.slotKey}`);
-        }
-        if (entry.refSection && !findProjectedSectionByName(entry.refSection)) {
-          preflightErrors.push(
-            `Reference item "${entry.title}" points to unknown refSection "${entry.refSection}" (not in batch or existing page).`
-          );
-        }
-      }
-
-      // Detect circular reference chains across BOTH slotted and unslotted references (e.g. A -> unslotted -> B -> A)
-      const cycleVisited = new Set<string>();
-      for (const startNode of refEdgeByNode.keys()) {
-        if (cycleVisited.has(startNode)) continue;
-        const pathSet = new Set<string>();
-        let cur: string | undefined = startNode;
-        while (cur && refEdgeByNode.has(cur)) {
-          if (pathSet.has(cur)) {
-            const label =
-              nodeDisplayLabel.get(cur) || (cur.startsWith("slot:") ? cur.slice(5) : cur.slice(3));
-            preflightErrors.push(`Circular reference detected involving slot "${label}".`);
-            break;
-          }
-          pathSet.add(cur);
-          cycleVisited.add(cur);
-          cur = refEdgeByNode.get(cur);
-        }
-      }
-
-      // Ensure no remaining active existing reference would be left dangling by an archive
-      for (const it of existingActiveItems) {
-        if (it.kind !== "reference") continue;
-        if (it.slotKey && finalArchivedSlotKeys.has(it.slotKey)) continue;
-        // Skip if this reference slot is being retargeted by the current batch
-        if (it.slotKey && manifestSlotKeys.has(it.slotKey)) continue;
-        const targetItem = it.refItemId
-          ? existingAllItems.find((cand) => cand.id === it.refItemId)
-          : it.refSlotKey
-            ? existingBySlot.get(it.refSlotKey)
-            : undefined;
-        const targetSlot = it.refSlotKey ?? targetItem?.slotKey ?? null;
-        if (targetSlot && finalArchivedSlotKeys.has(targetSlot)) {
-          preflightErrors.push(
-            `Cannot archive slot "${targetSlot}" because active reference "${it.title}"${it.slotKey ? ` (slot: ${it.slotKey})` : ""} still targets it. Archive or retarget the reference first.`
-          );
-        }
-      }
-
-      for (const slotKey of explicitArchives.keys()) {
-        if (manifestSlotKeys.has(slotKey)) {
-          preflightErrors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
-        }
-      }
-      if (preflightErrors.length > 0) {
-        throw new Error(`Batch aborted before modifying Pinboard:\n${preflightErrors.map((e) => `- ${e}`).join("\n")}`);
-      }
-
-      // Map open comments per item for omitted-slot & archive flagging
-      const openCommentsByItem = new Map<string, string[]>();
-      for (const c of existingDetail?.comments || []) {
-        if (c.status === "open" && c.itemId) {
-          const list = openCommentsByItem.get(c.itemId) || [];
-          list.push(c.id);
-          openCommentsByItem.set(c.itemId, list);
-        }
-      }
-
-      // Build preview / diff analysis (shared model of final state for both --dry-run and post-publish warnings)
-      const newSlots: Array<Record<string, unknown>> = [];
-      const revisedSlots: Array<Record<string, unknown>> = [];
-      const unchangedSlots: Array<Record<string, unknown>> = [];
-      const omittedSlots: Array<Record<string, unknown>> = [];
-      const toArchiveSlots: Array<Record<string, unknown>> = [];
-      const previewWarnings: string[] = [];
-      const predictedOverflows: SectionOverflowReport[] = [];
-
-      interface ProjectedItem {
-        id: string;
-        slotKey: string | null;
-        title: string;
-        kind: "image" | "note" | "reference";
-        sectionId: string | null;
-        pairGroup: string | null;
-        x: number;
-        y: number;
-        width: number;
-        height: number;
-      }
-
-      const resolveSectionIdByTitle = (title?: string | null): string | null => {
-        if (!title) return null;
-        return findProjectedSectionByName(title)?.id ?? null;
+      const toMediaSource = (rel?: string) => {
+        if (!rel) return undefined;
+        const abs = path.resolve(baseDir, rel);
+        return { localFilePath: abs, filename: path.basename(abs) };
       };
 
-      // Mirror Stage A vs Stage C archive deferral so placement during Stage B sees the exact
-      // same active items as the server (retiring items referenced by retargeted refs stay active
-      // during placement and are archived afterward before overflow calculation).
-      const previewRetiringItems = existingActiveItems.filter(
-        (it) => Boolean(it.slotKey && finalArchivedSlotKeys.has(it.slotKey))
-      );
-      const previewRetiringIds = new Set(previewRetiringItems.map((it) => it.id));
-      const previewDeferredArchiveIds = new Set<string>();
-      const previewActiveNonRetiringRefs = existingActiveItems.filter(
-        (it) => it.kind === "reference" && !previewRetiringIds.has(it.id)
-      );
-      const previewRefPointsTo = (ref: CanvasItem, target: CanvasItem): boolean =>
-        ref.refItemId === target.id || Boolean(target.slotKey && ref.refSlotKey === target.slotKey);
-      for (const item of previewRetiringItems) {
-        if (previewActiveNonRetiringRefs.some((r) => previewRefPointsTo(r, item))) {
-          previewDeferredArchiveIds.add(item.id);
-        }
-      }
-      let previewProp = true;
-      while (previewProp) {
-        previewProp = false;
-        for (const src of previewRetiringItems) {
-          if (!previewDeferredArchiveIds.has(src.id) || src.kind !== "reference") continue;
-          for (const dst of previewRetiringItems) {
-            if (!previewDeferredArchiveIds.has(dst.id) && previewRefPointsTo(src, dst)) {
-              previewDeferredArchiveIds.add(dst.id);
-              previewProp = true;
-            }
-          }
-        }
-      }
-
-      const projectedById = new Map<string, ProjectedItem>();
-      for (const it of existingActiveItems) {
-        if (previewRetiringIds.has(it.id) && !previewDeferredArchiveIds.has(it.id)) {
-          continue;
-        }
-        projectedById.set(it.id, {
-          id: it.id,
-          slotKey: it.slotKey,
-          title: it.title,
-          kind: it.kind,
-          sectionId: it.sectionId,
-          pairGroup: it.pairGroup,
-          x: it.x,
-          y: it.y,
-          width: it.width,
-          height: it.height,
-        });
-      }
-
-      const projectNextPos = (
-        sectionId: string | null,
-        pairGroup: string | null,
-        layoutMode: "column" | "row",
-        itemWidth = 380,
-        itemHeight = 220
-      ): { x: number; y: number } => {
-        const sec = sectionId ? projectedSectionById.get(sectionId) : null;
-        const originX = sec ? sec.x + 48 : 80;
-        const originY = sec ? sec.y + 88 : 80;
-        const siblings = Array.from(projectedById.values()).filter(
-          (p) => (p.sectionId ?? null) === (sectionId ?? null)
-        );
-        const avoidRootSectionOverlap = (candidate: { x: number; y: number }): { x: number; y: number } => {
-          if (sectionId || projectedSections.length === 0) return candidate;
-          const h = Math.max(1, itemHeight) + 76;
-          const overlaps = projectedSections.some((s) =>
-            rectsOverlap(candidate.x, candidate.y, itemWidth, h, s.x, s.y, s.width, s.height)
-          );
-          if (!overlaps) return candidate;
-          let maxBottom = 80;
-          for (const s of projectedSections) {
-            maxBottom = Math.max(maxBottom, s.y + s.height);
-          }
-          for (const sib of siblings) {
-            maxBottom = Math.max(maxBottom, sib.y + sib.height + (sib.kind === "image" ? 76 : 24));
-          }
-          return { x: originX, y: maxBottom + 72 };
-        };
-        if (siblings.length === 0) return avoidRootSectionOverlap({ x: originX, y: originY });
-        if (pairGroup) {
-          const groupSiblings = siblings.filter((p) => p.pairGroup === pairGroup);
-          if (groupSiblings.length > 0) {
-            return avoidRootSectionOverlap({
-              x: Math.max(...groupSiblings.map((p) => p.x + p.width)) + 56,
-              y: Math.min(...groupSiblings.map((p) => p.y)),
-            });
-          }
-        }
-        if (layoutMode === "row") {
-          return avoidRootSectionOverlap({
-            x: Math.max(...siblings.map((p) => p.x + p.width)) + 56,
-            y: originY,
-          });
-        }
-        const maxBottom = Math.max(
-          ...siblings.map((p) => p.y + p.height + (p.kind === "image" ? 76 : 24))
-        );
-        return avoidRootSectionOverlap({ x: originX, y: maxBottom + 72 });
-      };
-
-      const rectsOverlap = (
-        ax: number,
-        ay: number,
-        aw: number,
-        ah: number,
-        bx: number,
-        by: number,
-        bw: number,
-        bh: number
-      ) => ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
-
-      // Mirror server findCollisionFreePlacement 1:1 so restored items predict exact coordinates & overflow
-      const projectRestoredPos = (
-        existing: CanvasItem,
-        targetSecId: string | null,
-        width: number,
-        height: number,
-        pairGroup: string | null,
-        layoutMode: "column" | "row"
-      ): { x: number; y: number } => {
-        const chrome = existing.kind === "image" ? 76 : 24;
-        const others = Array.from(projectedById.values()).filter((p) => p.id !== existing.id);
-        if (targetSecId) {
-          const ownSec = projectedSectionById.get(targetSecId);
-          const outOfOwnSection = Boolean(
-            ownSec &&
-              (existing.x < ownSec.x ||
-                existing.y < ownSec.y ||
-                existing.x >= ownSec.x + ownSec.width ||
-                existing.y >= ownSec.y + ownSec.height)
-          );
-          const overlapsAnyItem = others.some((other) =>
-            rectsOverlap(
-              existing.x,
-              existing.y,
-              width,
-              height + chrome,
-              other.x,
-              other.y,
-              other.width,
-              other.height + (other.kind === "image" ? 76 : 24)
-            )
-          );
-          const overlapsOtherSection = projectedSections.some(
-            (otherSec) =>
-              otherSec.id !== targetSecId &&
-              rectsOverlap(
-                existing.x,
-                existing.y,
-                width,
-                height + chrome,
-                otherSec.x,
-                otherSec.y,
-                otherSec.width,
-                otherSec.height
-              )
-          );
-          if (!outOfOwnSection && !overlapsAnyItem && !overlapsOtherSection) {
-            return { x: existing.x, y: existing.y };
-          }
-          const next = projectNextPos(targetSecId, pairGroup, "column", width, height);
-          const siblings = others.filter((p) => p.sectionId === targetSecId);
-          const overlappingSiblings = siblings.filter((other) =>
-            rectsOverlap(
-              next.x,
-              next.y,
-              width,
-              height + chrome,
-              other.x,
-              other.y,
-              other.width,
-              other.height + (other.kind === "image" ? 76 : 24)
-            )
-          );
-          if (overlappingSiblings.length > 0) {
-            const overlapsSameOrAbove = overlappingSiblings.some((other) => other.y <= next.y);
-            if (!overlapsSameOrAbove) {
-              const minOverlapY = Math.min(...overlappingSiblings.map((o) => o.y));
-              const requiredTop = next.y + height + chrome + 72;
-              const dy = requiredTop - minOverlapY;
-              if (dy > 0) {
-                for (const sib of siblings) {
-                  if (sib.y >= minOverlapY) {
-                    sib.y += dy;
-                  }
-                }
-              }
-              return next;
-            }
-            const originX = ownSec ? ownSec.x + 48 : 80;
-            const maxBottom = Math.max(
-              ...siblings.map((o) => o.y + o.height + (o.kind === "image" ? 76 : 24))
-            );
-            return { x: originX, y: maxBottom + 72 };
-          }
-          return next;
-        }
-        const collides = (cx: number, cy: number): boolean => {
-          for (const other of others) {
-            if (
-              rectsOverlap(
-                cx,
-                cy,
-                width,
-                height + chrome,
-                other.x,
-                other.y,
-                other.width,
-                other.height + (other.kind === "image" ? 76 : 24)
-              )
-            ) {
-              return true;
-            }
-          }
-          for (const sec of projectedSections) {
-            if (rectsOverlap(cx, cy, width, height + chrome, sec.x, sec.y, sec.width, sec.height)) {
-              return true;
-            }
-          }
-          return false;
-        };
-        if (!collides(existing.x, existing.y)) {
-          return { x: existing.x, y: existing.y };
-        }
-        const candidate = projectNextPos(null, pairGroup, layoutMode, width, height);
-        if (!collides(candidate.x, candidate.y)) {
-          return candidate;
-        }
-        let maxBottom = 80;
-        for (const other of others) {
-          maxBottom = Math.max(maxBottom, other.y + other.height + (other.kind === "image" ? 76 : 24));
-        }
-        for (const sec of projectedSections) {
-          maxBottom = Math.max(maxBottom, sec.y + sec.height);
-        }
-        return { x: 80, y: maxBottom + 72 };
-      };
-
-      let syntheticIdx = 0;
-      for (const note of manifest.notes || []) {
-        const existing = note.slotKey ? existingBySlot.get(note.slotKey) : undefined;
-        const targetSecId = note.section !== undefined ? resolveSectionIdByTitle(note.section) : (existing?.sectionId ?? null);
-        if (!existing) {
-          newSlots.push({
-            kind: "note",
-            slotKey: note.slotKey ?? null,
-            title: note.title,
-            section: note.section ?? null,
-          });
-          const pos = projectNextPos(targetSecId, null, "row", 380, 220);
-          const synthId = `new_note_${syntheticIdx++}`;
-          projectedById.set(synthId, {
-            id: synthId,
-            slotKey: note.slotKey ?? null,
-            title: note.title,
-            kind: "note",
-            sectionId: targetSecId,
-            pairGroup: null,
-            x: pos.x,
-            y: pos.y,
-            width: 380,
-            height: 220,
-          });
-        } else {
-          const wasArchived = Boolean(existing.archivedAt);
-          const existingSecTitle = existing.sectionId ? existingSectionById.get(existing.sectionId)?.title ?? null : null;
-          const sectionChanged =
-            note.section !== undefined && targetSecId !== (existing.sectionId ?? null);
-          const nextNoteColor = note.color || "#FEF9C3";
-          const changed =
-            wasArchived ||
-            sectionChanged ||
-            existing.title !== note.title.trim() ||
-            (existing.noteBody ?? "") !== note.body ||
-            (note.color !== undefined && (existing.noteColor ?? "#FEF9C3") !== nextNoteColor);
-          const entry = {
-            kind: "note",
-            itemId: existing.id,
-            slotKey: note.slotKey ?? null,
-            title: note.title,
-            section: note.section !== undefined ? note.section : existingSecTitle,
-            ...(wasArchived ? { wasArchived: true } : {}),
-          };
-          if (changed) revisedSlots.push(entry);
-          else unchangedSlots.push(entry);
-
-          const curPos = wasArchived
-            ? projectRestoredPos(existing, targetSecId, existing.width, existing.height, null, "row")
-            : { x: existing.x, y: existing.y };
-          projectedById.set(existing.id, {
-            id: existing.id,
-            slotKey: existing.slotKey,
-            title: note.title,
-            kind: "note",
-            sectionId: targetSecId,
-            pairGroup: null,
-            x: curPos.x,
-            y: curPos.y,
-            width: existing.width,
-            height: existing.height,
-          });
-        }
-      }
-
-      // Shared dynamic reference scheduler used by BOTH preview and publish Pass 2 so reference
-      // creation & retargeting follow the exact same dependency-safe order in both modes.
-      type ManifestItemEntry = NonNullable<BatchManifest["items"]>[number];
-      const scheduleReferenceIndices = (
-        itemsList: ManifestItemEntry[],
-        initialAvailableSlots: Set<string>,
-        initialEdgeMap: Map<string, string>
-      ): number[] => {
-        const refIdxs: number[] = [];
-        for (let i = 0; i < itemsList.length; i++) {
-          const entry = itemsList[i];
-          if (entry.refSlotKey || entry.refSection) refIdxs.push(i);
-        }
-        if (refIdxs.length === 0) return [];
-        const availableSlots = new Set(initialAvailableSlots);
-        const currentEdge = new Map(initialEdgeMap);
-        const reachesInGraph = (startNode: string, targetNode: string): boolean => {
-          const seen = new Set<string>();
-          let cur: string | undefined = startNode;
-          while (cur && !seen.has(cur)) {
-            if (cur === targetNode) return true;
-            seen.add(cur);
-            cur = currentEdge.get(cur);
-          }
-          return false;
-        };
-        const ordered: number[] = [];
-        const pending = [...refIdxs];
-        while (pending.length > 0) {
-          let pickedPos = -1;
-          for (let p = 0; p < pending.length; p++) {
-            const idx = pending[p];
-            const entry = itemsList[idx];
-            const tgt = entry.refSlotKey;
-            if (tgt && !availableSlots.has(tgt)) continue;
-            if (tgt && entry.slotKey && reachesInGraph(`slot:${tgt}`, `slot:${entry.slotKey}`)) continue;
-            pickedPos = p;
-            break;
-          }
-          if (pickedPos === -1) pickedPos = 0;
-          const [idx] = pending.splice(pickedPos, 1);
-          ordered.push(idx);
-          const entry = itemsList[idx];
-          if (entry.slotKey) {
-            availableSlots.add(entry.slotKey);
-            if (entry.refSlotKey) {
-              currentEdge.set(`slot:${entry.slotKey}`, `slot:${entry.refSlotKey}`);
-            } else {
-              currentEdge.delete(`slot:${entry.slotKey}`);
-            }
-          }
-        }
-        return ordered;
-      };
-
-      // Precompute final section ID per slotKey across all notes & items so reference preview comparison
-      // is completely independent of manifest order (even when a referenced reference moves sections).
-      const finalSectionIdBySlot = new Map<string, string | null>();
-      for (const it of existingActiveItems) {
-        if (it.slotKey) finalSectionIdBySlot.set(it.slotKey, it.sectionId ?? null);
-      }
-      for (const n of manifest.notes || []) {
-        if (!n.slotKey) continue;
-        const ex = existingBySlot.get(n.slotKey);
-        finalSectionIdBySlot.set(
-          n.slotKey,
-          n.section !== undefined ? resolveSectionIdByTitle(n.section) : (ex?.sectionId ?? null)
-        );
-      }
-      for (const it of manifest.items || []) {
-        if (!it.slotKey) continue;
-        const ex = existingBySlot.get(it.slotKey);
-        finalSectionIdBySlot.set(
-          it.slotKey,
-          it.section !== undefined ? resolveSectionIdByTitle(it.section) : (ex?.sectionId ?? null)
-        );
-      }
-      const normOptStr = (v?: string | null): string | null => (v ? v : null);
-
-      const projectEntry = (entry: ManifestItemEntry) => {
-        const existing = entry.slotKey ? existingBySlot.get(entry.slotKey) : undefined;
-        const isRef = Boolean(entry.refSlotKey || entry.refSection);
-        const targetSecId =
-          entry.section !== undefined ? resolveSectionIdByTitle(entry.section) : (existing?.sectionId ?? null);
-
-        if (isRef) {
-          const refW = entry.width ?? existing?.width ?? 380;
-          const refH = entry.height ?? existing?.height ?? 150;
-          if (!existing) {
-            newSlots.push({
-              kind: "reference",
-              slotKey: entry.slotKey ?? null,
-              title: entry.title,
-              section: entry.section ?? null,
-              refSlotKey: entry.refSlotKey ?? null,
-              refSection: entry.refSection ?? null,
-            });
-            const autoPos =
-              entry.x !== undefined && entry.y !== undefined
-                ? null
-                : projectNextPos(targetSecId, entry.group ?? null, "column", refW, refH);
-            const pos = {
-              x: entry.x ?? autoPos!.x,
-              y: entry.y ?? autoPos!.y,
-            };
-            const synthId = `new_ref_${syntheticIdx++}`;
-            projectedById.set(synthId, {
-              id: synthId,
-              slotKey: entry.slotKey ?? null,
-              title: entry.title,
-              kind: "reference",
-              sectionId: targetSecId,
-              pairGroup: entry.group ?? null,
-              x: pos.x,
-              y: pos.y,
-              width: refW,
-              height: refH,
-            });
-          } else {
-            const wasArchived = Boolean(existing.archivedAt);
-            const existingSecTitle = existing.sectionId
-              ? existingSectionById.get(existing.sectionId)?.title ?? null
-              : null;
-            const sectionChanged =
-              entry.section !== undefined && targetSecId !== (existing.sectionId ?? null);
-            const nextRefSlotKey = entry.refSlotKey ?? null;
-            const targetSlotChanged = nextRefSlotKey !== (existing.refSlotKey ?? null);
-            let expectedRefSectionId: string | null = null;
-            if (entry.refSection) {
-              expectedRefSectionId = resolveSectionIdByTitle(entry.refSection);
-            } else if (nextRefSlotKey) {
-              expectedRefSectionId = finalSectionIdBySlot.has(nextRefSlotKey)
-                ? finalSectionIdBySlot.get(nextRefSlotKey)!
-                : (existingBySlot.get(nextRefSlotKey)?.sectionId ?? null);
-            }
-            const targetSecChanged = expectedRefSectionId !== (existing.refSectionId ?? null);
-            const geomChanged =
-              (entry.x !== undefined && entry.x !== existing.x) ||
-              (entry.y !== undefined && entry.y !== existing.y) ||
-              (entry.width !== undefined && entry.width !== existing.width) ||
-              (entry.height !== undefined && entry.height !== existing.height);
-            const changed =
-              wasArchived ||
-              sectionChanged ||
-              geomChanged ||
-              existing.title !== entry.title.trim() ||
-              targetSlotChanged ||
-              targetSecChanged ||
-              (entry.caption !== undefined && (existing.caption ?? null) !== normOptStr(entry.caption)) ||
-              (entry.badge !== undefined && (existing.badge ?? null) !== normOptStr(entry.badge)) ||
-              (entry.group !== undefined && (existing.pairGroup ?? null) !== normOptStr(entry.group));
-            const info = {
-              kind: "reference",
-              itemId: existing.id,
-              slotKey: entry.slotKey ?? null,
-              title: entry.title,
-              section: entry.section !== undefined ? entry.section : existingSecTitle,
-              refSlotKey: entry.refSlotKey ?? null,
-              refSection: entry.refSection ?? null,
-              ...(wasArchived ? { wasArchived: true } : {}),
-            };
-            if (changed) revisedSlots.push(info);
-            else unchangedSlots.push(info);
-
-            const nextRefPairGroup = entry.group !== undefined ? entry.group : (existing.pairGroup ?? null);
-            const curPos =
-              entry.x !== undefined || entry.y !== undefined
-                ? { x: entry.x ?? existing.x, y: entry.y ?? existing.y }
-                : wasArchived
-                  ? projectRestoredPos(
-                      existing,
-                      targetSecId,
-                      refW,
-                      refH,
-                      nextRefPairGroup,
-                      "column"
-                    )
-                  : { x: existing.x, y: existing.y };
-            projectedById.set(existing.id, {
-              id: existing.id,
-              slotKey: existing.slotKey,
-              title: entry.title,
-              kind: "reference",
-              sectionId: targetSecId,
-              pairGroup: nextRefPairGroup,
-              x: curPos.x,
-              y: curPos.y,
-              width: refW,
-              height: refH,
-            });
-          }
-          return;
-        }
-
-        const primaryFile = path.resolve(baseDir, entry.afterFile || entry.file!);
-        const fileInfo = fileInfoByPath.get(primaryFile)!;
-        const nextDisplay = computeDisplaySize(fileInfo.width, fileInfo.height);
-        const explicitW =
-          entry.width ??
-          (entry.height !== undefined && fileInfo.height > 0
-            ? Math.max(1, Math.round(entry.height * (fileInfo.width / fileInfo.height)))
-            : undefined);
-        const explicitH =
-          entry.height ??
-          (entry.width !== undefined && fileInfo.width > 0
-            ? Math.max(1, Math.round(entry.width * (fileInfo.height / fileInfo.width)))
-            : undefined);
-        const nextW = explicitW ?? nextDisplay.width;
-        const nextH = explicitH ?? nextDisplay.height;
-
-        if (!existing) {
-          newSlots.push({
-            kind: "image",
-            slotKey: entry.slotKey ?? null,
+      const batchRequest: ServerBatchRequest = {
+        dryRun: isDryRun,
+        target,
+        manifest: {
+          ...(normalizedColumns ? { columns: normalizedColumns } : {}),
+          ...(manifest.sections ? { sections: manifest.sections } : {}),
+          ...(manifest.notes ? { notes: manifest.notes } : {}),
+          items: (manifest.items || []).map((entry) => ({
+            slotKey: entry.slotKey,
             title: entry.title,
-            section: entry.section ?? null,
-            pairGroup: entry.group ?? null,
-            dimensions: { width: fileInfo.width, height: fileInfo.height },
-          });
-          const autoPos =
-            entry.x !== undefined && entry.y !== undefined
-              ? null
-              : projectNextPos(targetSecId, entry.group ?? null, "column", nextW, nextH);
-          const pos = {
-            x: entry.x ?? autoPos!.x,
-            y: entry.y ?? autoPos!.y,
-          };
-          const synthId = `new_img_${syntheticIdx++}`;
-          projectedById.set(synthId, {
-            id: synthId,
-            slotKey: entry.slotKey ?? null,
-            title: entry.title,
-            kind: "image",
-            sectionId: targetSecId,
-            pairGroup: entry.group ?? null,
-            x: pos.x,
-            y: pos.y,
-            width: nextW,
-            height: nextH,
-          });
-        } else {
-          const wasArchived = Boolean(existing.archivedAt);
-          const sameContent = itemMatchesContentHash(existing, fileInfo.contentHash);
-          const activeRev =
-            existing.revisions.find((r) => r.id === existing.currentRevisionId) ||
-            existing.revisions[existing.revisions.length - 1];
-          const existingSecTitle = existing.sectionId
-            ? existingSectionById.get(existing.sectionId)?.title ?? null
-            : null;
-          const projectedW = sameContent
-            ? (explicitW ?? existing.width)
-            : (explicitW ?? (existing.width > 0 ? existing.width : nextW));
-          const projectedH = sameContent
-            ? (explicitH ?? existing.height)
-            : (explicitH ??
-                (fileInfo.width > 0
-                  ? Math.max(1, Math.round(projectedW * (fileInfo.height / fileInfo.width)))
-                  : nextH));
-          const geomChanged =
-            (entry.x !== undefined && entry.x !== existing.x) ||
-            (entry.y !== undefined && entry.y !== existing.y) ||
-            projectedW !== existing.width ||
-            projectedH !== existing.height;
-          const metadataChanged =
-            geomChanged ||
-            (entry.title && entry.title.trim() !== existing.title) ||
-            (entry.caption !== undefined && (existing.caption ?? null) !== normOptStr(entry.caption)) ||
-            (entry.sourcePath !== undefined && (existing.sourcePath ?? null) !== normOptStr(entry.sourcePath)) ||
-            (entry.badge !== undefined && (existing.badge ?? null) !== normOptStr(entry.badge)) ||
-            (entry.group !== undefined && (existing.pairGroup ?? null) !== normOptStr(entry.group)) ||
-            (entry.section !== undefined && targetSecId !== (existing.sectionId ?? null));
-
-          const nextImgPairGroup = entry.group !== undefined ? entry.group : (existing.pairGroup ?? null);
-          const info = {
-            kind: "image",
-            itemId: existing.id,
-            slotKey: entry.slotKey ?? null,
-            title: entry.title,
-            section: entry.section !== undefined ? entry.section : existingSecTitle,
-            pairGroup: nextImgPairGroup,
-            currentVersion: activeRev?.version ?? existing.revisions.length,
-            nextVersion: sameContent ? (activeRev?.version ?? existing.revisions.length) : existing.revisions.length + 1,
-            previousDimensions: activeRev
-              ? { width: activeRev.naturalWidth, height: activeRev.naturalHeight }
-              : null,
-            nextDimensions: { width: fileInfo.width, height: fileInfo.height },
-            contentChanged: !sameContent,
-            ...(wasArchived ? { wasArchived: true } : {}),
-            ...(metadataChanged ? { metadataChanged: true } : {}),
-          };
-
-          if (wasArchived || !sameContent || metadataChanged) {
-            revisedSlots.push(info);
-          } else {
-            unchangedSlots.push(info);
-          }
-
-          const curPos =
-            entry.x !== undefined || entry.y !== undefined
-              ? { x: entry.x ?? existing.x, y: entry.y ?? existing.y }
-              : wasArchived
-                ? projectRestoredPos(
-                    existing,
-                    targetSecId,
-                    projectedW,
-                    projectedH,
-                    nextImgPairGroup,
-                    "column"
-                  )
-                : { x: existing.x, y: existing.y };
-          projectedById.set(existing.id, {
-            id: existing.id,
-            slotKey: existing.slotKey,
-            title: entry.title || existing.title,
-            kind: "image",
-            sectionId: targetSecId,
-            pairGroup: nextImgPairGroup,
-            x: curPos.x,
-            y: curPos.y,
-            width: projectedW,
-            height: projectedH,
-          });
-        }
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            group: entry.group,
+            section: entry.section,
+            file: toMediaSource(entry.file),
+            beforeFile: toMediaSource(entry.beforeFile),
+            afterFile: toMediaSource(entry.afterFile),
+            refSlotKey: entry.refSlotKey ?? null,
+            refSection: entry.refSection ?? null,
+            revisionLabel: entry.revisionLabel,
+            commitSha: entry.commitSha ?? null,
+            beforeCommitSha: entry.beforeCommitSha ?? null,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+          })),
+          ...(archiveSlotsDedup.length > 0 ? { archiveSlots: archiveSlotsDedup } : {}),
+          archiveOmitted,
+          autoLayout: manifest.autoLayout,
+          fitSections,
+          commitSha: batchCommitSha,
+        },
+        actor,
+        actorType,
       };
 
-      // Pass 1 in preview: non-reference images
-      const previewManifestItems = manifest.items || [];
-      for (const entry of previewManifestItems) {
-        if (entry.refSlotKey || entry.refSection) continue;
-        projectEntry(entry);
-      }
-
-      // Pass 2 in preview: references in the exact same dependency-scheduled order as publish Pass 2
-      const previewAvailSlots = new Set<string>();
-      for (const p of projectedById.values()) {
-        if (p.slotKey) previewAvailSlots.add(p.slotKey);
-      }
-      const previewEdgeMap = new Map<string, string>();
-      const existingActiveById = new Map(existingActiveItems.map((it) => [it.id, it]));
-      for (const it of existingActiveItems) {
-        if (previewRetiringIds.has(it.id) && !previewDeferredArchiveIds.has(it.id)) continue;
-        if (it.kind !== "reference") continue;
-        const fromNode = nodeKeyForItem(it);
-        let toNode: string | null = null;
-        if (it.refSlotKey) {
-          toNode = `slot:${it.refSlotKey}`;
-        } else if (it.refItemId) {
-          const tgt = existingActiveById.get(it.refItemId);
-          if (tgt) toNode = nodeKeyForItem(tgt);
-        }
-        if (toNode) previewEdgeMap.set(fromNode, toNode);
-      }
-      for (const refIdx of scheduleReferenceIndices(previewManifestItems, previewAvailSlots, previewEdgeMap)) {
-        projectEntry(previewManifestItems[refIdx]);
-      }
-
-      // Compute omitted active items (items currently active on page not present in manifest)
-      const omittedActiveItems = existingActiveItems.filter(
-        (it) => !it.slotKey || !manifestSlotKeys.has(it.slotKey)
-      );
-
-      for (const it of omittedActiveItems) {
-        const openIds = openCommentsByItem.get(it.id) || [];
-        const explicitArchive = it.slotKey ? explicitArchives.get(it.slotKey) : undefined;
-        const willArchive = Boolean(explicitArchive || (archiveOmitted && it.slotKey));
-        const secTitle = it.sectionId ? existingSectionById.get(it.sectionId)?.title ?? null : null;
-
-        omittedSlots.push({
-          itemId: it.id,
-          slotKey: it.slotKey,
-          kind: it.kind,
-          title: it.title,
-          section: secTitle,
-          pairGroup: it.pairGroup,
-          openCommentCount: openIds.length,
-          openCommentIds: openIds,
-          action: willArchive ? "archive" : "keep",
-        });
-
-        if (willArchive) {
-          toArchiveSlots.push({
-            itemId: it.id,
-            slotKey: it.slotKey,
-            title: it.title,
-            section: secTitle,
-            reason: explicitArchive?.reason ?? (archiveOmitted ? "Omitted from batch" : undefined),
-            openCommentCount: openIds.length,
-            openCommentIds: openIds,
-          });
-        }
-
-        if (openIds.length > 0) {
-          const slotLabel = it.slotKey ? `${it.title} (slot: ${it.slotKey})` : it.title;
-          previewWarnings.push(
-            `Omitted item "${slotLabel}" has ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} (${openIds.join(", ")}) — action: ${willArchive ? "archive (history preserved)" : "keep untouched"}.`
-          );
-        }
-      }
-
-      // Warn if explicit archiveSlots references a missing or already-archived slot
-      for (const [slotKey, archiveSpec] of explicitArchives.entries()) {
-        const existing = existingBySlot.get(slotKey);
-        if (!existing) {
-          previewWarnings.push(`archiveSlots entry "${slotKey}" does not exist on this page (will be skipped).`);
-        } else if (existing.archivedAt) {
-          previewWarnings.push(`archiveSlots entry "${slotKey}" is already archived.`);
-        } else if (!toArchiveSlots.some((s) => s.slotKey === slotKey)) {
-          const openIds = openCommentsByItem.get(existing.id) || [];
-          toArchiveSlots.push({
-            itemId: existing.id,
-            slotKey,
-            title: existing.title,
-            section: existing.sectionId ? existingSectionById.get(existing.sectionId)?.title ?? null : null,
-            reason: archiveSpec.reason,
-            openCommentCount: openIds.length,
-            openCommentIds: openIds,
-          });
-        }
-      }
-
-      // Remove Stage C deferred archives before computing final overflow state
-      for (const deferredId of previewDeferredArchiveIds) {
-        projectedById.delete(deferredId);
-      }
-
-      // Predict section overflows when autoLayout is disabled using the complete projected final state
-      // (including newly created sections with default 960x560 bounds)
-      if (manifest.autoLayout === false && projectedSections.length > 0) {
-        const projectedList = Array.from(projectedById.values());
-        for (const sec of projectedSections) {
-          const secItems = projectedList.filter((it) => it.sectionId === sec.id);
-          if (secItems.length === 0) continue;
-          const secRight = sec.x + sec.width;
-          const secBottom = sec.y + sec.height;
-          const overflowingItems: SectionOverflowReport["items"] = [];
-          let minX = Infinity;
-          let minY = Infinity;
-          let maxX = -Infinity;
-          let maxY = -Infinity;
-          for (const it of secItems) {
-            const chrome = it.kind === "image" ? 76 : 24;
-            const r = it.x + it.width;
-            const b = it.y + it.height + chrome;
-            minX = Math.min(minX, it.x);
-            minY = Math.min(minY, it.y);
-            maxX = Math.max(maxX, r);
-            maxY = Math.max(maxY, b);
-            const rawL = sec.x - it.x;
-            const rawT = sec.y - it.y;
-            const rawR = r - secRight;
-            const rawB = b - secBottom;
-            if (rawL > 0 || rawT > 0 || rawR > 0 || rawB > 0) {
-              overflowingItems.push({
-                itemId: it.id,
-                slotKey: it.slotKey,
-                title: it.title,
-                overflowLeft: rawL > 0 ? Math.ceil(rawL) : 0,
-                overflowTop: rawT > 0 ? Math.ceil(rawT) : 0,
-                overflowRight: rawR > 0 ? Math.ceil(rawR) : 0,
-                overflowBottom: rawB > 0 ? Math.ceil(rawB) : 0,
-              });
-            }
-          }
-          if (overflowingItems.length > 0) {
-            const reqX = minX < sec.x ? Math.min(sec.x, minX - 48) : sec.x;
-            const reqY = minY < sec.y ? Math.min(sec.y, minY - 88) : sec.y;
-            const reqRight = maxX > secRight ? Math.max(secRight, maxX + 48) : secRight;
-            const reqBottom = maxY > secBottom ? Math.max(secBottom, maxY + 48) : secBottom;
-            predictedOverflows.push({
-              sectionId: sec.id,
-              sectionTitle: sec.title,
-              overflows: true,
-              items: overflowingItems,
-              currentBounds: { x: sec.x, y: sec.y, width: sec.width, height: sec.height },
-              requiredBounds: {
-                x: reqX,
-                y: reqY,
-                width: Math.max(480, reqRight - reqX),
-                height: Math.max(320, reqBottom - reqY),
-              },
-            });
-            previewWarnings.push(
-              `Section "${sec.title}" will overflow (${overflowingItems.map((i) => i.slotKey || i.title).join(", ")}) with autoLayout: false. Pass --fit-sections (or "fitSections": true) to expand only overflowing sections.`
-            );
-          }
-        }
-      }
+      // Execute BOTH preview (--dry-run) and publish through the single transactional POST /api/batch endpoint
+      const batchRes = await apiRequest<Record<string, unknown>>(config, "/api/batch", {
+        method: "POST",
+        body: JSON.stringify(batchRequest),
+      });
 
       if (isDryRun) {
-        const omittedWithOpenComments = omittedSlots.filter(
-          (s) => Number(s.openCommentCount || 0) > 0
-        ).length;
-        const urlTargetStr = getStr(mergedFlags, "url");
-        const parsedPreviewUrl = urlTargetStr ? parsePinboardUrl(urlTargetStr) : null;
-        const flagProject = getStr(mergedFlags, "project");
-        const flagPage = getStr(mergedFlags, "page");
-        const flagParent = getStr(mergedFlags, "parent");
-        const resolvedPreviewProjectSlug = flagProject || parsedPreviewUrl?.project || detectRepoContext().slug;
-        const resolvedPreviewPageSlug = flagPage
-          ? flagParent && !flagPage.includes("/")
-            ? `${flagParent}/${flagPage}`
-            : flagPage
-          : parsedPreviewUrl?.page || parsedPreviewUrl?.pageId || null;
-        const previewPayload = {
-          dryRun: true,
-          project: existingDetail
-            ? existingDetail.project
-            : { slug: resolvedPreviewProjectSlug, exists: false },
-          page: existingDetail
-            ? existingDetail.page
-            : { slug: resolvedPreviewPageSlug, exists: false },
-          summary: {
-            new: newSlots.length,
-            revised: revisedSlots.length,
-            unchanged: unchangedSlots.length,
-            omitted: omittedSlots.length,
-            toArchive: toArchiveSlots.length,
-            omittedWithOpenComments,
-          },
-          slots: {
-            new: newSlots,
-            revised: revisedSlots,
-            unchanged: unchangedSlots,
-            omitted: omittedSlots,
-            toArchive: toArchiveSlots,
-          },
-          ...(predictedOverflows.length > 0 ? { sectionOverflows: predictedOverflows } : {}),
-          warnings: previewWarnings,
-        };
-
+        const summary = (batchRes.summary || {}) as Record<string, number>;
+        const previewWarnings = Array.isArray(batchRes.warnings) ? (batchRes.warnings as string[]) : [];
         const humanLines = [
           `Batch preview (dry-run — no changes written):`,
-          `  New: ${newSlots.length} · Revised: ${revisedSlots.length} · Unchanged: ${unchangedSlots.length} · Omitted: ${omittedSlots.length} · To archive: ${toArchiveSlots.length}`,
+          `  New: ${summary.new ?? 0} · Revised: ${summary.revised ?? 0} · Unchanged: ${summary.unchanged ?? 0} · Omitted: ${summary.omitted ?? 0} · To archive: ${summary.toArchive ?? 0}`,
         ];
         if (previewWarnings.length > 0) {
           humanLines.push("", "Warnings:");
           for (const w of previewWarnings) humanLines.push(`  - ${w}`);
         }
-        output(asJson, previewPayload, humanLines.join("\n"));
+        output(asJson, batchRes, humanLines.join("\n"));
         return;
       }
 
-      // ---------- Execute Batch Publish ----------
-      const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
-      const { actor, actorType } = getActor(mergedFlags);
-      const batchCommitSha = getStr(mergedFlags, "commit") || manifest.commitSha || autoCommitSha;
-      const preserveSectionsOnWrite = manifest.autoLayout === false;
+      const publishedProject = batchRes.project as Project;
+      const publishedPage = batchRes.page as Page;
+      const publishedItems = (batchRes.items as CanvasItem[]) || [];
+      const archivedOut = (batchRes.archived as Array<unknown>) || [];
+      const publishWarnings = Array.isArray(batchRes.warnings) ? (batchRes.warnings as string[]) : [];
 
-      // Build columnIndex/columnOrder lookup keyed by resolved canonical section identity
-      // (matching findProjectedSectionByName so existing section IDs and hyphenated new names never collide)
-      const canonicalSectionKey = (name: string): string =>
-        findProjectedSectionByName(name)?.id ?? `slug:${slugify(name)}`;
-      const sectionColMeta = new Map<string, { columnIndex: number; columnOrder: number }>();
-      if (normalizedColumns) {
-        normalizedColumns.forEach((colNames, colIdx) => {
-          colNames.forEach((name, ordIdx) => {
-            sectionColMeta.set(canonicalSectionKey(name), { columnIndex: colIdx, columnOrder: ordIdx });
-          });
-        });
-      }
-
-      // 1. Sections (manifest.sections + manifest.columns + any section named on items/notes)
-      // Ensuring all sections up front guarantees refSection targets exist before Pass 1 & Pass 2!
-      const ensuredSectionKeys = new Set<string>();
-      for (let secIdx = 0; secIdx < (manifest.sections || []).length; secIdx++) {
-        const sec = manifest.sections![secIdx];
-        const secKey = canonicalSectionKey(sec.title);
-        ensuredSectionKeys.add(secKey);
-        const colMeta = sectionColMeta.get(secKey);
-        const explicitColumnIndex = sec.column !== undefined ? sec.column : colMeta?.columnIndex;
-        const explicitColumnOrder =
-          sec.columnOrder !== undefined ? sec.columnOrder : colMeta?.columnOrder;
-        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
-          method: "POST",
-          body: JSON.stringify({
-            title: sec.title,
-            description: sec.description ?? null,
-            color: sec.color,
-            ...(explicitColumnIndex !== undefined ? { columnIndex: explicitColumnIndex } : {}),
-            ...(explicitColumnOrder !== undefined ? { columnOrder: explicitColumnOrder } : {}),
-            actor,
-            actorType,
-          }),
-        });
-      }
-      const extraSectionTitles: string[] = [];
-      for (const colNames of normalizedColumns || []) {
-        for (const name of colNames) extraSectionTitles.push(name);
-      }
-      for (const n of manifest.notes || []) {
-        if (n.section) extraSectionTitles.push(n.section);
-      }
-      for (const it of manifest.items || []) {
-        if (it.section) extraSectionTitles.push(it.section);
-      }
-      for (const name of extraSectionTitles) {
-        const secKey = canonicalSectionKey(name);
-        if (ensuredSectionKeys.has(secKey)) continue;
-        ensuredSectionKeys.add(secKey);
-        const colMeta = sectionColMeta.get(secKey);
-        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
-          method: "POST",
-          body: JSON.stringify({
-            title: name,
-            ...(colMeta ? { columnIndex: colMeta.columnIndex, columnOrder: colMeta.columnOrder } : {}),
-            actor,
-            actorType,
-          }),
-        });
-      }
-
-      // 2. Plan archives in dependency order (referrers BEFORE targets) and split into:
-      //    - Stage A (pre-placement): retiring items NOT currently referenced by an active
-      //      reference being retargeted in this batch (matches preview placement 1:1).
-      //    - Stage C (post-retarget): retiring items whose active referrers are retargeted in Pass 2.
-      const archivedItemsResult: Array<{
-        itemId: string;
-        slotKey: string | null;
-        title: string;
-        reason: string | null;
-        openCommentCount: number;
-        openCommentIds: string[];
-      }> = [];
-      const publishWarnings: string[] = [];
-
-      interface PlannedArchive {
-        item: CanvasItem;
-        reason: string | null;
-      }
-      const topoSortArchiveTargets = (targets: PlannedArchive[]): PlannedArchive[] => {
-        const ordered: PlannedArchive[] = [];
-        const visited = new Set<string>();
-        const visiting = new Set<string>();
-        const refMatches = (referrer: CanvasItem, target: CanvasItem): boolean =>
-          referrer.kind === "reference" &&
-          (referrer.refItemId === target.id ||
-            Boolean(target.slotKey && referrer.refSlotKey === target.slotKey));
-
-        const visit = (entry: PlannedArchive) => {
-          if (visited.has(entry.item.id) || visiting.has(entry.item.id)) return;
-          visiting.add(entry.item.id);
-          for (const other of targets) {
-            if (other.item.id !== entry.item.id && refMatches(other.item, entry.item)) {
-              visit(other);
-            }
-          }
-          visiting.delete(entry.item.id);
-          visited.add(entry.item.id);
-          ordered.push(entry);
-        };
-        for (const entry of targets) visit(entry);
-        return ordered;
-      };
-
-      let destOpenByItem = new Map<string, string[]>();
-      let stageAArchives: PlannedArchive[] = [];
-      let stageCArchives: PlannedArchive[] = [];
-
-      if (explicitArchives.size > 0 || archiveOmitted) {
-        const destDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
-        destOpenByItem = new Map<string, string[]>();
-        for (const c of destDetail.comments) {
-          if (c.status === "open" && c.itemId) {
-            const list = destOpenByItem.get(c.itemId) || [];
-            list.push(c.id);
-            destOpenByItem.set(c.itemId, list);
-          }
-        }
-        const destActiveBySlot = new Map<string, CanvasItem>();
-        for (const it of destDetail.items) {
-          if (it.slotKey) destActiveBySlot.set(it.slotKey, it);
-        }
-
-        const archiveTargets: PlannedArchive[] = [];
-        const queuedArchiveIds = new Set<string>();
-        for (const [slotKey, spec] of explicitArchives.entries()) {
-          const item = destActiveBySlot.get(slotKey);
-          if (item && item.pageId === page!.id && !queuedArchiveIds.has(item.id)) {
-            queuedArchiveIds.add(item.id);
-            archiveTargets.push({ item, reason: spec.reason ?? null });
-          }
-        }
-        if (archiveOmitted) {
-          for (const item of destDetail.items) {
-            if (
-              item.pageId === page!.id &&
-              item.slotKey &&
-              !manifestSlotKeys.has(item.slotKey) &&
-              !queuedArchiveIds.has(item.id)
-            ) {
-              queuedArchiveIds.add(item.id);
-              archiveTargets.push({ item, reason: "Omitted from batch" });
-            }
-          }
-        }
-
-        // Identify items targeted (directly or transitively) by active non-archived references
-        // being retargeted in this batch; defer those to Stage C after Pass 2 completes.
-        const deferredIds = new Set<string>();
-        const nonArchivedActiveRefs = destDetail.items.filter(
-          (it) => it.kind === "reference" && !queuedArchiveIds.has(it.id)
-        );
-        const refPointsTo = (ref: CanvasItem, target: CanvasItem): boolean =>
-          ref.refItemId === target.id || Boolean(target.slotKey && ref.refSlotKey === target.slotKey);
-
-        for (const entry of archiveTargets) {
-          if (nonArchivedActiveRefs.some((r) => refPointsTo(r, entry.item))) {
-            deferredIds.add(entry.item.id);
-          }
-        }
-        let propagated = true;
-        while (propagated) {
-          propagated = false;
-          for (const src of archiveTargets) {
-            if (!deferredIds.has(src.item.id) || src.item.kind !== "reference") continue;
-            for (const dst of archiveTargets) {
-              if (!deferredIds.has(dst.item.id) && refPointsTo(src.item, dst.item)) {
-                deferredIds.add(dst.item.id);
-                propagated = true;
-              }
-            }
-          }
-        }
-
-        stageAArchives = topoSortArchiveTargets(
-          archiveTargets.filter((entry) => !deferredIds.has(entry.item.id))
-        );
-        stageCArchives = topoSortArchiveTargets(
-          archiveTargets.filter((entry) => deferredIds.has(entry.item.id))
-        );
-      }
-
-      const executeArchiveBatch = async (entries: PlannedArchive[]) => {
-        for (const { item, reason } of entries) {
-          await apiRequest<{ item: CanvasItem }>(config, `/api/items/${encodeURIComponent(item.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              archived: true,
-              archivedReason: reason,
-              expectedPageId: page!.id,
-              actor,
-              actorType,
-            }),
-          });
-          const openIds = destOpenByItem.get(item.id) || [];
-          archivedItemsResult.push({
-            itemId: item.id,
-            slotKey: item.slotKey,
-            title: item.title,
-            reason,
-            openCommentCount: openIds.length,
-            openCommentIds: openIds,
-          });
-          if (openIds.length > 0) {
-            publishWarnings.push(
-              `Archived "${item.title}" (slot: ${item.slotKey}) with ${openIds.length} open ${openIds.length === 1 ? "comment" : "comments"} preserved (${openIds.join(", ")}).`
-            );
-          }
-        }
-      };
-
-      await executeArchiveBatch(stageAArchives);
-
-      // 3. Notes
-      const createdItems: CanvasItem[] = [];
-      for (const note of manifest.notes || []) {
-        const res = await apiRequest<{ item: CanvasItem }>(
-          config,
-          `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              title: note.title,
-              body: note.body,
-              ...(note.section !== undefined ? { sectionTitle: note.section } : {}),
-              slotKey: note.slotKey ?? null,
-              color: note.color,
-              fitSection: !preserveSectionsOnWrite,
-              actor,
-              actorType,
-            }),
-          }
-        );
-        createdItems.push(res.item);
-      }
-
-      // 4. Visual items (Pass 1: images / before-after; Pass 2: shared references in topological order)
-      let hasManualCoords = false;
-      const manifestItems = manifest.items || [];
-      const itemSlotsInOrder: Array<CanvasItem | null> = new Array(manifestItems.length).fill(null);
-
-      for (let i = 0; i < manifestItems.length; i++) {
-        const entry = manifestItems[i];
-        if (entry.x !== undefined || entry.y !== undefined) hasManualCoords = true;
-        if (entry.refSlotKey || entry.refSection) continue;
-
-        if (entry.beforeFile && entry.afterFile) {
-          const bRes = await uploadSingleFile(
-            config,
-            page!.id,
-            path.resolve(baseDir, entry.beforeFile),
-            {
-              title: entry.title,
-              caption: entry.caption,
-              sourcePath: entry.sourcePath,
-              badge: entry.badge,
-              pairGroup: entry.group,
-              slotKey: entry.slotKey,
-              sectionTitle: entry.section,
-              revisionLabel: "Before",
-              commitSha: entry.beforeCommitSha ?? null,
-              seedIfEmpty: Boolean(entry.slotKey),
-              fitSection: !preserveSectionsOnWrite,
-              x: entry.x,
-              y: entry.y,
-              actor,
-              actorType,
-            }
-          );
-          const afterAbs = path.resolve(baseDir, entry.afterFile);
-          const afterInfo = fileInfoByPath.get(afterAbs)!;
-          const afterDefaultDisplay = computeDisplaySize(afterInfo.width, afterInfo.height);
-          const useAfterDefaultSize =
-            bRes.created && entry.width === undefined && entry.height === undefined;
-          const aRes = await uploadSingleFile(
-            config,
-            page!.id,
-            afterAbs,
-            {
-              title: entry.title,
-              caption: entry.caption,
-              sourcePath: entry.sourcePath,
-              badge: entry.badge,
-              pairGroup: entry.group,
-              slotKey: entry.slotKey,
-              replaceItemId: bRes.item.id,
-              sectionTitle: entry.section,
-              revisionLabel: entry.revisionLabel || "After",
-              commitSha: entry.commitSha ?? batchCommitSha,
-              fitSection: !preserveSectionsOnWrite,
-              x: entry.x,
-              y: entry.y,
-              width: useAfterDefaultSize ? afterDefaultDisplay.width : entry.width,
-              height: useAfterDefaultSize ? afterDefaultDisplay.height : entry.height,
-              actor,
-              actorType,
-            }
-          );
-          itemSlotsInOrder[i] = aRes.item;
-        } else if (entry.file) {
-          const res = await uploadSingleFile(config, page!.id, path.resolve(baseDir, entry.file), {
-            title: entry.title,
-            caption: entry.caption,
-            sourcePath: entry.sourcePath,
-            badge: entry.badge,
-            pairGroup: entry.group,
-            slotKey: entry.slotKey,
-            sectionTitle: entry.section,
-            revisionLabel: entry.revisionLabel,
-            commitSha: entry.commitSha ?? batchCommitSha,
-            fitSection: !preserveSectionsOnWrite,
-            x: entry.x,
-            y: entry.y,
-            width: entry.width,
-            height: entry.height,
-            actor,
-            actorType,
-          });
-          itemSlotsInOrder[i] = res.item;
-        }
-      }
-
-      // Pass 2: shared destination references scheduled using the exact same shared scheduler as preview
-      const hasAnyRefs = manifestItems.some((entry) => Boolean(entry.refSlotKey || entry.refSection));
-      let orderedRefIndices: number[] = [];
-      if (hasAnyRefs) {
-        const preRefDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
-        const preItemById = new Map(preRefDetail.items.map((it) => [it.id, it]));
-        const availableSlots = new Set<string>();
-        const currentEdge = new Map<string, string>();
-        for (const it of preRefDetail.items) {
-          if (it.slotKey) availableSlots.add(it.slotKey);
-          if (it.kind !== "reference") continue;
-          const fromNode = nodeKeyForItem(it);
-          let toNode: string | null = null;
-          if (it.refSlotKey) {
-            toNode = `slot:${it.refSlotKey}`;
-          } else if (it.refItemId) {
-            const tgt = preItemById.get(it.refItemId);
-            if (tgt) toNode = nodeKeyForItem(tgt);
-          }
-          if (toNode) currentEdge.set(fromNode, toNode);
-        }
-        orderedRefIndices = scheduleReferenceIndices(manifestItems, availableSlots, currentEdge);
-      }
-
-      for (const i of orderedRefIndices) {
-        const entry = manifestItems[i];
-        const res = await apiRequest<{
-          item: CanvasItem;
-          created: boolean;
-        }>(config, `/api/pages/${encodeURIComponent(page!.id)}/items/reference`, {
-          method: "POST",
-          body: JSON.stringify({
-            title: entry.title,
-            ...(entry.caption !== undefined ? { caption: entry.caption } : {}),
-            ...(entry.badge !== undefined ? { badge: entry.badge } : {}),
-            ...(entry.group !== undefined ? { pairGroup: entry.group } : {}),
-            slotKey: entry.slotKey ?? null,
-            ...(entry.section !== undefined ? { sectionTitle: entry.section } : {}),
-            refSlotKey: entry.refSlotKey ?? null,
-            refSection: entry.refSection ?? null,
-            fitSection: !preserveSectionsOnWrite,
-            x: entry.x,
-            y: entry.y,
-            width: entry.width,
-            height: entry.height,
-            actor,
-            actorType,
-          }),
-        });
-        itemSlotsInOrder[i] = res.item;
-      }
-
-      for (const it of itemSlotsInOrder) {
-        if (it) createdItems.push(it);
-      }
-
-      // Stage C: archive retiring items whose active referrers were just retargeted in Pass 2
-      await executeArchiveBatch(stageCArchives);
-
-      // 5. Layout or preserve section bounds (query exact post-mutation overflow state!)
-      const remainingOverflows: SectionOverflowReport[] = [];
-      if (manifest.autoLayout !== false && !hasManualCoords) {
-        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
-          method: "POST",
-          body: JSON.stringify({
-            ...(normalizedColumns ? { columns: normalizedColumns } : {}),
-            itemOrder: createdItems.map((it) => it.id),
-            preserveItemSizes: true,
-            actor,
-            actorType,
-          }),
-        });
-      } else {
-        const overflowRes = await apiRequest<{ overflows: SectionOverflowReport[] }>(
-          config,
-          `/api/pages/${encodeURIComponent(page!.id)}/sections/overflow`
-        );
-        if (overflowRes.overflows.length > 0) {
-          if (fitSections) {
-            for (const report of overflowRes.overflows) {
-              const fitRes = await apiRequest<{ section: Section; overflow?: SectionOverflowReport }>(
-                config,
-                `/api/sections/${encodeURIComponent(report.sectionId)}/fit`,
-                {
-                  method: "POST",
-                  body: JSON.stringify({ onlyIfOverflow: true, expandOnly: true, actor, actorType }),
-                }
-              );
-              if (fitRes.overflow?.overflows) {
-                remainingOverflows.push(fitRes.overflow);
-              }
-            }
-          } else {
-            for (const report of overflowRes.overflows) {
-              remainingOverflows.push(report);
-              publishWarnings.push(
-                `Section "${report.sectionTitle}" kept custom bounds (${report.currentBounds.width}x${report.currentBounds.height}) but overflows due to: ${report.items.map((i) => i.slotKey || i.title).join(", ")} (needs ${report.requiredBounds.width}x${report.requiredBounds.height}). Re-run with --fit-sections or "fitSections": true to expand.`
-              );
-            }
-          }
-        }
-      }
-
-      // Refresh published items after auto-layout, section fitting, and referrer section sync
-      // so the batch output reflects final persisted coordinates and reference destinations.
-      const finalDetail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
-      const finalById = new Map(finalDetail.items.map((it) => [it.id, it]));
-      const finalItems = createdItems.map((it) => finalById.get(it.id) ?? it);
-
-      commitBinding();
-      const url = buildPageUrl(config, project, page!);
+      commitBinding(publishedProject, publishedPage);
+      const url = buildPageUrl(config, publishedProject, publishedPage);
       const humanOut = [
-        `Published ${finalItems.length} item(s)${archivedItemsResult.length > 0 ? ` and archived ${archivedItemsResult.length} slot(s)` : ""} on "${page!.title}".`,
+        `Published ${publishedItems.length} item(s)${archivedOut.length > 0 ? ` and archived ${archivedOut.length} slot(s)` : ""} on "${publishedPage.title}".`,
         `Open in browser: ${url}`,
         ...(publishWarnings.length > 0 ? ["", "Warnings:", ...publishWarnings.map((w) => `  - ${w}`)] : []),
       ].join("\n");
@@ -3765,14 +2480,8 @@ export async function main(argv: string[]): Promise<void> {
       output(
         asJson,
         {
-          project,
-          page,
+          ...batchRes,
           url,
-          count: finalItems.length,
-          items: finalItems,
-          ...(archivedItemsResult.length > 0 ? { archived: archivedItemsResult } : {}),
-          ...(remainingOverflows.length > 0 ? { sectionOverflows: remainingOverflows } : {}),
-          ...(publishWarnings.length > 0 ? { warnings: publishWarnings } : {}),
         },
         humanOut
       );

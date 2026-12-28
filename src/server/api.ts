@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ActorType, CommentStatus } from "../shared/types.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
+import { executeServerBatch, type ServerBatchRequest } from "./batch.js";
 import { isLoopbackHost, type PinboardConfig } from "./config.js";
 import { computeDisplaySize, PinboardDB } from "./db.js";
 import { EventHub } from "./events.js";
@@ -29,6 +31,7 @@ import {
   fitSectionBounds,
   type LayoutMode,
   pushOverlappingSections,
+  shiftOverlappingRowsDown,
 } from "./layout.js";
 import { buildPageSnapshotHtml } from "./snapshot.js";
 
@@ -49,6 +52,7 @@ interface PinboardServerHandle {
   db: PinboardDB;
   events: EventHub;
   config: PinboardConfig;
+  cliToken: string;
   close: () => Promise<void>;
 }
 
@@ -56,10 +60,11 @@ export function createPinboardServer(config: PinboardConfig): PinboardServerHand
   const db = new PinboardDB(config);
   const events = new EventHub();
   const webDistDir = resolveWebDistDir();
+  const cliToken = crypto.randomBytes(24).toString("hex");
 
   const server = http.createServer(async (req, res) => {
     try {
-      await handleRequest(req, res, db, events, config, webDistDir);
+      await handleRequest(req, res, db, events, config, webDistDir, cliToken);
     } catch (err) {
       if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
@@ -80,6 +85,7 @@ export function createPinboardServer(config: PinboardConfig): PinboardServerHand
     db,
     events,
     config,
+    cliToken,
     close: async () => {
       events.closeAll();
       await new Promise<void>((resolve) => {
@@ -144,7 +150,8 @@ async function handleRequest(
   db: PinboardDB,
   events: EventHub,
   config: PinboardConfig,
-  webDistDir: string
+  webDistDir: string,
+  cliToken: string
 ): Promise<void> {
   if (!isAllowedHostHeader(req.headers.host, config)) {
     throw new HttpError(403, "Forbidden Host header (loopback access only)");
@@ -237,6 +244,28 @@ async function handleRequest(
     if (!resolved) throw new HttpError(404, `Page not found: ${projectParam}/${pageParam}`);
     const detail = db.getPageDetail(resolved.page.id);
     sendJson(res, 200, detail ? { ...detail, watchers: events.getPageWatchers(detail.page.id) } : detail);
+    return;
+  }
+
+  // ---------- Transactional Batch Preview / Publish ----------
+  if (method === "POST" && pathname === "/api/batch") {
+    const body = await readJsonBody<ServerBatchRequest>(req);
+    if (!body || typeof body !== "object" || !body.target || !body.manifest) {
+      throw new HttpError(400, "Invalid batch request payload");
+    }
+    const headerToken = typeof req.headers["x-pinboard-token"] === "string" ? req.headers["x-pinboard-token"] : "";
+    const allowLocalFilePaths = Boolean(cliToken && headerToken === cliToken && !req.headers.origin);
+    const result = executeServerBatch(db, config, body, { allowLocalFilePaths });
+    if (!body.dryRun && result.changed) {
+      events.broadcast({
+        type: "page:changed",
+        projectId: result.projectId,
+        pageId: result.pageId,
+        actorType: body.actorType || "ai",
+        reason: "item",
+      });
+    }
+    sendJson(res, 200, result.payload);
     return;
   }
 
@@ -969,16 +998,32 @@ async function handleRequest(
       throw new HttpError(400, err instanceof Error ? err.message : "Invalid image upload");
     }
 
-    if (wasArchivedBeforeUpload && body.x === undefined && body.y === undefined) {
-      const placement = findCollisionFreePlacement(db, result.item);
-      if (placement.repositioned) {
-        result.item = db.updateItem(result.item.id, {
-          x: placement.x,
-          y: placement.y,
-          actor: body.actor,
-          actorType: body.actorType,
-          silentHistory: true,
-        })!;
+    if (body.x === undefined && body.y === undefined) {
+      const rootOverlapsSec =
+        !result.item.sectionId &&
+        db
+          .listSections(pageId)
+          .some(
+            (sec) =>
+              result.item.x < sec.x + sec.width &&
+              result.item.x + result.item.width > sec.x &&
+              result.item.y < sec.y + sec.height &&
+              result.item.y + result.item.height + 76 > sec.y
+          );
+      if (wasArchivedBeforeUpload || rootOverlapsSec) {
+        const placement = findCollisionFreePlacement(db, result.item);
+        if (placement.repositioned) {
+          result.item = db.updateItem(result.item.id, {
+            x: placement.x,
+            y: placement.y,
+            actor: body.actor,
+            actorType: body.actorType,
+            silentHistory: true,
+          })!;
+        }
+      }
+      if (result.item.sectionId) {
+        shiftOverlappingRowsDown(db, result.item, body.actor || "AI", body.actorType || "ai");
       }
     }
 
@@ -1265,16 +1310,32 @@ async function handleRequest(
       throw new HttpError(400, err instanceof Error ? err.message : "Invalid reference item");
     }
 
-    if (wasArchivedRef && body.x === undefined && body.y === undefined) {
-      const placement = findCollisionFreePlacement(db, result.item);
-      if (placement.repositioned) {
-        result.item = db.updateItem(result.item.id, {
-          x: placement.x,
-          y: placement.y,
-          actor: body.actor,
-          actorType: body.actorType,
-          silentHistory: true,
-        })!;
+    if (body.x === undefined && body.y === undefined) {
+      const rootOverlapsSec =
+        !result.item.sectionId &&
+        db
+          .listSections(pageId)
+          .some(
+            (sec) =>
+              result.item.x < sec.x + sec.width &&
+              result.item.x + result.item.width > sec.x &&
+              result.item.y < sec.y + sec.height &&
+              result.item.y + result.item.height + 24 > sec.y
+          );
+      if (wasArchivedRef || rootOverlapsSec) {
+        const placement = findCollisionFreePlacement(db, result.item);
+        if (placement.repositioned) {
+          result.item = db.updateItem(result.item.id, {
+            x: placement.x,
+            y: placement.y,
+            actor: body.actor,
+            actorType: body.actorType,
+            silentHistory: true,
+          })!;
+        }
+      }
+      if (result.item.sectionId) {
+        shiftOverlappingRowsDown(db, result.item, body.actor || "AI", body.actorType || "ai");
       }
     }
 
