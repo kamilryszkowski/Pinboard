@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -866,6 +868,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.equal(healthAfter.status, 200);
     const healthData = await healthAfter.json();
     assert.equal(healthData.version, "0.1.0");
+    assert.ok(healthData.capabilities.includes("batch-v1"));
 
     // 4. Malformed URL encoding returns 400 (not 500)
     const badUri = await fetch(`${baseUrl}/api/projects/%E0%A4%A`);
@@ -1122,4 +1125,44 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     const status = runCli(["status", "--json"], { json: true });
     assert.equal(status.running, false);
   });
+});
+
+it("blocks batch preview and publish on a same-version legacy server without sending writes", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pinboard-legacy-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const requests = [];
+  let capabilities;
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    if (req.url === "/api/health") {
+      res.end(JSON.stringify({
+        ok: true, name: "pinboard", version: "0.1.0", pid: 12345,
+        port: server.address().port, homeDir: home, capabilities,
+      }));
+    } else if (req.url === "/api/workspace") {
+      res.end(JSON.stringify({ projects: [] }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const env = {
+    ...process.env, PINBOARD_HOME: home, PINBOARD_HOST: "127.0.0.1",
+    PINBOARD_PORT: String(server.address().port),
+  };
+  const manifest = { project: "legacy", page: "review", notes: [{ slotKey: "note", title: "Test", body: "Test" }] };
+  fs.writeFileSync(path.join(home, "batch.json"), JSON.stringify(manifest));
+  const run = (...args) => promisify(execFile)(process.execPath, [cliBin, ...args, "--json"], { cwd: home, env });
+  assert.equal(JSON.parse((await run("status")).stdout).running, true);
+  for (const args of [["preview"], ["--dry-run"], []]) {
+    await assert.rejects(run("batch", ...args, "--manifest", "batch.json"), (err) => {
+      assert.equal(err.code, 1);
+      const { error } = JSON.parse(err.stderr);
+      assert.match(error, /pid 12345.*batch-v1.*pinboard stop && pinboard start/);
+      return true;
+    });
+    capabilities = ["other"];
+  }
+  assert.deepEqual([...new Set(requests)], ["GET /api/health", "GET /api/workspace"]);
 });

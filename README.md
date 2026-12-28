@@ -94,8 +94,15 @@ Verify the installation:
 
 ```bash
 pinboard --version
-pinboard status
+pinboard status --json
 ```
+
+The installer leaves running servers alone. Batch preview and publish require `batch-v1` in
+`health.capabilities`, even when the CLI and server versions match. If it is missing, wait
+until shared sessions are idle. For a standalone daemon, run `pinboard stop && pinboard start`
+after installation. If a service manager owns the server, restart it through that manager.
+Installers that manage a service should finish replacing all runtime files before starting
+it, then verify `batch-v1` with `pinboard status --json` or `GET /api/health`.
 
 ---
 
