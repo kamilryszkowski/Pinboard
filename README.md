@@ -28,6 +28,8 @@ on, upload them to Pinboard, and open the board locally so I can pin comments.
 
 2. **Review visually and drop pins or highlight boxes**
 
+   The canvas loads visible images as you pan. With FFmpeg and its libwebp encoder on the server, large PNG and JPEG screenshots use smaller WebP previews until you zoom in. Previews are cached in `~/.pinboard/previews/` and can be deleted while the server is stopped. Without the encoder, Pinboard serves originals.
+
    Zoom and pan across screens and viewports, click to drop a numbered pin — or **click and drag** to highlight a region — and attach reference screenshots via paste, drop, or file picker.
 
 3. **Let your agent fix and push the next revision**

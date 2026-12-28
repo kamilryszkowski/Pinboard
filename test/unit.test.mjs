@@ -15,6 +15,7 @@ import {
   resolveCommentCrop,
 } from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
+import { canvasImageUrl } from "../src/shared/previews.ts";
 import {
   buildPagePath,
   computeDisplaySize,
@@ -1424,5 +1425,28 @@ describe("Shared utilities & image metadata unit tests", () => {
     assert.equal(formatVideoTime(Number.NaN), "0:00");
     assert.equal(formatVideoTimestampPrefix(14.8), "[0:14] ");
     assert.equal(formatVideoTimestampPrefix(125.1), "[2:05] ");
+  });
+});
+
+describe("canvas image resolution", () => {
+  const rev = {
+    assetUrl: "/media/screen.png", naturalWidth: 1600, naturalHeight: 900,
+    byteSize: 500000, mimeType: "image/png",
+  };
+
+  it("chooses previews by rendered pixels and restores originals for close inspection", () => {
+    assert.equal(canvasImageUrl(rev, 720, 405, 0.2), "/media/screen.png?preview=192");
+    assert.equal(canvasImageUrl(rev, 720, 405, 0.5), "/media/screen.png?preview=480");
+    assert.equal(canvasImageUrl(rev, 720, 405, 1), "/media/screen.png?preview=960");
+    assert.equal(canvasImageUrl(rev, 720, 405, 2), rev.assetUrl);
+    const tall = { ...rev, naturalWidth: 400, naturalHeight: 8000 };
+    assert.equal(canvasImageUrl(tall, 400, 8000, 0.3), "/media/screen.png?preview=480");
+    assert.equal(canvasImageUrl(tall, 400, 8000, 1), rev.assetUrl);
+  });
+
+  it("leaves small and animated assets alone", () => {
+    for (const change of [{ byteSize: 1024 }, { mimeType: "image/gif" }, { mimeType: "image/webp" }]) {
+      assert.equal(canvasImageUrl({ ...rev, ...change }, 720, 405, 0.1), rev.assetUrl);
+    }
   });
 });
