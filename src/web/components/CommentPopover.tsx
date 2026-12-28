@@ -55,6 +55,7 @@ interface CommentPopoverProps {
     patch: { body?: string; status?: "open" | "resolved" }
   ) => Promise<void>;
   onDeleteComment: (commentId: string) => Promise<void>;
+  onUpdateReply: (replyId: string, body: string) => Promise<void>;
   onDeleteReply: (replyId: string) => Promise<void>;
   onOpenLightbox: (src: string, caption: string) => void;
   onError?: (msg: string) => void;
@@ -129,13 +130,14 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   onReply,
   onUpdateComment,
   onDeleteComment,
+  onUpdateReply,
   onDeleteReply,
   onOpenLightbox,
   onError,
 }) => {
   const [text, setText] = useState("");
   const [replyAttachments, setReplyAttachments] = useState<PendingAttachment[]>([]);
-  const [editing, setEditing] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
   const [busy, setBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
@@ -148,7 +150,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     if (!popoverKey) return;
     setText("");
     setReplyAttachments([]);
-    setEditing(false);
+    setEditingId(null);
     setEditText("");
     setDropActive(false);
     const t = setTimeout(() => {
@@ -410,19 +412,52 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     }
   };
 
+  const toggleEdit = (id: string, body: string) => {
+    setEditingId(editingId === id ? null : id);
+    setEditText(body);
+  };
+
   const saveEdit = async () => {
     const trimmed = editText.trim();
-    if (!trimmed || busy) return;
+    if (!editingId || !trimmed || busy) return;
     setBusy(true);
     try {
-      await onUpdateComment(activeComment.id, { body: trimmed });
-      setEditing(false);
+      if (editingId === activeComment.id) {
+        await onUpdateComment(activeComment.id, { body: trimmed });
+      } else {
+        await onUpdateReply(editingId, trimmed);
+      }
+      setEditingId(null);
     } catch (err) {
       onError?.(err instanceof Error ? err.message : "Failed to update comment");
     } finally {
       setBusy(false);
     }
   };
+
+  const renderMessage = ({ id, body }: { id: string; body: string }) =>
+    editingId === id ? (
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <textarea
+          className="pop-textarea"
+          aria-label={id === activeComment.id ? "Comment text" : "Reply text"}
+          style={{ minHeight: 54 }}
+          value={editText}
+          disabled={busy}
+          onChange={(e) => setEditText(e.target.value)}
+        />
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+          <button className="btn" disabled={busy} onClick={() => setEditingId(null)}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={busy || !editText.trim()} onClick={() => void saveEdit()}>
+            Save
+          </button>
+        </div>
+      </div>
+    ) : (
+      body && <div className="msg-text">{body}</div>
+    );
 
   return (
     <div
@@ -493,10 +528,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
             className="icon-btn"
             title="Edit comment"
             aria-label="Edit comment"
-            onClick={() => {
-              setEditText(activeComment.body);
-              setEditing((v) => !v);
-            }}
+            disabled={busy}
+            onClick={() => toggleEdit(activeComment.id, activeComment.body)}
           >
             <Pencil size={13} />
           </button>
@@ -523,26 +556,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
             </span>
             <span className="msg-time">{formatTime(activeComment.createdAt)}</span>
           </div>
-          {editing ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <textarea
-                className="pop-textarea"
-                style={{ minHeight: 54 }}
-                value={editText}
-                onChange={(e) => setEditText(e.target.value)}
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                <button className="btn" onClick={() => setEditing(false)}>
-                  Cancel
-                </button>
-                <button className="btn primary" disabled={busy} onClick={() => void saveEdit()}>
-                  Save
-                </button>
-              </div>
-            </div>
-          ) : (
-            activeComment.body && <div className="msg-text">{activeComment.body}</div>
-          )}
+          {renderMessage(activeComment)}
           {renderAttachments(activeComment.attachments)}
         </div>
 
@@ -560,6 +574,17 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                 <span className="msg-time">{formatTime(rep.createdAt)}</span>
+                {rep.authorType === "human" && (
+                  <button
+                    className="mini-icon-btn"
+                    title="Edit reply"
+                    aria-label="Edit reply"
+                    disabled={busy}
+                    onClick={() => toggleEdit(rep.id, rep.body)}
+                  >
+                    <Pencil size={11} />
+                  </button>
+                )}
                 <button
                   className="mini-icon-btn"
                   title="Delete reply"
@@ -570,7 +595,7 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
                 </button>
               </span>
             </div>
-            {rep.body && <div className="msg-text">{rep.body}</div>}
+            {renderMessage(rep)}
             {renderAttachments(rep.attachments)}
           </div>
         ))}
