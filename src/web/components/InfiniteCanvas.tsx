@@ -45,6 +45,7 @@ import {
 } from "../canvas/layout.js";
 import { MOD_KEY } from "../utils.js";
 import { CanvasContextMenu, type CanvasContextMenuState } from "./CanvasContextMenu.js";
+import { CanvasImage } from "./CanvasImage.js";
 import { CanvasMinimap } from "./CanvasMinimap.js";
 import { type DraftPin, hasDraftContent } from "./CommentPopover.js";
 import { VideoCardMedia } from "./VideoCardMedia.js";
@@ -1411,7 +1412,14 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                         stageEl={stageRef.current}
                       />
                     ) : (
-                      <img src={rev.assetUrl} alt={item.title} draggable={false} decoding="async" />
+                      <CanvasImage
+                        key={rev.id}
+                        revision={rev}
+                        title={item.title}
+                        width={item.width}
+                        height={frameHeight}
+                        zoom={cam.zoom}
+                      />
                     )}
                   </div>
 

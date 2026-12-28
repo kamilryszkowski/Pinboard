@@ -33,6 +33,7 @@ import {
   pushOverlappingSections,
   shiftOverlappingRowsDown,
 } from "./layout.js";
+import { getPreview } from "./previews.js";
 import { buildPageSnapshotHtml } from "./snapshot.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1765,6 +1766,20 @@ async function handleRequest(
     };
     if (mimeType === "image/svg+xml") {
       headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    }
+    const width = Number(url.searchParams.get("preview"));
+    if (width) {
+      const preview = await getPreview(config.homeDir, filePath, mimeType, stat.size, width);
+      if (res.destroyed) return;
+      if (preview) {
+        headers["Content-Type"] = "image/webp";
+        streamMediaFile(req, res, preview, fs.statSync(preview).size, headers);
+        return;
+      }
+      // Share the original's browser cache when encoding is unavailable or saves no bytes.
+      res.writeHead(302, { Location: `/media/${encodeURIComponent(filename)}`, "Cache-Control": "private, max-age=300" });
+      res.end();
+      return;
     }
     streamMediaFile(req, res, filePath, stat.size, headers);
     return;

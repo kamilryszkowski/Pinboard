@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { encodeRgbToPng } from "../src/server/image-crop.ts";
+import { parseImageMetadata } from "../src/server/image-meta.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -110,6 +114,36 @@ describe("Pinboard API CRUD, cascades, SSE events, layout resize, and HTML snaps
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("serves immutable, reusable previews and preserves original media", async (t) => {
+    const source = encodeRgbToPng(randomBytes(640 * 360 * 3), 640, 360);
+    fs.writeFileSync(path.join(homeDir, "assets", "sample.png"), source);
+    const url = `${baseUrl}/media/sample.png`;
+    const invalid = await fetch(`${url}?preview=9999`);
+    assert.deepEqual(Buffer.from(await invalid.arrayBuffer()), source);
+    const encoders = spawnSync("ffmpeg", ["-encoders"], { encoding: "utf8" });
+    if (!encoders.stdout?.includes("libwebp ")) {
+      assert.deepEqual(Buffer.from(await (await fetch(`${url}?preview=192`)).arrayBuffer()), source);
+      t.diagnostic("FFmpeg with libwebp unavailable, verified original fallback");
+      return;
+    }
+    const preview = `${url}?preview=192`;
+    const responses = await Promise.all([fetch(preview), fetch(preview)]);
+    for (const response of responses) {
+      assert.equal(response.headers.get("content-type"), "image/webp");
+      assert.match(response.headers.get("cache-control"), /immutable/);
+      const data = Buffer.from(await response.arrayBuffer());
+      assert.ok(data.length < source.length);
+      const { width, height } = parseImageMetadata(data);
+      assert.deepEqual([width, height], [192, 108]);
+    }
+    const cached = path.join(homeDir, "previews", "sample.png.192.webp");
+    const mtime = fs.statSync(cached).mtimeMs;
+    const head = await fetch(preview, { method: "HEAD" });
+    assert.equal(Number(head.headers.get("content-length")), fs.statSync(cached).size);
+    assert.equal(fs.statSync(cached).mtimeMs, mtime);
+    assert.deepEqual(Buffer.from(await (await fetch(url)).arrayBuffer()), source);
   });
 
   it("streams structured SSE events for AI uploads, skips deduped uploads, and tags human uploads", async () => {
