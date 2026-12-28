@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDataDirs, getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js";
+import { BATCH_CAPABILITY } from "../shared/version.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -10,6 +11,7 @@ interface HealthResponse {
   ok: boolean;
   name: string;
   version: string;
+  capabilities?: string[];
   pid: number;
   port: number;
   homeDir: string;
@@ -176,7 +178,18 @@ export async function apiRequest<T>(
   endpoint: string,
   init?: RequestInit
 ): Promise<T> {
-  await ensureServerRunning(config);
+  const { health } = await ensureServerRunning(config);
+  if (
+    endpoint === "/api/batch" &&
+    (!Array.isArray(health.capabilities) || !health.capabilities.includes(BATCH_CAPABILITY))
+  ) {
+    throw new Error(
+      `Outdated Pinboard server at ${getBaseUrl(config)} (pid ${health.pid}, version ${health.version}, data: ${health.homeDir}) ` +
+        `does not advertise ${BATCH_CAPABILITY}. No batch was sent. Once shared sessions are idle, ` +
+        "update the server and restart it through its service manager or, for a standalone daemon, " +
+        "run pinboard stop && pinboard start. Verify with pinboard status --json before retrying."
+    );
+  }
   const url = `${getBaseUrl(config)}${endpoint}`;
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {

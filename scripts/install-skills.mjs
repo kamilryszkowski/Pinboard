@@ -354,7 +354,7 @@ if (hadConflicts) {
   process.exitCode = 1;
 } else {
   console.log(
-    "\nDone! Installed standalone runtime (safe to delete this clone).\nTry: pinboard status (if already running, restart with: pinboard stop && pinboard start)"
+    "\nDone! Installed standalone runtime (safe to delete this clone).\nCheck batch support with pinboard status --json (look for batch-v1).\nRunning servers are unchanged. When idle, restart managed services through their service manager or run pinboard stop && pinboard start for a standalone daemon."
   );
   if (!localBinOnPath && process.platform !== "win32") {
     console.log(

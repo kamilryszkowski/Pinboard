@@ -1,3 +1,5 @@
+export const BATCH_CAPABILITY = "batch-v1";
+
 declare const __PINBOARD_VERSION__: string | undefined;
 
 export const PINBOARD_VERSION: string =

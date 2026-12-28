@@ -4,7 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ActorType, CommentStatus } from "../shared/types.js";
-import { PINBOARD_VERSION } from "../shared/version.js";
+import { BATCH_CAPABILITY, PINBOARD_VERSION } from "../shared/version.js";
 import { executeServerBatch, type ServerBatchRequest } from "./batch.js";
 import { isLoopbackHost, type PinboardConfig } from "./config.js";
 import { computeDisplaySize, PinboardDB } from "./db.js";
@@ -195,6 +195,7 @@ async function handleRequest(
       ok: true,
       name: "pinboard",
       version: PINBOARD_VERSION,
+      capabilities: [BATCH_CAPABILITY],
       pid: process.pid,
       port: config.port,
       homeDir: config.homeDir,
