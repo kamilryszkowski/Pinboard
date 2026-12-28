@@ -218,6 +218,12 @@ export const api = {
       body: JSON.stringify({ body, attachments, author: getHumanActor(), authorType: "human" }),
     }),
 
+  updateReply: (replyId: string, body: string) =>
+    req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ body, actor: getHumanActor(), actorType: "human" }),
+    }),
+
   deleteReply: (replyId: string) =>
     req<{ comment: CommentThread }>(`/api/replies/${encodeURIComponent(replyId)}`, {
       method: "DELETE",

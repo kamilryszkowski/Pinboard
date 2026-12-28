@@ -1601,6 +1601,11 @@ export const App: React.FC = () => {
                     },
                   });
                 }}
+                onUpdateReply={async (replyId, body) => {
+                  const targetPageId = pageDetail.page.id;
+                  await api.updateReply(replyId, body);
+                  await refreshCommentsIfPending(targetPageId);
+                }}
                 onDeleteReply={async (replyId) => {
                   const targetPageId = pageDetail.page.id;
                   try {
