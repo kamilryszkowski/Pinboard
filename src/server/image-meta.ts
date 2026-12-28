@@ -609,17 +609,22 @@ export function parseImageMetadata(buffer: Buffer, filename?: string): ImageDime
     throw new Error(`Invalid or unsupported WebM video file${filename ? `: ${filename}` : ""}`);
   }
 
-  // JPEG: SOI + scan SOF markers
+  // JPEG: SOI + scan APP1 EXIF orientation & SOF markers
   if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let orientation = 1;
+    let width = 0;
+    let height = 0;
     let offset = 2;
-    while (offset + 9 < buffer.length) {
+    while (offset + 2 <= buffer.length) {
       if (buffer[offset] !== 0xff) {
         offset++;
         continue;
       }
-      const marker = buffer[offset + 1];
-      offset += 2;
-      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      while (offset < buffer.length && buffer[offset] === 0xff) offset++;
+      if (offset >= buffer.length) break;
+      const marker = buffer[offset++];
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
         continue;
       }
       if (offset + 2 > buffer.length) break;
@@ -630,14 +635,57 @@ export function parseImageMetadata(buffer: Buffer, filename?: string): ImageDime
         (marker >= 0xc9 && marker <= 0xcb) ||
         (marker >= 0xcd && marker <= 0xcf);
       if (isSof && offset + 7 <= buffer.length) {
-        const height = buffer.readUInt16BE(offset + 3);
-        const width = buffer.readUInt16BE(offset + 5);
-        if (width > 0 && height > 0) {
-          return { width, height, mimeType: "image/jpeg", ext: ".jpg" };
+        const h = buffer.readUInt16BE(offset + 3);
+        const w = buffer.readUInt16BE(offset + 5);
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+          break;
         }
       }
-      if (segLen < 2) break;
+      if (segLen < 2 || offset + segLen > buffer.length) break;
+
+      if (marker === 0xe1 && segLen >= 16) {
+        // APP1 EXIF Orientation tag (0x0112)
+        const exifStart = offset + 2;
+        if (buffer.toString("ascii", exifStart, exifStart + 6) === "Exif\0\0") {
+          const tiffStart = exifStart + 6;
+          const segEnd = offset + segLen;
+          if (tiffStart + 8 <= segEnd) {
+            const byteOrder = buffer.toString("ascii", tiffStart, tiffStart + 2);
+            const le = byteOrder === "II";
+            const be = byteOrder === "MM";
+            if (le || be) {
+              const readU16 = (pos: number) => (le ? buffer.readUInt16LE(pos) : buffer.readUInt16BE(pos));
+              const readU32 = (pos: number) => (le ? buffer.readUInt32LE(pos) : buffer.readUInt32BE(pos));
+              const ifdOffset = readU32(tiffStart + 4);
+              const ifdPos = tiffStart + ifdOffset;
+              if (ifdPos >= tiffStart && ifdPos + 2 <= segEnd) {
+                const entryCount = readU16(ifdPos);
+                for (let i = 0; i < entryCount; i++) {
+                  const ePos = ifdPos + 2 + i * 12;
+                  if (ePos + 12 > segEnd) break;
+                  if (readU16(ePos) === 0x0112 && readU16(ePos + 2) === 3) {
+                    const val = readU16(ePos + 8);
+                    if (val >= 1 && val <= 8) orientation = val;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       offset += segLen;
+    }
+    if (width > 0 && height > 0) {
+      const swap = orientation >= 5 && orientation <= 8;
+      return {
+        width: swap ? height : width,
+        height: swap ? width : height,
+        mimeType: "image/jpeg",
+        ext: ".jpg",
+      };
     }
     throw new Error(`Invalid or truncated JPEG file${filename ? `: ${filename}` : ""}`);
   }

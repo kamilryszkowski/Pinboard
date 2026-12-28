@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import zlib from "node:zlib";
 import { getActor, getBool, getStr, getStrList, parseArgs } from "../src/cli/args.ts";
-import { computePinCropBounds, cropPngBuffer, ensureCommentCropFile } from "../src/server/image-crop.ts";
+import {
+  computePinCropBounds,
+  cropJpegBuffer,
+  cropPngBuffer,
+  decodeJpegFrameDetailed,
+  ensureCommentCropFile,
+  resolveCommentCrop,
+} from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
 import {
   buildPagePath,
@@ -534,6 +545,33 @@ describe("Shared utilities & image metadata unit tests", () => {
     // Section s1 expanded to contain both cards, and s2 pushed below s1 with >= 48px gap
     assert.ok(gs1.width >= g2.x + g2.width - gs1.x);
     assert.ok(gs2.y >= gs1.y + gs1.height + 48);
+
+    // Ordinary viewing mode (compareMode = false): custom section width & height are preserved when cards fit
+    const tallSections = [{ ...sections[0], width: 1262, height: 1400 }];
+    const ordinary = computeDisplayLayout(items, tallSections, (it) =>
+      resolveItemRevisions(it, false, {}, {})
+    );
+    const gsOrdinary = ordinary.sections.get("s1");
+    assert.equal(gsOrdinary.width, 1262);
+    assert.equal(gsOrdinary.height, 1400);
+
+    // Aspect-matched explicit image sizing (e.g. 50x300 on a 150x900 image) aligns stored and display geometry 1:1
+    const explicitScaledItem = {
+      ...items[0],
+      id: "i-exp",
+      x: 128,
+      y: 168,
+      width: 50,
+      height: 300,
+      currentRevisionId: "r-tall",
+      revisions: [{ ...rev1, id: "r-tall", naturalWidth: 150, naturalHeight: 900 }],
+    };
+    const expSec = [{ ...sections[0], x: 80, y: 80, width: 480, height: 500 }];
+    const expLayout = computeDisplayLayout([explicitScaledItem], expSec, (it) =>
+      resolveItemRevisions(it, false, {}, {})
+    );
+    assert.equal(expLayout.items.get("i-exp").height, 300);
+    assert.equal(expLayout.sections.get("s1").height, 500);
   });
 
   it("parseArgs & getActor handle boolean flags, repeated flags, short flags, and missing values", () => {
@@ -554,6 +592,14 @@ describe("Shared utilities & image metadata unit tests", () => {
     assert.equal(getStr(parsed.flags, "project"), "acme");
     assert.deepEqual(getStrList(parsed.flags, "attach"), ["one.png", "two.png"]);
 
+    // Repeated boolean flags stay idempotent; conflicting or invalid boolean values throw
+    const repeatedDryRun = parseArgs(["batch", "--dry-run", "--dry-run", "--json"]);
+    assert.equal(getBool(repeatedDryRun.flags, "dry-run"), true);
+    const explicitFalse = parseArgs(["batch", "--dry-run=false"]);
+    assert.equal(getBool(explicitFalse.flags, "dry-run"), false);
+    assert.throws(() => parseArgs(["batch", "--dry-run=true", "--dry-run=false"]));
+    assert.throws(() => parseArgs(["batch", "--dry-run=maybe"]));
+
     assert.throws(() => parseArgs(["upload", "--page"]));
     assert.throws(() => parseArgs(["upload", "--page", "--json"]));
 
@@ -563,6 +609,22 @@ describe("Shared utilities & image metadata unit tests", () => {
       actor: "Custom",
       actorType: "human",
     });
+    const spacedBool = parseArgs(["batch", "--archive-omitted", "false", "--dry-run", "true"]);
+    assert.equal(getBool(spacedBool.flags, "archive-omitted"), false);
+    assert.equal(getBool(spacedBool.flags, "dry-run"), true);
+    assert.deepEqual(spacedBool.positionals, ["batch"]);
+    assert.throws(
+      () => parseArgs(["batch", "--archive-omitted", "--archive-omitted", "false"]),
+      /Conflicting values/
+    );
+    assert.throws(
+      () => parseArgs(["batch", "--archive-omitted", "0"]),
+      /must be "true" or "false"/
+    );
+    assert.throws(
+      () => parseArgs(["batch", "--dry-run", "no"]),
+      /must be "true" or "false"/
+    );
   });
 
   it("computePinCropBounds and cropPngBuffer accurately crop area boxes and point pins from real PNGs", () => {
@@ -650,6 +712,631 @@ describe("Shared utilities & image metadata unit tests", () => {
     assert.deepEqual([inflated[1], inflated[2], inflated[3], inflated[4]], [50, 45, 40, 255]);
   });
 
+  it("cropJpegBuffer and resolveCommentCrop decode JPEGs cleanly and report bounds + reason on failure", () => {
+    // Build a spec-compliant DC-only baseline 4:4:4 JPEG with 4 colored quadrants (64x64)
+    const makeSolidBlockJpeg = (width, height, colorForBlock) => {
+      const seg = (marker, payload) => {
+        const out = Buffer.alloc(4 + payload.length);
+        out[0] = 0xff;
+        out[1] = marker;
+        out.writeUInt16BE(payload.length + 2, 2);
+        payload.copy(out, 4);
+        return out;
+      };
+      // DQT (table 0, all 1s)
+      const dqt = Buffer.alloc(65, 1);
+      dqt[0] = 0;
+      // SOF0 (8-bit, 3 components, 1x1 sampling)
+      const sof = Buffer.alloc(15);
+      sof[0] = 8;
+      sof.writeUInt16BE(height, 1);
+      sof.writeUInt16BE(width, 3);
+      sof[5] = 3;
+      for (let c = 0; c < 3; c++) {
+        sof[6 + c * 3] = c + 1;
+        sof[7 + c * 3] = 0x11;
+        sof[8 + c * 3] = 0;
+      }
+      // DHT DC table 0: symbols 0..11 with canonical 4-bit codes (12 codes of length 4)
+      const dcCounts = Buffer.alloc(16, 0);
+      dcCounts[3] = 12; // 12 symbols of length 4: codes 0000..1011
+      const dcVals = Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+      const dhtDc = Buffer.concat([Buffer.from([0x00]), dcCounts, dcVals]);
+      // DHT AC table 0: single symbol 0x00 (EOB) of length 1: code 0
+      const acCounts = Buffer.alloc(16, 0);
+      acCounts[0] = 1;
+      const dhtAc = Buffer.concat([Buffer.from([0x10]), acCounts, Buffer.from([0x00])]);
+      // SOS
+      const sos = Buffer.from([3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+
+      const bytes = [];
+      let bitBuf = 0;
+      let bitCnt = 0;
+      const pushBits = (val, len) => {
+        for (let i = len - 1; i >= 0; i--) {
+          bitBuf = (bitBuf << 1) | ((val >>> i) & 1);
+          bitCnt++;
+          if (bitCnt === 8) {
+            bytes.push(bitBuf);
+            if (bitBuf === 0xff) bytes.push(0x00);
+            bitBuf = 0;
+            bitCnt = 0;
+          }
+        }
+      };
+      const encodeDiff = (diff) => {
+        if (diff === 0) {
+          pushBits(0, 4); // symbol 0
+          return;
+        }
+        const abs = Math.abs(diff);
+        let cat = 0;
+        let tmp = abs;
+        while (tmp > 0) {
+          cat++;
+          tmp >>= 1;
+        }
+        pushBits(cat, 4);
+        const amp = diff > 0 ? diff : diff + ((1 << cat) - 1);
+        pushBits(amp, cat);
+      };
+
+      const bw = Math.ceil(width / 8);
+      const bh = Math.ceil(height / 8);
+      const pred = [0, 0, 0];
+      for (let by = 0; by < bh; by++) {
+        for (let bx = 0; bx < bw; bx++) {
+          const [r, g, b] = colorForBlock(bx, by);
+          const Y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+          const Cb = Math.round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b);
+          const Cr = Math.round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b);
+          const comps = [Y, Cb, Cr];
+          for (let c = 0; c < 3; c++) {
+            const dc = (comps[c] - 128) * 8;
+            encodeDiff(dc - pred[c]);
+            pred[c] = dc;
+            pushBits(0, 1); // AC EOB
+          }
+        }
+      }
+      if (bitCnt > 0) {
+        bitBuf = (bitBuf << (8 - bitCnt)) | ((1 << (8 - bitCnt)) - 1);
+        bytes.push(bitBuf);
+        if (bitBuf === 0xff) bytes.push(0x00);
+      }
+
+      return Buffer.concat([
+        Buffer.from([0xff, 0xd8]),
+        seg(0xdb, dqt),
+        seg(0xc0, sof),
+        seg(0xc4, dhtDc),
+        seg(0xc4, dhtAc),
+        seg(0xda, sos),
+        Buffer.from(bytes),
+        Buffer.from([0xff, 0xd9]),
+      ]);
+    };
+
+    const jpg = makeSolidBlockJpeg(64, 64, (bx, by) => {
+      if (by < 4 && bx < 4) return [220, 30, 30]; // TL red
+      if (by < 4) return [30, 200, 40]; // TR green
+      if (bx < 4) return [30, 60, 220]; // BL blue
+      return [230, 210, 30]; // BR yellow
+    });
+
+    const cropped = cropJpegBuffer(jpg, { x: 40, y: 40, width: 16, height: 16 });
+    assert.ok(cropped, "cropJpegBuffer should decode and crop baseline JPEG to PNG");
+    assert.deepEqual(parseImageMetadata(cropped, "crop.png"), {
+      width: 16,
+      height: 16,
+      mimeType: "image/png",
+      ext: ".png",
+    });
+    // Check decoded RGB pixel in bottom-right yellow quadrant
+    let off = 8;
+    let idat = null;
+    while (off + 12 <= cropped.length) {
+      const len = cropped.readUInt32BE(off);
+      if (cropped.toString("ascii", off + 4, off + 8) === "IDAT") idat = cropped.subarray(off + 8, off + 8 + len);
+      off += 12 + len;
+    }
+    const raw = zlib.inflateSync(idat);
+    const px = [raw[1], raw[2], raw[3]];
+    assert.ok(Math.abs(px[0] - 230) <= 4 && Math.abs(px[1] - 210) <= 4 && Math.abs(px[2] - 30) <= 4, `Unexpected pixel ${px}`);
+
+    // Verify resolveCommentCrop caching & failure reporting (bounds + reason)
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pinboard-crop-unit-"));
+    try {
+      const assetsDir = path.join(tmp, "assets");
+      const cropsDir = path.join(tmp, "crops");
+      fs.mkdirSync(assetsDir, { recursive: true });
+      fs.writeFileSync(path.join(assetsDir, "good.jpg"), jpg);
+      fs.writeFileSync(path.join(assetsDir, "broken.jpg"), makeJpeg(800, 1200)); // header-only corrupt JPEG
+
+      const okRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "good.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 64,
+        naturalHeight: 64,
+        x: 75,
+        y: 75,
+        disableExternalDecoders: true,
+      });
+      assert.ok(okRes.cropFilePath && fs.existsSync(okRes.cropFilePath));
+      assert.deepEqual(okRes.cropBounds, { x: 0, y: 0, width: 64, height: 64 });
+      assert.equal(okRes.cropUnavailableReason, null);
+
+      // Failure path returns computed cropBounds + actionable reason
+      const failRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "broken.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 800,
+        naturalHeight: 1200,
+        x: 50,
+        y: 50,
+        disableExternalDecoders: true,
+      });
+      assert.equal(failRes.cropFilePath, null);
+      assert.deepEqual(failRes.cropBounds, { x: 160, y: 360, width: 480, height: 480 });
+      assert.ok(failRes.cropUnavailableReason?.includes("JPEG"));
+
+      // Missing source file also returns computed cropBounds + reason
+      const missingRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "missing.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 800,
+        naturalHeight: 1200,
+        x: 10,
+        y: 10,
+        disableExternalDecoders: true,
+      });
+      assert.equal(missingRes.cropFilePath, null);
+      assert.deepEqual(missingRes.cropBounds, { x: 0, y: 0, width: 480, height: 480 });
+      assert.ok(missingRes.cropUnavailableReason?.includes("not found"));
+
+      // Truncated JPEG (missing EOI / truncated entropy data) must be rejected, not cropped silently —
+      // even when external decoders like ffmpeg are allowed (never cache lenient half-gray output!)
+      const truncatedJpg = jpg.subarray(0, jpg.length - 12);
+      assert.equal(cropJpegBuffer(truncatedJpg, { x: 0, y: 0, width: 32, height: 32 }), null);
+      const truncPath = path.join(assetsDir, "trunc-real.jpg");
+      fs.writeFileSync(truncPath, truncatedJpg);
+      const truncExternalRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "trunc-real.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 64,
+        naturalHeight: 64,
+        x: 50,
+        y: 50,
+        disableExternalDecoders: false,
+      });
+      assert.equal(truncExternalRes.cropFilePath, null);
+      assert.deepEqual(truncExternalRes.cropBounds, { x: 0, y: 0, width: 64, height: 64 });
+      assert.ok(truncExternalRes.cropUnavailableReason?.includes("JPEG"));
+
+      // Large truncated JPEG exceeding the built-in coefficient budget (e.g. 2000x6000 truncated before EOI)
+      // must still be detected as malformed BEFORE fallback so ffmpeg never produces synthetic gray/green pixels
+      const largeTruncSof0 = Buffer.alloc(19);
+      largeTruncSof0[0] = 0xff;
+      largeTruncSof0[1] = 0xc0;
+      largeTruncSof0.writeUInt16BE(17, 2);
+      largeTruncSof0[4] = 8;
+      largeTruncSof0.writeUInt16BE(6000, 5);
+      largeTruncSof0.writeUInt16BE(2000, 7);
+      largeTruncSof0[9] = 3;
+      for (let c = 0; c < 3; c++) {
+        largeTruncSof0[10 + c * 3] = c + 1;
+        largeTruncSof0[11 + c * 3] = 0x11;
+        largeTruncSof0[12 + c * 3] = 0;
+      }
+      const largeTruncSos = Buffer.from([0xff, 0xda, 0x00, 0x0c, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+      const largeTruncJpg = Buffer.concat([
+        Buffer.from([0xff, 0xd8]),
+        largeTruncSof0,
+        largeTruncSos,
+        Buffer.alloc(256, 0x55), // partial entropy data, NO 0xFFD9 EOI
+      ]);
+      fs.writeFileSync(path.join(assetsDir, "large-trunc.jpg"), largeTruncJpg);
+      const largeTruncRes = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "large-trunc.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 2000,
+        naturalHeight: 6000,
+        x: 50,
+        y: 95,
+        disableExternalDecoders: false,
+      });
+      assert.equal(largeTruncRes.cropFilePath, null);
+      assert.ok(largeTruncRes.cropBounds);
+      assert.ok(largeTruncRes.cropUnavailableReason?.includes("truncated"));
+
+      // Large valid 4:2:0 JPEG exceeding built-in 32M coefficient budget (2000x11000 = 33M coeffs)
+      // with odd-width padded crop bounds (451x470 from 301x320 selection + 75px padding each side):
+      // prove pure-JS returns `unsupported` and ffmpeg `exact=1` produces exact odd-width PNG dimensions.
+      const hasFfmpeg =
+        spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
+      if (hasFfmpeg) {
+        const bigValidPath = path.join(assetsDir, "big-valid-420.jpg");
+        const gen = spawnSync(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e64c8:s=2000x11000",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj420p",
+            bigValidPath,
+          ],
+          { stdio: "ignore" }
+        );
+        if (gen.status === 0 && fs.existsSync(bigValidPath)) {
+          const decodedCheck = decodeJpegFrameDetailed(fs.readFileSync(bigValidPath));
+          assert.equal(
+            decodedCheck.status,
+            "unsupported",
+            "2000x11000 4:2:0 JPEG must exceed built-in coefficient budget so external fallback is exercised"
+          );
+          const oddCropRes = resolveCommentCrop({
+            assetsDir,
+            cropsDir,
+            assetFilename: "big-valid-420.jpg",
+            mimeType: "image/jpeg",
+            naturalWidth: 2000,
+            naturalHeight: 11000,
+            x: 10,
+            y: 10,
+            width: 15.05, // 2000 * 0.1505 = 301 (odd width!)
+            height: 2.91, // ~320
+            disableExternalDecoders: false,
+          });
+          assert.ok(oddCropRes.cropFilePath && fs.existsSync(oddCropRes.cropFilePath), "Expected exact odd-width ffmpeg crop to succeed");
+          assert.equal(oddCropRes.cropUnavailableReason, null);
+          const oddPngMeta = parseImageMetadata(fs.readFileSync(oddCropRes.cropFilePath), "crop.png");
+          assert.equal(oddPngMeta.width, oddCropRes.cropBounds.width);
+          assert.equal(oddPngMeta.height, oddCropRes.cropBounds.height);
+        }
+      }
+
+      // Progressive (SOF2) JPEG: valid multi-scan (DC scan + AC scan + EOI) decodes accurately,
+      // while truncated progressive (DC scan only, missing EOI) is rejected cleanly!
+      const makeProgressiveJpeg = (width, height, color) => {
+        const seg = (marker, payload) => {
+          const out = Buffer.alloc(4 + payload.length);
+          out[0] = 0xff;
+          out[1] = marker;
+          out.writeUInt16BE(payload.length + 2, 2);
+          payload.copy(out, 4);
+          return out;
+        };
+        const dqt = Buffer.alloc(65, 1);
+        dqt[0] = 0;
+        const sof2 = Buffer.alloc(15);
+        sof2[0] = 8;
+        sof2.writeUInt16BE(height, 1);
+        sof2.writeUInt16BE(width, 3);
+        sof2[5] = 3;
+        for (let c = 0; c < 3; c++) {
+          sof2[6 + c * 3] = c + 1;
+          sof2[7 + c * 3] = 0x11;
+          sof2[8 + c * 3] = 0;
+        }
+        const dcCounts = Buffer.alloc(16, 0);
+        dcCounts[3] = 12;
+        const dhtDc = Buffer.concat([Buffer.from([0x00]), dcCounts, Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])]);
+        const acCounts = Buffer.alloc(16, 0);
+        acCounts[0] = 1;
+        const dhtAc = Buffer.concat([Buffer.from([0x10]), acCounts, Buffer.from([0x00])]);
+        // Scan 1: interleaved DC (Ss=0, Se=0, Ah=0, Al=0)
+        const sosDc = Buffer.from([3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 0, 0]);
+        const dcBytes = [];
+        let bitBuf = 0;
+        let bitCnt = 0;
+        const pushBits = (arr, val, len) => {
+          for (let i = len - 1; i >= 0; i--) {
+            bitBuf = (bitBuf << 1) | ((val >>> i) & 1);
+            bitCnt++;
+            if (bitCnt === 8) {
+              arr.push(bitBuf);
+              if (bitBuf === 0xff) arr.push(0x00);
+              bitBuf = 0;
+              bitCnt = 0;
+            }
+          }
+        };
+        const flushBits = (arr) => {
+          if (bitCnt > 0) {
+            bitBuf = (bitBuf << (8 - bitCnt)) | ((1 << (8 - bitCnt)) - 1);
+            arr.push(bitBuf);
+            if (bitBuf === 0xff) arr.push(0x00);
+            bitBuf = 0;
+            bitCnt = 0;
+          }
+        };
+        const encodeDiff = (arr, diff) => {
+          if (diff === 0) {
+            pushBits(arr, 0, 4);
+            return;
+          }
+          const abs = Math.abs(diff);
+          let cat = 0;
+          let tmp = abs;
+          while (tmp > 0) {
+            cat++;
+            tmp >>= 1;
+          }
+          pushBits(arr, cat, 4);
+          pushBits(arr, diff > 0 ? diff : diff + ((1 << cat) - 1), cat);
+        };
+        const [r, g, b] = color;
+        const Y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        const Cb = Math.round(128 - 0.168736 * r - 0.331264 * g + 0.5 * b);
+        const Cr = Math.round(128 + 0.5 * r - 0.418688 * g - 0.081312 * b);
+        const comps = [Y, Cb, Cr];
+        const pred = [0, 0, 0];
+        const blocks = Math.ceil(width / 8) * Math.ceil(height / 8);
+        for (let i = 0; i < blocks; i++) {
+          for (let c = 0; c < 3; c++) {
+            const dc = (comps[c] - 128) * 8;
+            encodeDiff(dcBytes, dc - pred[c]);
+            pred[c] = dc;
+          }
+        }
+        flushBits(dcBytes);
+
+        // Scans 2-4: per-component AC (Ss=1, Se=63, Ah=0, Al=0) with EOB per block
+        const acScans = [];
+        for (let c = 1; c <= 3; c++) {
+          const sosAc = Buffer.from([1, c, 0x00, 1, 63, 0]);
+          const acBytes = [];
+          for (let i = 0; i < blocks; i++) pushBits(acBytes, 0, 1);
+          flushBits(acBytes);
+          acScans.push(seg(0xda, sosAc), Buffer.from(acBytes));
+        }
+
+        const headerAndDc = Buffer.concat([
+          Buffer.from([0xff, 0xd8]),
+          seg(0xdb, dqt),
+          seg(0xc2, sof2),
+          seg(0xc4, dhtDc),
+          seg(0xc4, dhtAc),
+          seg(0xda, sosDc),
+          Buffer.from(dcBytes),
+        ]);
+        const full = Buffer.concat([headerAndDc, ...acScans, Buffer.from([0xff, 0xd9])]);
+        return { full, truncated: headerAndDc };
+      };
+
+      const prog = makeProgressiveJpeg(32, 32, [45, 190, 90]);
+      assert.equal(
+        cropJpegBuffer(prog.truncated, { x: 0, y: 0, width: 16, height: 16 }),
+        null,
+        "Truncated progressive JPEG without EOI must return null"
+      );
+      const progCrop = cropJpegBuffer(prog.full, { x: 4, y: 4, width: 16, height: 16 });
+      assert.ok(progCrop, "Complete progressive JPEG must decode cleanly");
+      let pOff = 8;
+      let pIdat = null;
+      while (pOff + 12 <= progCrop.length) {
+        const len = progCrop.readUInt32BE(pOff);
+        if (progCrop.toString("ascii", pOff + 4, pOff + 8) === "IDAT") {
+          pIdat = progCrop.subarray(pOff + 8, pOff + 8 + len);
+        }
+        pOff += 12 + len;
+      }
+      const pRaw = zlib.inflateSync(pIdat);
+      assert.ok(
+        Math.abs(pRaw[1] - 45) <= 4 && Math.abs(pRaw[2] - 190) <= 4 && Math.abs(pRaw[3] - 90) <= 4,
+        `Unexpected progressive pixel [${pRaw[1]},${pRaw[2]},${pRaw[3]}]`
+      );
+
+      // Truncated cached PNG on disk (missing IEND) must be rejected and regenerated cleanly
+      const cachedPath = okRes.cropFilePath;
+      const validCachedBytes = fs.readFileSync(cachedPath);
+      fs.writeFileSync(cachedPath, validCachedBytes.subarray(0, validCachedBytes.length - 12));
+      const regenerated = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "good.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 64,
+        naturalHeight: 64,
+        x: 75,
+        y: 75,
+        disableExternalDecoders: true,
+      });
+      assert.equal(regenerated.cropFilePath, cachedPath);
+      assert.equal(regenerated.cropUnavailableReason, null);
+      const regenBytes = fs.readFileSync(cachedPath);
+      assert.equal(regenBytes.length, validCachedBytes.length);
+
+      // EXIF Orientation 6 (90° CW): raw 64x32 image with red on raw left half becomes oriented 32x64 with red on top half
+      const rawLandscape = makeSolidBlockJpeg(64, 32, (bx) => (bx < 4 ? [220, 30, 30] : [30, 60, 220]));
+      // Inject APP1 EXIF segment with Orientation = 6 right after SOI
+      const exifBody = Buffer.alloc(6 + 8 + 2 + 12 + 4, 0);
+      exifBody.write("Exif\0\0", 0, "ascii");
+      exifBody.write("MM", 6, "ascii");
+      exifBody.writeUInt16BE(42, 8);
+      exifBody.writeUInt32BE(8, 10);
+      exifBody.writeUInt16BE(1, 14); // 1 IFD entry
+      exifBody.writeUInt16BE(0x0112, 16); // Orientation tag
+      exifBody.writeUInt16BE(3, 18); // SHORT
+      exifBody.writeUInt32BE(1, 20); // count
+      exifBody.writeUInt16BE(6, 24); // value = 6 (90° CW)
+      const app1 = Buffer.alloc(4 + exifBody.length);
+      app1[0] = 0xff;
+      app1[1] = 0xe1;
+      app1.writeUInt16BE(exifBody.length + 2, 2);
+      exifBody.copy(app1, 4);
+      const orientedJpg = Buffer.concat([rawLandscape.subarray(0, 2), app1, rawLandscape.subarray(2)]);
+
+      assert.deepEqual(parseImageMetadata(orientedJpg, "rotated.jpg"), {
+        width: 32,
+        height: 64,
+        mimeType: "image/jpeg",
+        ext: ".jpg",
+      });
+      const topOrientedCrop = cropJpegBuffer(orientedJpg, { x: 8, y: 4, width: 16, height: 16 });
+      assert.ok(topOrientedCrop, "Expected oriented JPEG crop to succeed");
+      let oOff = 8;
+      let oIdat = null;
+      while (oOff + 12 <= topOrientedCrop.length) {
+        const len = topOrientedCrop.readUInt32BE(oOff);
+        if (topOrientedCrop.toString("ascii", oOff + 4, oOff + 8) === "IDAT") {
+          oIdat = topOrientedCrop.subarray(oOff + 8, oOff + 8 + len);
+        }
+        oOff += 12 + len;
+      }
+      const oRaw = zlib.inflateSync(oIdat);
+      // In orientation 6 (90° CW), raw top-left (red) rotates to oriented top-right, and raw left half becomes top half -> red!
+      assert.ok(oRaw[1] > 190 && oRaw[2] < 60 && oRaw[3] < 60, `Expected red at top of 90° CW JPEG, got [${oRaw[1]},${oRaw[2]},${oRaw[3]}]`);
+
+      // Legacy EXIF-rotated revision (stored with unrotated raw 1200x600 dimensions on disk for orientation-6 portrait 600x1200):
+      // resolveCommentCrop must resolve oriented 600x1200 BEFORE computing cropBounds & cache key so bottom pin crops blue 480x480!
+      const rawLegacy = makeSolidBlockJpeg(1200, 600, (bx) => (bx < 75 ? [220, 30, 30] : [30, 60, 220]));
+      const legacyOriented = Buffer.concat([rawLegacy.subarray(0, 2), app1, rawLegacy.subarray(2)]);
+      fs.writeFileSync(path.join(assetsDir, "legacy-orient6.jpg"), legacyOriented);
+      const legacyCrop = resolveCommentCrop({
+        assetsDir,
+        cropsDir,
+        assetFilename: "legacy-orient6.jpg",
+        mimeType: "image/jpeg",
+        naturalWidth: 1200, // stale pre-fix raw dimensions stored in legacy DB
+        naturalHeight: 600,
+        x: 50,
+        y: 90,
+        disableExternalDecoders: true,
+      });
+      assert.equal(legacyCrop.cropUnavailableReason, null);
+      assert.deepEqual(legacyCrop.cropBounds, { x: 60, y: 720, width: 480, height: 480 });
+      assert.ok(legacyCrop.cropFilePath && fs.existsSync(legacyCrop.cropFilePath));
+      const legBytes = fs.readFileSync(legacyCrop.cropFilePath);
+      const legMeta = parseImageMetadata(legBytes, "legacy-crop.png");
+      assert.equal(legMeta.width, 480);
+      assert.equal(legMeta.height, 480);
+      let lOff = 8;
+      let lIdat = null;
+      while (lOff + 12 <= legBytes.length) {
+        const len = legBytes.readUInt32BE(lOff);
+        if (legBytes.toString("ascii", lOff + 4, lOff + 8) === "IDAT") {
+          lIdat = legBytes.subarray(lOff + 8, lOff + 8 + len);
+        }
+        lOff += 12 + len;
+      }
+      const lRaw = zlib.inflateSync(lIdat);
+      assert.ok(
+        lRaw[1] < 60 && lRaw[2] < 90 && lRaw[3] > 190,
+        `Expected blue at bottom of legacy orientation-6 JPEG, got [${lRaw[1]},${lRaw[2]},${lRaw[3]}]`
+      );
+
+      // FFmpeg fallback with EXIF Orientation 6 (4800x2400 yuvj444p = 34.56M coeffs > 32M built-in budget):
+      // raw left half red, raw right half blue -> orientation 6 rotates 90° CW so top is red, bottom is blue!
+      // FFmpeg must pass -noautorotate so it does NOT double-rotate!
+      if (hasFfmpeg) {
+        const bigOrientRawPath = path.join(assetsDir, "big-orient6-raw.jpg");
+        const genOrient = spawnSync(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xdc1e1e:s=2400x2400",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e3cdc:s=2400x2400",
+            "-filter_complex",
+            "hstack=inputs=2",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj444p",
+            bigOrientRawPath,
+          ],
+          { stdio: "ignore" }
+        );
+        if (genOrient.status === 0 && fs.existsSync(bigOrientRawPath)) {
+          const rawBytes = fs.readFileSync(bigOrientRawPath);
+          const orientedBigBytes = Buffer.concat([rawBytes.subarray(0, 2), app1, rawBytes.subarray(2)]);
+          const bigOrientPath = path.join(assetsDir, "big-orient6.jpg");
+          fs.writeFileSync(bigOrientPath, orientedBigBytes);
+          assert.equal(
+            decodeJpegFrameDetailed(orientedBigBytes).status,
+            "unsupported",
+            "4800x2400 4:4:4 JPEG must exceed built-in budget to exercise ffmpeg fallback"
+          );
+          const readFirstPixel = (pngPath) => {
+            const bytes = fs.readFileSync(pngPath);
+            let off = 8;
+            const idatChunks = [];
+            while (off + 12 <= bytes.length) {
+              const len = bytes.readUInt32BE(off);
+              const type = bytes.toString("ascii", off + 4, off + 8);
+              if (type === "IDAT") idatChunks.push(bytes.subarray(off + 8, off + 8 + len));
+              off += 12 + len;
+            }
+            const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+            return [raw[1], raw[2], raw[3]];
+          };
+          const topRes = resolveCommentCrop({
+            assetsDir,
+            cropsDir,
+            assetFilename: "big-orient6.jpg",
+            mimeType: "image/jpeg",
+            naturalWidth: 2400,
+            naturalHeight: 4800,
+            x: 50,
+            y: 10,
+            disableExternalDecoders: false,
+          });
+          assert.ok(topRes.cropFilePath && fs.existsSync(topRes.cropFilePath));
+          const topRgb = readFirstPixel(topRes.cropFilePath);
+          assert.ok(
+            topRgb[0] > 180 && topRgb[1] < 70 && topRgb[2] < 70,
+            `Expected red at top of ffmpeg orientation-6 crop (no double-rotate), got [${topRgb}]`
+          );
+
+          const botRes = resolveCommentCrop({
+            assetsDir,
+            cropsDir,
+            assetFilename: "big-orient6.jpg",
+            mimeType: "image/jpeg",
+            naturalWidth: 2400,
+            naturalHeight: 4800,
+            x: 50,
+            y: 90,
+            disableExternalDecoders: false,
+          });
+          assert.ok(botRes.cropFilePath && fs.existsSync(botRes.cropFilePath));
+          const botRgb = readFirstPixel(botRes.cropFilePath);
+          assert.ok(
+            botRgb[0] < 70 && botRgb[1] < 90 && botRgb[2] > 180,
+            `Expected blue at bottom of ffmpeg orientation-6 crop, got [${botRgb}]`
+          );
+        }
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("formatRevisionOption includes short commit SHA when present", () => {
     const item = {
       revisions: [
@@ -662,6 +1349,70 @@ describe("Shared utilities & image metadata unit tests", () => {
       formatRevisionOption(item.revisions[1], item),
       "Latest · v2 · Fixed padding (a1b2c3d)"
     );
+  });
+
+  it("computeDisplayLayout prevents compare-mode overlap across adjacent columns ([[A, B], [C]])", () => {
+    const sections = [
+      { id: "sec_a", pageId: "p1", slug: "a", title: "A", x: 80, y: 80, width: 500, height: 360, color: null, createdAt: "", updatedAt: "" },
+      { id: "sec_b", pageId: "p1", slug: "b", title: "B", x: 80, y: 520, width: 500, height: 420, color: null, createdAt: "", updatedAt: "" },
+      { id: "sec_c", pageId: "p1", slug: "c", title: "C", x: 700, y: 80, width: 500, height: 960, color: null, createdAt: "", updatedAt: "" },
+    ];
+    const items = [
+      {
+        id: "it_a",
+        pageId: "p1",
+        sectionId: "sec_a",
+        kind: "note",
+        title: "Note A",
+        x: 128,
+        y: 168,
+        width: 360,
+        height: 220,
+        revisions: [],
+      },
+      {
+        id: "it_b",
+        pageId: "p1",
+        sectionId: "sec_b",
+        kind: "image",
+        title: "Revised B",
+        x: 128,
+        y: 608,
+        width: 400,
+        height: 260,
+        currentRevisionId: "r2",
+        revisions: [
+          { id: "r1", version: 1, naturalWidth: 800, naturalHeight: 520, label: "v1" },
+          { id: "r2", version: 2, naturalWidth: 800, naturalHeight: 520, label: "v2" },
+        ],
+      },
+      {
+        id: "it_c",
+        pageId: "p1",
+        sectionId: "sec_c",
+        kind: "note",
+        title: "Tall C",
+        x: 748,
+        y: 168,
+        width: 360,
+        height: 800,
+        revisions: [],
+      },
+    ];
+    const layout = computeDisplayLayout(items, sections, (it) =>
+      resolveItemRevisions(it, true, {}, {})
+    );
+    const geomB = layout.sections.get("sec_b");
+    const geomC = layout.sections.get("sec_c");
+    const itemC = layout.items.get("it_c");
+    assert.ok(geomB && geomC && itemC);
+    assert.ok(geomB.width > 500, `Expected B to expand in compare mode, got width=${geomB.width}`);
+    assert.ok(
+      geomC.x >= geomB.x + geomB.width + 48,
+      `Expected C (${geomC.x}) to shift right of expanded B (${geomB.x + geomB.width})`
+    );
+    // Child item inside C must shift by the exact same deltaX as C
+    assert.equal(itemC.x - 748, geomC.x - 700);
   });
 
   it("formatVideoTime and formatVideoTimestampPrefix format minutes and seconds cleanly", () => {

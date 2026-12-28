@@ -38,8 +38,29 @@ export interface Section {
   y: number;
   width: number;
   height: number;
+  columnIndex?: number | null;
+  columnOrder?: number | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SectionOverflowItem {
+  itemId: string;
+  slotKey: string | null;
+  title: string;
+  overflowLeft: number;
+  overflowTop: number;
+  overflowRight: number;
+  overflowBottom: number;
+}
+
+export interface SectionOverflowReport {
+  sectionId: string;
+  sectionTitle: string;
+  overflows: boolean;
+  items: SectionOverflowItem[];
+  currentBounds: { x: number; y: number; width: number; height: number };
+  requiredBounds: { x: number; y: number; width: number; height: number };
 }
 
 export interface ItemRevision {
@@ -48,6 +69,7 @@ export interface ItemRevision {
   version: number;
   assetFilename: string;
   assetUrl: string;
+  contentHash?: string | null;
   mimeType: string;
   byteSize: number;
   naturalWidth: number;
@@ -58,7 +80,7 @@ export interface ItemRevision {
   createdAt: string;
 }
 
-export type ItemKind = "image" | "note";
+export type ItemKind = "image" | "note" | "reference";
 
 export interface CanvasItem {
   id: string;
@@ -78,6 +100,13 @@ export interface CanvasItem {
   currentRevisionId: string | null;
   noteBody: string | null;
   noteColor: string | null;
+  refItemId?: string | null;
+  refSlotKey?: string | null;
+  refSectionId?: string | null;
+  refSectionTitle?: string | null;
+  archivedAt?: string | null;
+  archivedBy?: string | null;
+  archivedReason?: string | null;
   createdAt: string;
   updatedAt: string;
   revisions: ItemRevision[];
@@ -145,6 +174,12 @@ export interface CommentThread {
   pageId: string;
   itemId: string | null;
   revisionId: string | null;
+  pinnedRevisionId?: string | null;
+  pinnedRevisionVersion?: number | null;
+  pinnedRevisionMimeType?: string | null;
+  currentRevisionId?: string | null;
+  currentRevisionVersion?: number | null;
+  isOnCurrentRevision?: boolean | null;
   number: number;
   x: number;
   y: number;
@@ -156,9 +191,15 @@ export interface CommentThread {
   pixelHeight?: number | null;
   cropFilePath?: string | null;
   cropBounds?: CropBounds | null;
+  cropUnavailableReason?: string | null;
   itemTitle?: string | null;
+  itemSlotKey?: string | null;
+  itemPairGroup?: string | null;
+  itemSectionId?: string | null;
+  itemSectionTitle?: string | null;
   itemSourcePath?: string | null;
   itemBadge?: string | null;
+  itemArchived?: boolean;
   author: string;
   authorType: ActorType;
   body: string;
@@ -193,6 +234,7 @@ export interface PageDetail {
   children: Page[];
   sections: Section[];
   items: CanvasItem[];
+  archivedItems?: CanvasItem[];
   comments: CommentThread[];
   rounds: RevisionRound[];
   watchers: PageWatcherInfo[];

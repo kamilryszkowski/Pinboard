@@ -167,9 +167,26 @@ function renderItemCard(
   assetsDir: string
 ): string {
   if (item.kind === "note") {
-    return `<article class="note-card">
+    return `<article id="item-${escapeHtml(item.id)}" class="note-card">
       <h3>${escapeHtml(item.title)}</h3>
       <div class="note-body">${escapeHtml(item.noteBody || "")}</div>
+    </article>`;
+  }
+
+  if (item.kind === "reference") {
+    const targetHref = item.refItemId
+      ? `#item-${escapeHtml(item.refItemId)}`
+      : item.refSectionId
+        ? `#section-${escapeHtml(item.refSectionId)}`
+        : "#";
+    const targetLabel = item.refSlotKey || item.refSectionTitle || "Shared destination";
+    return `<article id="item-${escapeHtml(item.id)}" class="ref-card">
+      <div class="card-head">
+        <span class="badge info">${escapeHtml(item.badge || "SHARED REFERENCE")}</span>
+        <h3>${escapeHtml(item.title)}</h3>
+      </div>
+      ${item.caption ? `<p class="caption">${escapeHtml(item.caption)}</p>` : ""}
+      <a class="ref-link" href="${targetHref}">Jump to ${escapeHtml(targetLabel)} &rarr;</a>
     </article>`;
   }
 
@@ -191,9 +208,10 @@ function renderItemCard(
     </div>`;
   }
 
-  return `<article class="visual-card">
+  return `<article id="item-${escapeHtml(item.id)}" class="visual-card">
     <div class="card-head">
       ${item.badge ? `<span class="badge info">${escapeHtml(item.badge)}</span>` : ""}
+      ${item.archivedAt ? `<span class="badge before">ARCHIVED</span>` : ""}
       <h3>${escapeHtml(item.title)}</h3>
       ${item.sourcePath ? `<code class="src-path">${escapeHtml(item.sourcePath)}</code>` : ""}
     </div>
@@ -218,19 +236,38 @@ export function buildPageSnapshotHtml(detail: PageDetail, assetsDir: string): st
   const rootItems = detail.items.filter((it) => !it.sectionId);
   const freeComments = detail.comments.filter((c) => !c.itemId);
 
+  const referencedSectionIds = new Set(
+    detail.items
+      .filter((it) => it.kind === "reference" && it.refSectionId)
+      .map((it) => it.refSectionId as string)
+  );
+
   const sectionsHtml = detail.sections
     .map((sec) => {
       const secItems = detail.items.filter((it) => it.sectionId === sec.id);
-      if (secItems.length === 0) return "";
-      return `<section class="board-section">
+      if (secItems.length === 0 && !referencedSectionIds.has(sec.id)) return "";
+      const cardsHtml =
+        secItems.length > 0
+          ? `<div class="cards">${secItems.map((it) => renderItemCard(it, detail.comments, assetsDir)).join("")}</div>`
+          : `<div class="missing">Empty section</div>`;
+      return `<section id="section-${escapeHtml(sec.id)}" class="board-section">
         <div class="sec-head">
           <span class="sec-pill">${escapeHtml(sec.title)}</span>
           ${sec.description ? `<span class="sec-desc">${escapeHtml(sec.description)}</span>` : ""}
         </div>
-        <div class="cards">${secItems.map((it) => renderItemCard(it, detail.comments, assetsDir)).join("")}</div>
+        ${cardsHtml}
       </section>`;
     })
     .join("");
+
+  const archivedItems = detail.archivedItems || [];
+  const archivedHtml =
+    archivedItems.length > 0
+      ? `<section class="board-section">
+          <div class="sec-head"><span class="sec-pill">Archived Items (${archivedItems.length})</span></div>
+          <div class="cards">${archivedItems.map((it) => renderItemCard(it, detail.comments, assetsDir)).join("")}</div>
+        </section>`
+      : "";
 
   const rootHtml =
     rootItems.length > 0
@@ -308,6 +345,9 @@ export function buildPageSnapshotHtml(detail: PageDetail, assetsDir: string): st
   .note-card { background: var(--note-bg); border: 1px solid var(--note-border); border-radius: 12px; padding: 14px 16px; }
   .note-card h3 { margin: 0 0 6px; font-size: 14px; }
   .note-body { font-size: 13px; white-space: pre-wrap; }
+  .ref-card { background: var(--surface); border: 1.5px dashed var(--accent); border-radius: 12px; padding: 14px 16px; }
+  .ref-link { display: inline-block; margin-top: 6px; color: var(--accent); font-size: 13px; font-weight: 600; text-decoration: none; }
+  .ref-link:hover { text-decoration: underline; }
   .threads { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
   .thread { background: var(--subtle); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
   .thread.resolved { opacity: 0.78; }
@@ -335,6 +375,7 @@ export function buildPageSnapshotHtml(detail: PageDetail, assetsDir: string): st
     </header>
     ${rootHtml}
     ${sectionsHtml}
+    ${archivedHtml}
     ${freeHtml}
     <footer class="footer">Exported from Pinboard (local offline snapshot)</footer>
   </div>

@@ -223,21 +223,25 @@ export function computeDisplayLayout(
     layoutBucket(rootItems, 0, 0);
   }
 
-  // 2. Sections in top-to-bottom, left-to-right order
-  const sortedSections = [...sections].sort((a, b) => a.y - b.y || a.x - b.x);
-  const placedSections: Array<{
+  // 2. Phase 1: Vertical placement & per-section content sizing (top-to-bottom)
+  //    Compute every section's final displayY, displayW, and displayH first so
+  //    compare-mode width expansions in lower sections (e.g., [[A, B], [C]] where C is tall
+  //    and B expands) are fully known before positioning columns to their right.
+  const topDownSections = [...sections].sort((a, b) => a.y - b.y || a.x - b.x);
+  const vPlaced: Array<{
+    sec: Section;
+    secItems: CanvasItem[];
     storedX: number;
     storedY: number;
     storedRight: number;
     storedBottom: number;
-    displayX: number;
     displayY: number;
-    displayRight: number;
+    displayW: number;
+    displayH: number;
     displayBottom: number;
   }> = [];
 
-  for (const sec of sortedSections) {
-    let secDisplayX = sec.x;
+  for (const sec of topDownSections) {
     let secDisplayY = sec.y;
 
     for (const rootIt of rootItems) {
@@ -252,7 +256,7 @@ export function computeDisplayLayout(
 
     let pulledY: number | null = null;
     let minFloorY = -Infinity;
-    for (const p of placedSections) {
+    for (const p of vPlaced) {
       const horizOverlap = sec.x < p.storedRight - 10 && sec.x + sec.width > p.storedX + 10;
       if (horizOverlap && sec.y >= p.storedY) {
         const origGap = sec.y - p.storedBottom;
@@ -269,37 +273,78 @@ export function computeDisplayLayout(
       secDisplayY = minFloorY;
     }
 
-    for (const p of placedSections) {
-      const vertOverlap =
-        secDisplayY < p.displayBottom - 10 && secDisplayY + sec.height > p.displayY + 10;
-      if (vertOverlap && sec.x >= p.storedRight - 20) {
-        const origGapX = Math.max(MIN_SECTION_GAP, sec.x - p.storedRight);
-        secDisplayX = Math.max(secDisplayX, p.displayRight + origGapX);
-      }
-    }
-
-    const secShiftX = secDisplayX - sec.x;
     const secShiftY = secDisplayY - sec.y;
     const secItems = items.filter((it) => it.sectionId === sec.id);
 
     let displayW = sec.width;
     let displayH = sec.height;
     if (secItems.length > 0) {
-      const { maxRight, maxBottom } = layoutBucket(secItems, secShiftX, secShiftY);
-      displayW = Math.max(sec.width, maxRight - secDisplayX + SECTION_PAD_X);
-      displayH = Math.max(240, maxBottom - secDisplayY + SECTION_PAD_BOTTOM);
+      const { maxRight, maxBottom } = layoutBucket(secItems, 0, secShiftY);
+      const needsWidthExpand = maxRight > sec.x + sec.width;
+      const needsHeightExpand = maxBottom > secDisplayY + sec.height;
+      displayW = needsWidthExpand
+        ? Math.max(sec.width, maxRight - sec.x + SECTION_PAD_X)
+        : sec.width;
+      displayH = needsHeightExpand
+        ? Math.max(sec.height, maxBottom - secDisplayY + SECTION_PAD_BOTTOM)
+        : sec.height;
     }
 
-    sectionGeom.set(sec.id, { x: secDisplayX, y: secDisplayY, width: displayW, height: displayH });
-    placedSections.push({
+    vPlaced.push({
+      sec,
+      secItems,
       storedX: sec.x,
       storedY: sec.y,
       storedRight: sec.x + sec.width,
       storedBottom: sec.y + sec.height,
-      displayX: secDisplayX,
       displayY: secDisplayY,
-      displayRight: secDisplayX + displayW,
+      displayW,
+      displayH,
       displayBottom: secDisplayY + displayH,
+    });
+  }
+
+  // 3. Phase 2: Horizontal column-shift resolution (left-to-right)
+  //    Shift right-hand sections (and their child items) clear of ANY left-hand section
+  //    whose expanded width overlaps their final vertical span.
+  const leftRightSections = [...vPlaced].sort((a, b) => a.storedX - b.storedX || a.displayY - b.displayY);
+  const hPlaced: Array<{
+    storedRight: number;
+    displayY: number;
+    displayBottom: number;
+    displayRight: number;
+  }> = [];
+
+  for (const entry of leftRightSections) {
+    let secDisplayX = entry.storedX;
+    for (const p of hPlaced) {
+      const vertOverlap =
+        entry.displayY < p.displayBottom - 10 && entry.displayBottom > p.displayY + 10;
+      if (vertOverlap && entry.storedX >= p.storedRight - 20) {
+        const origGapX = Math.max(MIN_SECTION_GAP, entry.storedX - p.storedRight);
+        secDisplayX = Math.max(secDisplayX, p.displayRight + origGapX);
+      }
+    }
+
+    const deltaX = secDisplayX - entry.storedX;
+    if (deltaX !== 0) {
+      for (const it of entry.secItems) {
+        const ig = itemGeom.get(it.id);
+        if (ig) ig.x += deltaX;
+      }
+    }
+
+    sectionGeom.set(entry.sec.id, {
+      x: secDisplayX,
+      y: entry.displayY,
+      width: entry.displayW,
+      height: entry.displayH,
+    });
+    hPlaced.push({
+      storedRight: entry.storedRight,
+      displayY: entry.displayY,
+      displayBottom: entry.displayBottom,
+      displayRight: secDisplayX + entry.displayW,
     });
   }
 

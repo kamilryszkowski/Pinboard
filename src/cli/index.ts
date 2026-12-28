@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ServerBatchRequest, ServerBatchTarget } from "../server/batch.js";
 import { getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js";
 import { parseImageMetadata } from "../server/image-meta.js";
 import type {
@@ -16,10 +18,11 @@ import type {
   Project,
   RevisionRound,
   Section,
+  SectionOverflowReport,
   ServerEvent,
   WorkspaceTree,
 } from "../shared/types.js";
-import { buildPagePath, slugify } from "../shared/utils.js";
+import { buildPagePath, computeDisplaySize, slugify } from "../shared/utils.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
 import { getActor, getBool, getStr, getStrList, type ParsedArgs, parseArgs } from "./args.js";
 import { apiRequest, checkHealth, ensureServerRunning, isMatchingInstance, stopServer } from "./client.js";
@@ -34,9 +37,150 @@ import {
 } from "./git-context.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MAX_UPLOAD_BODY_BYTES = 80 * 1024 * 1024; // Must match MAX_BODY_BYTES in src/server/http.ts
 
-function validateImageFilesUpFront(filePaths: string[]): void {
+function estimateEncodedUploadBytes(rawByteSize: number, envelopeBytes = 2048): number {
+  return Math.ceil(rawByteSize / 3) * 4 + envelopeBytes;
+}
+
+function buildUploadPayload(
+  abs: string,
+  dataBase64: string,
+  opts: {
+    title?: string;
+    caption?: string | null;
+    sourcePath?: string | null;
+    badge?: string | null;
+    pairGroup?: string | null;
+    slotKey?: string;
+    replaceItemId?: string;
+    sectionTitle?: string | null;
+    layout?: string;
+    revisionLabel?: string;
+    commitSha?: string | null;
+    seedIfEmpty?: boolean;
+    fitSection?: boolean;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    actor: string;
+    actorType: ActorType;
+  }
+) {
+  return {
+    dataBase64,
+    filename: path.basename(abs),
+    title: opts.title ?? (opts.slotKey || opts.replaceItemId ? undefined : path.basename(abs, path.extname(abs))),
+    ...(opts.caption !== undefined ? { caption: opts.caption } : {}),
+    ...(opts.sourcePath !== undefined ? { sourcePath: opts.sourcePath } : {}),
+    ...(opts.badge !== undefined ? { badge: opts.badge } : {}),
+    ...(opts.pairGroup !== undefined ? { pairGroup: opts.pairGroup } : {}),
+    slotKey: opts.slotKey ?? null,
+    replaceItemId: opts.replaceItemId ?? null,
+    ...(opts.sectionTitle !== undefined ? { sectionTitle: opts.sectionTitle } : {}),
+    layout: opts.layout || "column",
+    revisionLabel: opts.revisionLabel ?? null,
+    commitSha: opts.commitSha ?? null,
+    seedIfEmpty: opts.seedIfEmpty ?? false,
+    fitSection: opts.fitSection,
+    x: opts.x,
+    y: opts.y,
+    width: opts.width,
+    height: opts.height,
+    actor: opts.actor,
+    actorType: opts.actorType,
+  };
+}
+
+function validateImageFilesUpFront(
+  filePaths: string[],
+  flags?: ParsedArgs["flags"],
+  opts?: { beforeFile?: string }
+): void {
   const errors: string[] = [];
+  const { actor, actorType } = flags ? getActor(flags) : { actor: "AI", actorType: "ai" as ActorType };
+  const beforeFile = opts?.beforeFile;
+  const multi = !beforeFile && filePaths.length > 1;
+  const layout = flags ? getStr(flags, "layout") || (beforeFile ? "compare" : "column") : "column";
+  const resolvedCommit = flags
+    ? getStr(flags, "commit") || detectRepoContext().commitSha || "0".repeat(40)
+    : null;
+
+  if (beforeFile && flags) {
+    const afterFile = filePaths[0];
+    const beforeAbs = path.resolve(beforeFile);
+    const afterAbs = path.resolve(afterFile);
+    const baseTitle = getStr(flags, "title") || path.basename(afterAbs, path.extname(afterAbs));
+    const slotKey = getStr(flags, "slot")?.trim();
+    const shared = {
+      title: baseTitle,
+      caption: getStr(flags, "caption"),
+      sourcePath: getStr(flags, "source-path"),
+      badge: getStr(flags, "badge"),
+      pairGroup: getStr(flags, "group"),
+      slotKey,
+      sectionTitle: getStr(flags, "section"),
+      layout,
+      actor,
+      actorType,
+    };
+
+    const validateOne = (
+      abs: string,
+      makePayload: (meta: { width: number; height: number } | null) => Record<string, unknown>
+    ) => {
+      if (!fs.existsSync(abs)) {
+        errors.push(`File not found: ${abs}`);
+        return;
+      }
+      try {
+        const stat = fs.statSync(abs);
+        if (Math.ceil(stat.size / 3) * 4 >= MAX_UPLOAD_BODY_BYTES) {
+          errors.push(
+            `File "${path.basename(abs)}" encoded upload payload (~${((Math.ceil(stat.size / 3) * 4) / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+          );
+          return;
+        }
+        const buf = fs.readFileSync(abs);
+        const meta = parseImageMetadata(buf, path.basename(abs));
+        const envelopeBytes = Buffer.byteLength(JSON.stringify(makePayload(meta)));
+        const encodedBytes = estimateEncodedUploadBytes(stat.size, envelopeBytes);
+        if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+          errors.push(
+            `File "${path.basename(abs)}" encoded upload payload (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+          );
+        }
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
+      }
+    };
+
+    validateOne(beforeAbs, () =>
+      buildUploadPayload(beforeAbs, "", {
+        ...shared,
+        revisionLabel: getStr(flags, "before-label") || "Before",
+        commitSha: getStr(flags, "before-commit") || null,
+        seedIfEmpty: Boolean(slotKey),
+      })
+    );
+    validateOne(afterAbs, (meta) => {
+      const display = meta ? computeDisplaySize(meta.width, meta.height) : undefined;
+      return buildUploadPayload(afterAbs, "", {
+        ...shared,
+        replaceItemId: "item_000000000000",
+        revisionLabel: getStr(flags, "revision-label") || "After",
+        commitSha: resolvedCommit,
+        ...(display ? { width: display.width, height: display.height } : {}),
+      });
+    });
+
+    if (errors.length > 0) {
+      throw new Error(`Upload aborted before modifying Pinboard:\n- ${errors.join("\n- ")}`);
+    }
+    return;
+  }
+
   for (const fp of filePaths) {
     const abs = path.resolve(fp);
     if (!fs.existsSync(abs)) {
@@ -44,6 +188,35 @@ function validateImageFilesUpFront(filePaths: string[]): void {
       continue;
     }
     try {
+      const stat = fs.statSync(abs);
+      const envelopeBytes = flags
+        ? Buffer.byteLength(
+            JSON.stringify(
+              buildUploadPayload(abs, "", {
+                title: !multi ? getStr(flags, "title") : undefined,
+                caption: getStr(flags, "caption"),
+                sourcePath: getStr(flags, "source-path"),
+                badge: getStr(flags, "badge"),
+                pairGroup: getStr(flags, "group"),
+                slotKey: !multi ? getStr(flags, "slot") : undefined,
+                replaceItemId: !multi ? getStr(flags, "replace") : undefined,
+                sectionTitle: getStr(flags, "section"),
+                layout,
+                revisionLabel: getStr(flags, "revision-label"),
+                commitSha: resolvedCommit,
+                actor,
+                actorType,
+              })
+            )
+          )
+        : 2048;
+      const encodedBytes = estimateEncodedUploadBytes(stat.size, envelopeBytes);
+      if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+        errors.push(
+          `File "${path.basename(abs)}" encoded upload payload (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+        );
+        continue;
+      }
       const buf = fs.readFileSync(abs);
       parseImageMetadata(buf, path.basename(abs));
     } catch (err) {
@@ -66,6 +239,265 @@ function buildPageUrl(config: PinboardConfig, project: Project, page: Page, quer
   return url.toString();
 }
 
+interface CanonicalPageTarget {
+  cleaned: string;
+  parentPath: string | null;
+  leafSlug: string;
+  canonicalPath: string;
+}
+
+function normalizeParentPathSegments(rawParent: string): string {
+  const parts = rawParent
+    .trim()
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 1 && parts[0].startsWith("page_")) {
+    return parts[0];
+  }
+  return parts.map((s) => slugify(s)).join("/");
+}
+
+function parseCanonicalPageTarget(pageInput: string, parentInput?: string | null): CanonicalPageTarget {
+  const cleaned = pageInput.trim().replace(/^\/+|\/+$/g, "");
+  const cleanedParent = parentInput ? normalizeParentPathSegments(parentInput) : "";
+  if (cleanedParent) {
+    const leafSlug = slugify(cleaned.replace(/\//g, "-"));
+    return {
+      cleaned,
+      parentPath: cleanedParent,
+      leafSlug,
+      canonicalPath: `${cleanedParent}/${leafSlug}`,
+    };
+  }
+  if (cleaned.includes("/")) {
+    const parts = cleaned.split("/").map((s) => s.trim()).filter(Boolean);
+    const parentPath = normalizeParentPathSegments(parts.slice(0, -1).join("/"));
+    const leafSlug = slugify(parts[parts.length - 1]);
+    return {
+      cleaned,
+      parentPath,
+      leafSlug,
+      canonicalPath: `${parentPath}/${leafSlug}`,
+    };
+  }
+  const leafSlug = slugify(cleaned);
+  return {
+    cleaned,
+    parentPath: null,
+    leafSlug,
+    canonicalPath: leafSlug,
+  };
+}
+
+function findMatchingPageInProject(
+  pages: Page[],
+  target: CanonicalPageTarget,
+  opts?: { strictPath?: boolean }
+): Page | undefined {
+  if (target.parentPath) {
+    const parentCleaned = target.parentPath;
+    const parentSlugPath = parentCleaned
+      .split("/")
+      .map((s) => slugify(s))
+      .join("/");
+    const parentPage =
+      pages.find((p) => p.id === parentCleaned) ||
+      pages.find((p) => p.path === parentSlugPath);
+    if (!parentPage) return undefined;
+    return pages.find((p) => p.parentId === parentPage.id && p.slug === target.leafSlug);
+  }
+  const exact =
+    pages.find((p) => p.id === target.cleaned) ||
+    pages.find((p) => p.path === target.canonicalPath) ||
+    pages.find((p) => p.parentId === null && p.slug === target.leafSlug);
+  if (exact || opts?.strictPath) return exact;
+  const fallbackMatches = pages.filter((p) => p.slug === target.cleaned || p.slug === target.leafSlug);
+  if (fallbackMatches.length > 1) {
+    throw new Error(
+      `Ambiguous --page "${target.cleaned}": matches multiple nested pages (${fallbackMatches.map((p) => p.path).join(", ")}). Pass the full path or --parent.`
+    );
+  }
+  return fallbackMatches[0];
+}
+
+async function validateUrlPageIdConflicts(
+  config: PinboardConfig,
+  detail: PageDetail,
+  flags: ParsedArgs["flags"]
+): Promise<void> {
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
+
+  if (!flagProject && !flagPage && !flagParent && !flagRepoPath) return;
+
+  const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+
+  if (flagProject || flagRepoPath) {
+    if (flagProject) {
+      const explicitSlug = slugify(flagProject);
+      const matched =
+        ws.projects.find((p) => p.id === flagProject) ||
+        ws.projects.find((p) => p.slug === flagProject) ||
+        ws.projects.find((p) => p.slug === explicitSlug);
+      if (
+        (matched && matched.id !== detail.project.id) ||
+        (!matched && flagProject !== detail.project.id && flagProject !== detail.project.slug && explicitSlug !== detail.project.slug)
+      ) {
+        throw new Error(
+          `Conflicting targets: --project "${flagProject}" does not match --url project "${detail.project.slug}" (${detail.project.id})`
+        );
+      }
+    }
+    if (flagRepoPath) {
+      const resolvedRepo = path.resolve(flagRepoPath);
+      if (detail.project.repoPath && path.resolve(detail.project.repoPath) !== resolvedRepo) {
+        throw new Error(
+          `Conflicting targets: --repo-path "${resolvedRepo}" does not match --url project repo "${detail.project.repoPath}"`
+        );
+      }
+      const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo);
+      if (byRepo && byRepo.id !== detail.project.id) {
+        throw new Error(
+          `Conflicting targets: --repo-path "${resolvedRepo}" belongs to project "${byRepo.slug}" (${byRepo.id}), not --url project "${detail.project.slug}" (${detail.project.id})`
+        );
+      }
+    }
+  }
+
+  if (flagPage || flagParent) {
+    const target = parseCanonicalPageTarget(flagPage || "", flagParent);
+    const projInTree = ws.projects.find((p) => p.id === detail.project.id);
+    if (projInTree) {
+      const resolvedByFlag = findMatchingPageInProject(projInTree.pages, target, { strictPath: true });
+      if (resolvedByFlag && resolvedByFlag.id !== detail.page.id) {
+        throw new Error(
+          `Conflicting targets: --page "${flagParent ? `${flagParent}/${flagPage || ""}` : flagPage}" (${resolvedByFlag.id}) does not match --url page "${detail.page.path}" (${detail.page.id})`
+        );
+      }
+    }
+    const canonicalSlugPath = target.parentPath
+      ? `${target.parentPath.split("/").map((s) => slugify(s)).join("/")}/${target.leafSlug}`
+      : target.canonicalPath;
+    const pageMatches =
+      (target.parentPath === null && target.cleaned === detail.page.id) ||
+      target.canonicalPath === detail.page.path ||
+      canonicalSlugPath === detail.page.path ||
+      (target.parentPath === null && detail.page.parentId === null && target.leafSlug === detail.page.slug);
+    if (!pageMatches) {
+      throw new Error(
+        `Conflicting targets: --page "${flagParent ? `${flagParent}/${flagPage || ""}` : flagPage}" does not match --url page "${detail.page.path}" (${detail.page.id})`
+      );
+    }
+  }
+}
+
+function validateUrlPageConflict(
+  projectPages: Page[],
+  flagPage: string | undefined,
+  flagParent: string | undefined,
+  urlPage: string | undefined
+): void {
+  if (!urlPage || (!flagPage && !flagParent)) return;
+  const urlTarget = parseCanonicalPageTarget(urlPage);
+  const flagTarget = parseCanonicalPageTarget(flagPage || urlPage, flagParent);
+  if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+    throw new Error(
+      `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+    );
+  }
+  const byUrl = findMatchingPageInProject(projectPages, urlTarget, { strictPath: true });
+  const byFlag = findMatchingPageInProject(projectPages, flagTarget, { strictPath: true });
+  if (byUrl && byFlag && byUrl.id !== byFlag.id) {
+    throw new Error(
+      `Conflicting targets: --page "${flagPage}" (${byFlag.id}) does not match --url page "${urlPage}" (${byUrl.id})`
+    );
+  }
+  if (Boolean(byUrl) !== Boolean(byFlag)) {
+    throw new Error(
+      `Conflicting targets: --page "${flagPage || ""}" does not resolve to the same page as --url page "${urlPage}"`
+    );
+  }
+}
+
+function validateUrlProjectConflict(
+  ws: WorkspaceTree,
+  flagProject: string | undefined,
+  urlProject: string | undefined
+): void {
+  if (!flagProject || !urlProject) return;
+  const fTrim = flagProject.trim();
+  const uTrim = urlProject.trim();
+  const fSlug = slugify(fTrim);
+  const uSlug = slugify(uTrim);
+  const byFlag =
+    ws.projects.find((p) => p.id === fTrim) ||
+    ws.projects.find((p) => p.slug === fTrim) ||
+    ws.projects.find((p) => p.slug === fSlug);
+  const byUrl =
+    ws.projects.find((p) => p.id === uTrim) ||
+    ws.projects.find((p) => p.slug === uTrim) ||
+    ws.projects.find((p) => p.slug === uSlug);
+  if (byFlag && byUrl) {
+    if (byFlag.id !== byUrl.id) {
+      throw new Error(
+        `Conflicting targets: --project "${fTrim}" (${byFlag.id}) does not match --url project "${uTrim}" (${byUrl.id})`
+      );
+    }
+    return;
+  }
+  if (byFlag && !byUrl) {
+    if (byFlag.id !== uTrim && byFlag.slug !== uSlug) {
+      throw new Error(`Conflicting targets: --project "${fTrim}" does not match --url project "${uTrim}"`);
+    }
+    return;
+  }
+  if (!byFlag && byUrl) {
+    if (byUrl.id !== fTrim && byUrl.slug !== fSlug) {
+      throw new Error(`Conflicting targets: --project "${fTrim}" does not match --url project "${uTrim}"`);
+    }
+    return;
+  }
+  if (fSlug !== uSlug) {
+    throw new Error(`Conflicting targets: --project "${fTrim}" does not match --url project "${uTrim}"`);
+  }
+}
+
+function validateProjectRepoConflict(
+  ws: WorkspaceTree,
+  explicitProject: string | undefined,
+  flagRepoPath: string | undefined
+): void {
+  if (!explicitProject || !flagRepoPath) return;
+  const explicitTrimmed = explicitProject.trim();
+  const resolvedRepo = path.resolve(flagRepoPath.trim());
+  const explicitSlug = slugify(explicitTrimmed);
+  const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo);
+  const byProject =
+    ws.projects.find((p) => p.id === explicitTrimmed) ||
+    ws.projects.find((p) => p.slug === explicitTrimmed) ||
+    ws.projects.find((p) => p.slug === explicitSlug);
+
+  if (byProject && byRepo && byProject.id !== byRepo.id) {
+    throw new Error(
+      `Conflicting targets: --project "${explicitTrimmed}" (${byProject.id}) does not match --repo-path "${resolvedRepo}" (project "${byRepo.slug}", ${byRepo.id})`
+    );
+  }
+  if (byProject?.repoPath && path.resolve(byProject.repoPath) !== resolvedRepo) {
+    throw new Error(
+      `Conflicting targets: --project "${explicitTrimmed}" belongs to repo "${byProject.repoPath}", not --repo-path "${resolvedRepo}"`
+    );
+  }
+  if (byRepo && byRepo.id !== explicitTrimmed && byRepo.slug !== explicitSlug) {
+    throw new Error(
+      `Conflicting targets: --repo-path "${resolvedRepo}" belongs to project "${byRepo.slug}", not --project "${explicitTrimmed}"`
+    );
+  }
+}
+
 async function ensureProjectAndPage(
   config: PinboardConfig,
   flags: ParsedArgs["flags"],
@@ -78,6 +510,7 @@ async function ensureProjectAndPage(
 
   if (urlParsed.pageId) {
     const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    await validateUrlPageIdConflicts(config, detail, flags);
     const matchesCurrent =
       Boolean(detail.project.repoPath) &&
       path.resolve(detail.project.repoPath!) === path.resolve(ctx.repoPath);
@@ -89,21 +522,39 @@ async function ensureProjectAndPage(
     };
   }
 
-  const flagProject = getStr(flags, "project");
-  const flagPage = getStr(flags, "page");
-  if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
-    throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
-  }
-  if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
-    throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const urlTarget = parseCanonicalPageTarget(urlParsed.page);
+    const flagTarget = parseCanonicalPageTarget(flagPage || urlParsed.page, flagParent);
+    if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+      throw new Error(
+        `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+      );
+    }
   }
 
   const explicitProject = flagProject || urlParsed.project;
+  if ((flagProject && urlParsed.project) || (explicitProject && flagRepoPath) || (urlParsed.page && (flagPage || flagParent))) {
+    const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+    validateUrlProjectConflict(ws, flagProject, urlParsed.project);
+    validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
+    if (urlParsed.page && (flagPage || flagParent)) {
+      const proj = findMatchingProjectInTree(ws, ctx, explicitProject);
+      if (proj) {
+        validateUrlPageConflict(proj.pages, flagPage, flagParent, urlParsed.page);
+      }
+    }
+  }
+
   const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
   // IMPORTANT: When the caller passes an explicit --url or --project (without --repo-path),
   // NEVER attach the current working directory's repoPath — otherwise a same-basename local repo
   // (e.g. client-b/dashboard) would hijack writes targeting client-a/dashboard's explicit URL!
-  const repoPath = getStr(flags, "repo-path") || (!explicitProject ? ctx.repoPath : undefined);
+  const rawRepoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
+  const repoPath = rawRepoPath ? path.resolve(rawRepoPath) : undefined;
   const { actor, actorType } = getActor(flags);
 
   const { project } = await apiRequest<{ project: Project }>(config, "/api/projects", {
@@ -140,13 +591,11 @@ async function ensureProjectAndPage(
     return { project, autoCommitSha: null, commitBinding: () => {} };
   }
 
-  const parentPath = getStr(flags, "parent");
+  const target = parseCanonicalPageTarget(pageInput, getStr(flags, "parent"));
   const pageTitle =
     getStr(flags, "page-title") ||
     pageTitleFallback ||
-    pageInput
-      .split("/")
-      .pop()!
+    target.leafSlug
       .replace(/[-_]+/g, " ")
       .replace(/\b\w/g, (c) => c.toUpperCase());
 
@@ -157,8 +606,8 @@ async function ensureProjectAndPage(
       method: "POST",
       body: JSON.stringify({
         title: pageTitle,
-        slug: pageInput,
-        parentPath: parentPath || null,
+        slug: target.parentPath ? target.leafSlug : target.cleaned,
+        parentPath: target.parentPath,
         description: getStr(flags, "page-description") || null,
         actor,
         actorType,
@@ -181,13 +630,15 @@ async function ensureProjectAndPage(
   return { project, page, autoCommitSha: matchesCurrentRepo ? ctx.commitSha : null, commitBinding };
 }
 
+class TargetNotFoundError extends Error {}
+
 /**
  * Read-only lookup for projects/pages — NEVER creates phantom empty projects or pages on typos!
  */
 async function resolveExistingProjectAndPage(
   config: PinboardConfig,
   flags: ParsedArgs["flags"],
-  opts?: { requirePage?: boolean }
+  opts?: { requirePage?: boolean; strictPath?: boolean }
 ): Promise<{ project: Project; page?: Page }> {
   const ctx = detectRepoContext();
   const binding = readWorktreeBinding(ctx);
@@ -196,27 +647,58 @@ async function resolveExistingProjectAndPage(
 
   if (urlParsed.pageId) {
     const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    await validateUrlPageIdConflicts(config, detail, flags);
     return { project: detail.project, page: detail.page };
   }
 
-  const flagProject = getStr(flags, "project");
-  const flagPage = getStr(flags, "page");
-  if (flagProject && urlParsed.project && slugify(flagProject) !== slugify(urlParsed.project)) {
-    throw new Error(`Conflicting targets: --project "${flagProject}" does not match --url project "${urlParsed.project}"`);
-  }
-  if (flagPage && urlParsed.page && flagPage.replace(/^\/+|\/+$/g, "") !== urlParsed.page.replace(/^\/+|\/+$/g, "")) {
-    throw new Error(`Conflicting targets: --page "${flagPage}" does not match --url page "${urlParsed.page}"`);
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const urlTarget = parseCanonicalPageTarget(urlParsed.page);
+    const flagTarget = parseCanonicalPageTarget(flagPage || urlParsed.page, flagParent);
+    if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+      throw new Error(
+        `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+      );
+    }
   }
 
   const explicitProject = flagProject || urlParsed.project;
   const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+  validateUrlProjectConflict(ws, flagProject, urlParsed.project);
+  validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
 
-  const project = findMatchingProjectInTree(ws, ctx, explicitProject);
+  const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
+  const effectiveRepoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
+  let project: (Project & { pages: Page[] }) | null = null;
+  if (effectiveRepoPath) {
+    const resolvedRepo = path.resolve(effectiveRepoPath);
+    project =
+      ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === resolvedRepo) || null;
+    if (!project) {
+      const baseSlug = slugify(projectInput || ctx.name);
+      const bySlug =
+        (projectInput ? ws.projects.find((p) => p.id === projectInput) : undefined) ||
+        (projectInput ? ws.projects.find((p) => p.slug === projectInput) : undefined) ||
+        ws.projects.find((p) => p.slug === baseSlug) ||
+        null;
+      if (bySlug && (!bySlug.repoPath || path.resolve(bySlug.repoPath) === resolvedRepo)) {
+        project = bySlug;
+      } else if (bySlug?.repoPath && path.resolve(bySlug.repoPath) !== resolvedRepo) {
+        const suffix = crypto.createHash("sha256").update(resolvedRepo).digest("hex").slice(0, 6);
+        project = ws.projects.find((p) => p.slug === `${baseSlug}-${suffix}`) || null;
+      }
+    }
+  } else {
+    project = findMatchingProjectInTree(ws, ctx, projectInput);
+  }
   if (!project) {
-    throw new Error(
+    throw new TargetNotFoundError(
       explicitProject
         ? `Project not found: ${explicitProject}`
-        : `No Pinboard project found for repository "${ctx.name}" (${ctx.repoPath}). Pass --project <slug>, --url <url>, or --all.`
+        : `No Pinboard project found for repository "${ctx.name}" (${flagRepoPath || ctx.repoPath}). Pass --project <slug>, --url <url>, or --all.`
     );
   }
 
@@ -239,16 +721,13 @@ async function resolveExistingProjectAndPage(
     return { project };
   }
 
-  const cleaned = pageInput.replace(/^\/+|\/+$/g, "");
-  const normalizedSlug = slugify(cleaned.replace(/\//g, "-"));
-  const page =
-    project.pages.find((p) => p.id === cleaned) ||
-    project.pages.find((p) => p.path === cleaned) ||
-    project.pages.find((p) => p.slug === cleaned) ||
-    project.pages.find((p) => p.slug === normalizedSlug);
-
+  const target = parseCanonicalPageTarget(pageInput, flagParent);
+  validateUrlPageConflict(project.pages, flagPage, flagParent, urlParsed.page);
+  const page = findMatchingPageInProject(project.pages, target, {
+    strictPath: Boolean(opts?.strictPath || rawUrl),
+  });
   if (!page) {
-    throw new Error(`Page not found: ${project.slug}/${pageInput}`);
+    throw new TargetNotFoundError(`Page not found: ${project.slug}/${target.canonicalPath}`);
   }
 
   return { project, page };
@@ -339,8 +818,17 @@ function formatCommentLines(
           ? ` (${c.pixelX},${c.pixelY} ${c.pixelWidth}x${c.pixelHeight}px)`
           : ` (${c.pixelX}x${c.pixelY}px)`
         : "";
+    const metaParts: string[] = [];
+    if (c.itemSectionTitle) metaParts.push(`section: ${c.itemSectionTitle}`);
+    if (c.itemSlotKey) metaParts.push(`slot: ${c.itemSlotKey}`);
+    if (c.itemPairGroup) metaParts.push(`group: ${c.itemPairGroup}`);
+    if (c.pinnedRevisionVersion && c.currentRevisionVersion && c.isOnCurrentRevision === false) {
+      metaParts.push(`pinned v${c.pinnedRevisionVersion}, current v${c.currentRevisionVersion}`);
+    }
+    const metaDesc = metaParts.length > 0 ? ` [${metaParts.join(" · ")}]` : "";
+    const archivedTag = c.itemArchived ? " [ARCHIVED]" : "";
     const loc = c.itemTitle
-      ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""} @ ${c.x}%, ${c.y}%${
+      ? `${c.itemTitle}${c.itemBadge ? ` [${c.itemBadge}]` : ""}${archivedTag}${metaDesc} @ ${c.x}%, ${c.y}%${
           hasBox ? ` [area ${c.width}%x${c.height}%]` : ""
         }${pixelDesc}`
       : `Canvas @ (${c.x}, ${c.y})`;
@@ -353,6 +841,10 @@ function formatCommentLines(
       const b = c.cropBounds;
       const bDesc = b ? ` (${b.x},${b.y} ${b.width}x${b.height}px)` : "";
       lines.push(`  [crop] ${c.cropFilePath}${bDesc}`);
+    } else if (c.cropUnavailableReason) {
+      const b = c.cropBounds;
+      const bDesc = b ? ` (bounds ${b.x},${b.y} ${b.width}x${b.height}px)` : "";
+      lines.push(`  [crop unavailable] ${c.cropUnavailableReason}${bDesc}`);
     }
     for (const att of c.attachments || []) {
       lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
@@ -413,10 +905,12 @@ Uploading Visuals & Notes (auto-starts server):
     --author <name>           Actor name (default: "AI" or $PINBOARD_ACTOR)
     --json                    Structured JSON output
 
-  pinboard batch --manifest <file.json | -> [--project <p>] [--page <pg>] [--json]
-    Upload a full organized review board (notes, sections, pairs, visuals) in one command.
+  pinboard batch [preview] --manifest <file.json | -> [--dry-run] [--fit-sections] [--archive-slot <slot>] [--archive-omitted] [--project <p>] [--page <pg>] [--json]
+    Upload or preview a full organized review board (notes, columns, sections, pairs, shared references, archives) in one command.
 
   pinboard note add --page <path> --title <t> --body <text> [--project <p>] [--section <s>] [--slot <k>] [--color <#hex>]
+  pinboard item archive (<itemId> | --slot <k> --page <path>) [--reason <text>] [--json]
+  pinboard item unarchive (<itemId> | --slot <k> --page <path>) [--json]
 
 Comments & Feedback Loop:
   pinboard comments list [--page <slug> | --url <url>] [--round <roundId>] [--project <p>] [--all] [--status open|resolved|all] [--json]
@@ -441,6 +935,41 @@ History, Export & Skills:
 `);
 }
 
+interface BatchSectionInput {
+  title: string;
+  description?: string;
+  color?: string;
+  column?: number;
+  columnOrder?: number;
+}
+
+interface BatchItemInput {
+  file?: string;
+  beforeFile?: string;
+  afterFile?: string;
+  refSlotKey?: string;
+  refSection?: string;
+  title: string;
+  caption?: string;
+  sourcePath?: string;
+  section?: string;
+  badge?: string;
+  group?: string;
+  slotKey?: string;
+  revisionLabel?: string;
+  commitSha?: string;
+  beforeCommitSha?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+interface BatchArchiveEntry {
+  slotKey: string;
+  reason?: string;
+}
+
 interface BatchManifest {
   project?: string;
   repoPath?: string;
@@ -451,6 +980,9 @@ interface BatchManifest {
   author?: string;
   commitSha?: string;
   autoLayout?: boolean;
+  fitSections?: boolean;
+  archiveOmitted?: boolean;
+  columns?: Array<string[] | { sections: string[] }>;
   notes?: Array<{
     title: string;
     body: string;
@@ -458,37 +990,96 @@ interface BatchManifest {
     slotKey?: string;
     color?: string;
   }>;
-  sections?: Array<{
-    title: string;
-    description?: string;
-    color?: string;
-  }>;
-  items?: Array<{
-    file?: string;
-    beforeFile?: string;
-    afterFile?: string;
-    title: string;
-    caption?: string;
-    sourcePath?: string;
-    section?: string;
-    badge?: string;
-    group?: string;
-    slotKey?: string;
-    revisionLabel?: string;
-    commitSha?: string;
-    beforeCommitSha?: string;
-    x?: number;
-    y?: number;
-  }>;
+  sections?: BatchSectionInput[];
+  items?: BatchItemInput[];
+  archiveSlots?: Array<string | BatchArchiveEntry>;
 }
 
-function validateBatchManifest(raw: unknown, baseDir: string): { manifest: BatchManifest; files: string[] } {
+interface LocalFileInfo {
+  absPath: string;
+  contentHash: string;
+  width: number;
+  height: number;
+  mimeType: string;
+  byteSize: number;
+}
+
+interface ValidatedBatch {
+  manifest: BatchManifest;
+  files: string[];
+  fileInfoByPath: Map<string, LocalFileInfo>;
+  normalizedColumns: string[][] | undefined;
+  normalizedArchiveSlots: BatchArchiveEntry[];
+}
+
+function validateBatchManifest(
+  raw: unknown,
+  baseDir: string,
+  cliFlags: ParsedArgs["flags"] = {}
+): ValidatedBatch {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Invalid batch manifest: root must be a JSON object.");
   }
   const manifest = raw as BatchManifest;
   const errors: string[] = [];
   const files: string[] = [];
+  const seenSlots = new Set<string>();
+  const normalizedArchiveSlots: BatchArchiveEntry[] = [];
+  let normalizedColumns: string[][] | undefined;
+
+  const manifestRecord = raw as Record<string, unknown>;
+  for (const field of ["project", "repoPath", "page", "pageTitle", "parent", "author", "commitSha"] as const) {
+    const val = manifestRecord[field];
+    if (val !== undefined && (typeof val !== "string" || !val.trim())) {
+      errors.push(`Manifest "${field}" must be a non-empty string.`);
+    }
+  }
+  if (
+    manifestRecord.pageDescription !== undefined &&
+    manifestRecord.pageDescription !== null &&
+    typeof manifestRecord.pageDescription !== "string"
+  ) {
+    errors.push('Manifest "pageDescription" must be a string.');
+  }
+
+  if (manifest.autoLayout !== undefined && typeof manifest.autoLayout !== "boolean") {
+    errors.push('Manifest "autoLayout" must be a boolean (true or false).');
+  }
+  if (manifest.fitSections !== undefined && typeof manifest.fitSections !== "boolean") {
+    errors.push('Manifest "fitSections" must be a boolean (true or false).');
+  }
+  if (manifest.archiveOmitted !== undefined && typeof manifest.archiveOmitted !== "boolean") {
+    errors.push('Manifest "archiveOmitted" must be a boolean (true or false).');
+  }
+
+  if (manifest.columns !== undefined) {
+    if (!Array.isArray(manifest.columns)) {
+      errors.push('Manifest "columns" must be an array of section lists.');
+    } else {
+      const cols: string[][] = [];
+      manifest.columns.forEach((col, colIdx) => {
+        const list = Array.isArray(col)
+          ? col
+          : col && typeof col === "object" && Array.isArray((col as { sections?: unknown }).sections)
+            ? (col as { sections: unknown[] }).sections
+            : null;
+        if (!list || list.length === 0) {
+          errors.push(`columns[${colIdx}] must be a non-empty array of section titles (or { sections: [...] }).`);
+          return;
+        }
+        const colNames: string[] = [];
+        list.forEach((name, ordIdx) => {
+          if (typeof name !== "string" || !name.trim()) {
+            errors.push(`columns[${colIdx}][${ordIdx}] must be a non-empty section title string.`);
+            return;
+          }
+          colNames.push(name.trim());
+        });
+        if (colNames.length > 0) cols.push(colNames);
+      });
+      if (cols.length > 0) normalizedColumns = cols;
+    }
+  }
 
   if (manifest.sections !== undefined) {
     if (!Array.isArray(manifest.sections)) {
@@ -506,6 +1097,18 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
           errors.push(
             `sections[${idx}] ("${sec.title || idx}") has nested "items" — move items to top-level "items" with "section": "${sec.title || ""}".`
           );
+        }
+        if (sec.column !== undefined && (!Number.isInteger(sec.column) || sec.column < 0)) {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has an invalid "column" (must be a non-negative integer).`);
+        }
+        if (sec.columnOrder !== undefined && !Number.isInteger(sec.columnOrder)) {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has an invalid "columnOrder" (must be an integer).`);
+        }
+        if (sec.description !== undefined && sec.description !== null && typeof sec.description !== "string") {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has a non-string "description".`);
+        }
+        if (sec.color !== undefined && sec.color !== null && typeof sec.color !== "string") {
+          errors.push(`sections[${idx}] ("${sec.title || idx}") has a non-string "color".`);
         }
       });
     }
@@ -526,6 +1129,25 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         if (typeof note.body !== "string" || !note.body.trim()) {
           errors.push(`notes[${idx}] is missing a non-empty "body".`);
         }
+        if (note.section !== undefined && note.section !== null && (typeof note.section !== "string" || !note.section.trim())) {
+          errors.push(`notes[${idx}] has an invalid "section" (must be a non-empty string).`);
+        }
+        if (note.color !== undefined && note.color !== null && typeof note.color !== "string") {
+          errors.push(`notes[${idx}] has a non-string "color".`);
+        }
+        if (note.slotKey !== undefined) {
+          if (typeof note.slotKey !== "string" || !note.slotKey.trim()) {
+            errors.push(`notes[${idx}] has an invalid "slotKey".`);
+          } else {
+            const trimmedSlot = note.slotKey.trim();
+            note.slotKey = trimmedSlot;
+            if (seenSlots.has(trimmedSlot)) {
+              errors.push(`Duplicate slotKey "${trimmedSlot}" in batch manifest.`);
+            } else {
+              seenSlots.add(trimmedSlot);
+            }
+          }
+        }
       });
     }
   }
@@ -543,6 +1165,9 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         const hasFile = typeof entry.file === "string" && entry.file.trim().length > 0;
         const hasBefore = typeof entry.beforeFile === "string" && entry.beforeFile.trim().length > 0;
         const hasAfter = typeof entry.afterFile === "string" && entry.afterFile.trim().length > 0;
+        const hasRefSlot = typeof entry.refSlotKey === "string" && entry.refSlotKey.trim().length > 0;
+        const hasRefSection = typeof entry.refSection === "string" && entry.refSection.trim().length > 0;
+        const isReference = hasRefSlot || hasRefSection;
 
         if (entry.file !== undefined && !hasFile) {
           errors.push(`Batch item ${label} has an empty or non-string "file".`);
@@ -553,23 +1178,58 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         if (entry.afterFile !== undefined && !hasAfter) {
           errors.push(`Batch item ${label} has an empty or non-string "afterFile".`);
         }
+        if (entry.refSlotKey !== undefined) {
+          if (!hasRefSlot) {
+            errors.push(`Batch item ${label} has an empty or non-string "refSlotKey".`);
+          } else {
+            entry.refSlotKey = entry.refSlotKey.trim();
+          }
+        }
+        if (entry.refSection !== undefined && !hasRefSection) {
+          errors.push(`Batch item ${label} has an empty or non-string "refSection".`);
+        }
+        if (hasRefSlot && hasRefSection) {
+          errors.push(`Batch item ${label} cannot combine both "refSlotKey" and "refSection".`);
+        }
 
-        if (hasFile && (hasBefore || hasAfter)) {
+        if (isReference && (hasFile || hasBefore || hasAfter)) {
+          errors.push(`Batch item ${label} cannot combine a shared reference ("refSlotKey"/"refSection") with image files.`);
+        } else if (hasFile && (hasBefore || hasAfter)) {
           errors.push(`Batch item ${label} cannot combine "file" with "beforeFile"/"afterFile".`);
         } else if (hasBefore !== hasAfter) {
           errors.push(
             `Batch item ${label} specifies only one side of a before/after pair — provide both beforeFile and afterFile.`
           );
-        } else if (!hasFile && !hasBefore && !hasAfter) {
-          errors.push(`Batch item ${label} must specify either "file" or both "beforeFile" and "afterFile".`);
+        } else if (!hasFile && !hasBefore && !hasAfter && !isReference) {
+          errors.push(
+            `Batch item ${label} must specify either "file", both "beforeFile" and "afterFile", or a shared reference ("refSlotKey"/"refSection").`
+          );
         } else if (hasBefore && hasAfter) {
           files.push(path.resolve(baseDir, entry.beforeFile!), path.resolve(baseDir, entry.afterFile!));
         } else if (hasFile) {
           files.push(path.resolve(baseDir, entry.file!));
         }
 
-        if (entry.title !== undefined && (typeof entry.title !== "string" || !entry.title.trim())) {
+        if (isReference && (typeof entry.title !== "string" || !entry.title.trim())) {
+          errors.push(`Reference item items[${idx}] must include a non-empty "title".`);
+        } else if (entry.title !== undefined && (typeof entry.title !== "string" || !entry.title.trim())) {
           errors.push(`Batch item items[${idx}] has an invalid "title".`);
+        }
+        if (entry.slotKey !== undefined) {
+          if (typeof entry.slotKey !== "string" || !entry.slotKey.trim()) {
+            errors.push(`Batch item ${label} has an invalid "slotKey".`);
+          } else {
+            const trimmedSlot = entry.slotKey.trim();
+            entry.slotKey = trimmedSlot;
+            if (seenSlots.has(trimmedSlot)) {
+              errors.push(`Duplicate slotKey "${trimmedSlot}" in batch manifest.`);
+            } else {
+              seenSlots.add(trimmedSlot);
+            }
+          }
+        }
+        if (hasRefSlot && entry.slotKey && entry.refSlotKey === entry.slotKey) {
+          errors.push(`Batch item ${label} cannot reference its own slotKey "${entry.slotKey}".`);
         }
         if (entry.x !== undefined && (typeof entry.x !== "number" || !Number.isFinite(entry.x))) {
           errors.push(`Batch item ${label} has a non-finite "x" coordinate.`);
@@ -577,24 +1237,380 @@ function validateBatchManifest(raw: unknown, baseDir: string): { manifest: Batch
         if (entry.y !== undefined && (typeof entry.y !== "number" || !Number.isFinite(entry.y))) {
           errors.push(`Batch item ${label} has a non-finite "y" coordinate.`);
         }
+        if (entry.width !== undefined && (typeof entry.width !== "number" || !Number.isFinite(entry.width) || entry.width <= 0)) {
+          errors.push(`Batch item ${label} has an invalid "width".`);
+        }
+        if (entry.height !== undefined && (typeof entry.height !== "number" || !Number.isFinite(entry.height) || entry.height <= 0)) {
+          errors.push(`Batch item ${label} has an invalid "height".`);
+        }
+        if (
+          entry.section !== undefined &&
+          entry.section !== null &&
+          (typeof entry.section !== "string" || !entry.section.trim())
+        ) {
+          errors.push(`Batch item ${label} has an invalid "section" (must be a non-empty string).`);
+        }
+        const entryRecord = entry as unknown as Record<string, unknown>;
+        for (const strField of [
+          "caption",
+          "sourcePath",
+          "badge",
+          "group",
+          "revisionLabel",
+          "commitSha",
+          "beforeCommitSha",
+        ] as const) {
+          const val = entryRecord[strField];
+          if (val !== undefined && val !== null && typeof val !== "string") {
+            errors.push(`Batch item ${label} has a non-string "${strField}".`);
+          }
+        }
+      });
+    }
+  }
+
+  if (manifest.archiveSlots !== undefined) {
+    if (!Array.isArray(manifest.archiveSlots)) {
+      errors.push('Manifest "archiveSlots" must be an array of slot keys or { slotKey, reason } objects.');
+    } else {
+      const seenArchives = new Set<string>();
+      manifest.archiveSlots.forEach((rawEntry, idx) => {
+        const slotKey =
+          typeof rawEntry === "string"
+            ? rawEntry.trim()
+            : rawEntry && typeof rawEntry === "object" && typeof rawEntry.slotKey === "string"
+              ? rawEntry.slotKey.trim()
+              : "";
+        const reason =
+          rawEntry && typeof rawEntry === "object" && typeof rawEntry.reason === "string"
+            ? rawEntry.reason.trim() || undefined
+            : undefined;
+        if (!slotKey) {
+          errors.push(`archiveSlots[${idx}] must be a non-empty slotKey string or { slotKey, reason }.`);
+          return;
+        }
+        if (seenSlots.has(slotKey)) {
+          errors.push(`Slot "${slotKey}" cannot be both published and archived in the same batch.`);
+          return;
+        }
+        if (seenArchives.has(slotKey)) return;
+        seenArchives.add(slotKey);
+        normalizedArchiveSlots.push({ slotKey, reason });
       });
     }
   }
 
   const itemCount = Array.isArray(manifest.items) ? manifest.items.length : 0;
   const noteCount = Array.isArray(manifest.notes) ? manifest.notes.length : 0;
-  if (errors.length === 0 && itemCount === 0 && noteCount === 0) {
-    errors.push('Batch manifest has nothing to publish (provide at least one entry in "items" or "notes").');
+  if (errors.length === 0 && itemCount === 0 && noteCount === 0 && normalizedArchiveSlots.length === 0) {
+    errors.push(
+      'Batch manifest has nothing to publish (provide at least one entry in "items", "notes", or "archiveSlots").'
+    );
   }
 
   if (errors.length > 0) {
     throw new Error(`Batch aborted before modifying Pinboard:\n${errors.map((e) => `- ${e}`).join("\n")}`);
   }
 
+  const fileInfoByPath = new Map<string, LocalFileInfo>();
   if (files.length > 0) {
-    validateImageFilesUpFront(files);
+    const fileErrors: string[] = [];
+    for (const fp of files) {
+      const abs = path.resolve(fp);
+      if (fileInfoByPath.has(abs)) continue;
+      if (!fs.existsSync(abs)) {
+        fileErrors.push(`File not found: ${abs}`);
+        continue;
+      }
+      try {
+        const stat = fs.statSync(abs);
+        if (Math.ceil(stat.size / 3) * 4 >= MAX_UPLOAD_BODY_BYTES) {
+          fileErrors.push(
+            `File "${path.basename(abs)}" encoded upload payload (~${((Math.ceil(stat.size / 3) * 4) / (1024 * 1024)).toFixed(1)} MiB) exceeds the server's 80 MiB JSON upload limit.`
+          );
+          continue;
+        }
+        const buf = fs.readFileSync(abs);
+        const meta = parseImageMetadata(buf, path.basename(abs));
+        const contentHash = crypto.createHash("sha256").update(buf).digest("hex");
+        fileInfoByPath.set(abs, {
+          absPath: abs,
+          contentHash,
+          width: meta.width,
+          height: meta.height,
+          mimeType: meta.mimeType,
+          byteSize: buf.length,
+        });
+      } catch (err) {
+        fileErrors.push(err instanceof Error ? err.message : `Invalid media file: ${abs}`);
+      }
+    }
+    // Check exact serialized JSON request size using the shared buildUploadPayload serializer
+    // (including derived titles for unslotted items and separate before/after request envelopes).
+    const resolvedActorFlags: ParsedArgs["flags"] = { ...cliFlags };
+    if (!resolvedActorFlags.author && typeof manifest.author === "string" && manifest.author) {
+      resolvedActorFlags.author = manifest.author;
+    }
+    const { actor: resolvedActor, actorType: resolvedActorType } = getActor(resolvedActorFlags);
+    const resolvedDefaultCommit =
+      getStr(cliFlags, "commit") ||
+      (typeof manifest.commitSha === "string" ? manifest.commitSha : null) ||
+      detectRepoContext().commitSha ||
+      "0".repeat(40);
+    const preserveOnWrite = manifest.autoLayout === false;
+    const checkUploadPayloadSize = (
+      abs: string,
+      info: LocalFileInfo,
+      entry: NonNullable<BatchManifest["items"]>[number],
+      payloadOpts: Parameters<typeof buildUploadPayload>[2]
+    ) => {
+      const envelopeBytes = Buffer.byteLength(JSON.stringify(buildUploadPayload(abs, "", payloadOpts)));
+      const encodedBytes = estimateEncodedUploadBytes(info.byteSize, envelopeBytes);
+      if (encodedBytes > MAX_UPLOAD_BODY_BYTES) {
+        fileErrors.push(
+          `Upload "${path.basename(abs)}" for item "${entry.title || entry.slotKey || path.basename(abs)}" exceeds the server's 80 MiB JSON upload limit (~${(encodedBytes / (1024 * 1024)).toFixed(1)} MiB encoded).`
+        );
+      }
+    };
+    for (const entry of manifest.items || []) {
+      if (entry.refSlotKey || entry.refSection) continue;
+      if (entry.beforeFile && entry.afterFile) {
+        const beforeAbs = path.resolve(baseDir, entry.beforeFile);
+        const beforeInfo = fileInfoByPath.get(beforeAbs);
+        if (beforeInfo) {
+          checkUploadPayloadSize(beforeAbs, beforeInfo, entry, {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            pairGroup: entry.group,
+            slotKey: entry.slotKey,
+            sectionTitle: entry.section,
+            revisionLabel: "Before",
+            commitSha: entry.beforeCommitSha ?? null,
+            seedIfEmpty: Boolean(entry.slotKey),
+            fitSection: !preserveOnWrite,
+            x: entry.x,
+            y: entry.y,
+            actor: resolvedActor,
+            actorType: resolvedActorType,
+          });
+        }
+        const afterAbs = path.resolve(baseDir, entry.afterFile);
+        const afterInfo = fileInfoByPath.get(afterAbs);
+        if (afterInfo) {
+          const afterDefaultDisplay = computeDisplaySize(afterInfo.width, afterInfo.height);
+          checkUploadPayloadSize(afterAbs, afterInfo, entry, {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            pairGroup: entry.group,
+            slotKey: entry.slotKey,
+            replaceItemId: "item_000000000000",
+            sectionTitle: entry.section,
+            revisionLabel: entry.revisionLabel || "After",
+            commitSha: entry.commitSha ?? resolvedDefaultCommit,
+            fitSection: !preserveOnWrite,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width ?? afterDefaultDisplay.width,
+            height: entry.height ?? afterDefaultDisplay.height,
+            actor: resolvedActor,
+            actorType: resolvedActorType,
+          });
+        }
+      } else if (entry.file) {
+        const abs = path.resolve(baseDir, entry.file);
+        const info = fileInfoByPath.get(abs);
+        if (info) {
+          checkUploadPayloadSize(abs, info, entry, {
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            pairGroup: entry.group,
+            slotKey: entry.slotKey,
+            sectionTitle: entry.section,
+            revisionLabel: entry.revisionLabel,
+            commitSha: entry.commitSha ?? resolvedDefaultCommit,
+            fitSection: !preserveOnWrite,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+            actor: resolvedActor,
+            actorType: resolvedActorType,
+          });
+        }
+      }
+    }
+    if (fileErrors.length > 0) {
+      throw new Error(`Upload aborted before modifying Pinboard:\n- ${fileErrors.join("\n- ")}`);
+    }
   }
-  return { manifest, files };
+
+  // Validate explicit image dimensions match natural aspect ratio so pins/highlights/crops stay 1:1 aligned
+  const aspectErrors: string[] = [];
+  for (const entry of manifest.items || []) {
+    if (entry.refSlotKey || entry.refSection) continue;
+    if (entry.width !== undefined && entry.height !== undefined) {
+      const primary = path.resolve(baseDir, entry.afterFile || entry.file!);
+      const info = fileInfoByPath.get(primary);
+      if (info && info.width > 0 && info.height > 0) {
+        const expectedH = Math.max(1, Math.round(entry.width * (info.height / info.width)));
+        const expectedW = Math.max(1, Math.round(entry.height * (info.width / info.height)));
+        if (Math.abs(entry.height - expectedH) > 2 && Math.abs(entry.width - expectedW) > 2) {
+          aspectErrors.push(
+            `Batch item "${entry.title || entry.slotKey || path.basename(primary)}" explicit dimensions (${entry.width}x${entry.height}) do not match natural aspect ratio (${info.width}x${info.height}, expected height ~${expectedH}). Specify only "width" or "height", or aspect-matched dimensions.`
+          );
+        }
+      }
+    }
+  }
+  if (aspectErrors.length > 0) {
+    throw new Error(`Batch aborted before modifying Pinboard:\n${aspectErrors.map((e) => `- ${e}`).join("\n")}`);
+  }
+
+  return { manifest, files, fileInfoByPath, normalizedColumns, normalizedArchiveSlots };
+}
+
+async function resolveBatchTargetForServer(
+  config: PinboardConfig,
+  flags: ParsedArgs["flags"]
+): Promise<{
+  target: ServerBatchTarget;
+  autoCommitSha: string | null;
+  commitBinding: (project: Project, page: Page) => void;
+}> {
+  const ctx = detectRepoContext();
+  const binding = readWorktreeBinding(ctx);
+  const rawUrl = getStr(flags, "url");
+  const urlParsed = rawUrl ? parsePinboardUrl(rawUrl) : {};
+
+  if (urlParsed.pageId) {
+    const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(urlParsed.pageId)}`);
+    await validateUrlPageIdConflicts(config, detail, flags);
+    const matchesCurrent =
+      Boolean(detail.project.repoPath) &&
+      path.resolve(detail.project.repoPath!) === path.resolve(ctx.repoPath);
+    return {
+      target: {
+        projectId: detail.project.id,
+        projectSlug: detail.project.slug,
+        projectName: detail.project.name,
+        repoPath: detail.project.repoPath ?? null,
+        pageId: detail.page.id,
+        pageSlug: detail.page.slug,
+        pageTitle: detail.page.title,
+        pageDisplaySlug: detail.page.path,
+      },
+      autoCommitSha: matchesCurrent ? ctx.commitSha : null,
+      commitBinding: () => {},
+    };
+  }
+
+  const flagProject = getStr(flags, "project")?.trim() || undefined;
+  const flagPage = getStr(flags, "page")?.trim() || undefined;
+  const flagParent = getStr(flags, "parent")?.trim() || undefined;
+  const flagRepoPath = getStr(flags, "repo-path")?.trim() || undefined;
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const urlTarget = parseCanonicalPageTarget(urlParsed.page);
+    const flagTarget = parseCanonicalPageTarget(flagPage || urlParsed.page, flagParent);
+    if (flagTarget.canonicalPath !== urlTarget.canonicalPath) {
+      throw new Error(
+        `Conflicting targets: --page/--parent "${flagTarget.canonicalPath}" does not match --url page "${urlTarget.canonicalPath}"`
+      );
+    }
+  }
+
+  const explicitProject = flagProject || urlParsed.project;
+  const ws = await apiRequest<WorkspaceTree>(config, "/api/workspace");
+  validateUrlProjectConflict(ws, flagProject, urlParsed.project);
+  validateProjectRepoConflict(ws, explicitProject, flagRepoPath);
+  if (urlParsed.page && (flagPage || flagParent)) {
+    const proj = findMatchingProjectInTree(ws, ctx, explicitProject);
+    if (proj) {
+      validateUrlPageConflict(proj.pages, flagPage, flagParent, urlParsed.page);
+    }
+  }
+
+  const projectInput = explicitProject || (!flagPage && binding?.project) || undefined;
+  const rawRepoPath = flagRepoPath || (!explicitProject ? ctx.repoPath : undefined);
+  const repoPath = rawRepoPath ? path.resolve(rawRepoPath) : null;
+
+  const existingProj = (() => {
+    if (repoPath) {
+      const byRepo = ws.projects.find((p) => p.repoPath && path.resolve(p.repoPath) === repoPath);
+      if (byRepo) return byRepo;
+    }
+    if (projectInput) {
+      const byId = ws.projects.find((p) => p.id === projectInput);
+      if (byId) return byId;
+      const bySlug =
+        ws.projects.find((p) => p.slug === projectInput) ||
+        ws.projects.find((p) => p.slug === slugify(projectInput));
+      if (bySlug && (!repoPath || !bySlug.repoPath || path.resolve(bySlug.repoPath) === repoPath)) {
+        return bySlug;
+      }
+    }
+    return findMatchingProjectInTree(ws, ctx, projectInput);
+  })();
+
+  let pageInput = flagPage || urlParsed.page;
+  let pageTitleFallback: string | undefined;
+  if (!pageInput) {
+    if (rawUrl) {
+      throw new Error(`Pinboard URL "${rawUrl}" is missing a page segment (expected /p/<project>/<page>)`);
+    }
+    const effectiveProjSlug = existingProj?.slug || slugify(projectInput || ctx.name);
+    if (binding && binding.project === effectiveProjSlug) {
+      pageInput = binding.page;
+    } else if (isFeatureBranch(ctx.branch)) {
+      pageInput = branchToPageSlug(ctx.branch);
+      pageTitleFallback = ctx.branch;
+    }
+  }
+  if (!pageInput) {
+    throw new Error(
+      "Missing --page <slug> (pass --page <name>, --url <pinboard-url>, or run from a feature branch/bound worktree)"
+    );
+  }
+
+  const canonical = parseCanonicalPageTarget(pageInput, flagParent);
+  const pageTitle =
+    getStr(flags, "page-title") ||
+    pageTitleFallback ||
+    canonical.leafSlug
+      .replace(/[-_]+/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  const pageDisplaySlug = canonical.parentPath
+    ? `${canonical.parentPath}/${canonical.leafSlug}`
+    : canonical.cleaned;
+
+  return {
+    target: {
+      projectId: existingProj?.id,
+      projectSlug: projectInput || existingProj?.slug || ctx.slug,
+      projectName: projectInput || existingProj?.name || ctx.name,
+      repoPath,
+      pageSlug: canonical.parentPath ? canonical.leafSlug : canonical.cleaned,
+      pageTitle,
+      pageDescription: getStr(flags, "page-description") || null,
+      parentPath: canonical.parentPath,
+      pageDisplaySlug,
+    },
+    autoCommitSha: !urlParsed.project ? ctx.commitSha : null,
+    commitBinding: (project: Project, page: Page) => {
+      const matchesCurrentRepo =
+        !urlParsed.project &&
+        ((project.repoPath && path.resolve(project.repoPath) === path.resolve(ctx.repoPath)) ||
+          (!project.repoPath && !explicitProject && project.slug === ctx.slug));
+      if (matchesCurrentRepo) {
+        writeWorktreeBinding(ctx, project.slug, page.path);
+      }
+    },
+  };
 }
 
 async function uploadSingleFile(
@@ -603,23 +1619,32 @@ async function uploadSingleFile(
   filePath: string,
   opts: {
     title?: string;
-    caption?: string;
-    sourcePath?: string;
-    badge?: string;
-    pairGroup?: string;
+    caption?: string | null;
+    sourcePath?: string | null;
+    badge?: string | null;
+    pairGroup?: string | null;
     slotKey?: string;
     replaceItemId?: string;
-    sectionTitle?: string;
+    sectionTitle?: string | null;
     layout?: string;
     revisionLabel?: string;
     commitSha?: string | null;
     seedIfEmpty?: boolean;
+    fitSection?: boolean;
     x?: number;
     y?: number;
+    width?: number;
+    height?: number;
     actor: string;
     actorType: ActorType;
   }
-): Promise<{ item: CanvasItem; created: boolean; pendingRounds?: RevisionRound[] }> {
+): Promise<{
+  item: CanvasItem;
+  created: boolean;
+  deduped?: boolean;
+  pendingRounds?: RevisionRound[];
+  sectionOverflow?: SectionOverflowReport;
+}> {
   const abs = path.resolve(filePath);
   if (!fs.existsSync(abs)) {
     throw new Error(`File not found: ${abs}`);
@@ -627,31 +1652,18 @@ async function uploadSingleFile(
   const buf = fs.readFileSync(abs);
   const dataBase64 = buf.toString("base64");
 
-  return apiRequest<{ item: CanvasItem; created: boolean; pendingRounds?: RevisionRound[] }>(
+  return apiRequest<{
+    item: CanvasItem;
+    created: boolean;
+    deduped?: boolean;
+    pendingRounds?: RevisionRound[];
+    sectionOverflow?: SectionOverflowReport;
+  }>(
     config,
     `/api/pages/${encodeURIComponent(pageId)}/items/upload`,
     {
       method: "POST",
-      body: JSON.stringify({
-        dataBase64,
-        filename: path.basename(abs),
-        title: opts.title ?? (opts.slotKey || opts.replaceItemId ? undefined : path.basename(abs, path.extname(abs))),
-        caption: opts.caption ?? null,
-        sourcePath: opts.sourcePath ?? null,
-        badge: opts.badge ?? null,
-        pairGroup: opts.pairGroup ?? null,
-        slotKey: opts.slotKey ?? null,
-        replaceItemId: opts.replaceItemId ?? null,
-        sectionTitle: opts.sectionTitle ?? null,
-        layout: opts.layout || "column",
-        revisionLabel: opts.revisionLabel ?? null,
-        commitSha: opts.commitSha ?? null,
-        seedIfEmpty: opts.seedIfEmpty ?? false,
-        x: opts.x,
-        y: opts.y,
-        actor: opts.actor,
-        actorType: opts.actorType,
-      }),
+      body: JSON.stringify(buildUploadPayload(abs, dataBase64, opts)),
     }
   );
 }
@@ -1221,7 +2233,7 @@ export async function main(argv: string[]): Promise<void> {
       }
 
       // Validate ALL image files up front before creating/mutating any board state
-      validateImageFilesUpFront(beforeFile ? [beforeFile, files[0]] : files);
+      validateImageFilesUpFront(files, flags, { beforeFile });
 
       const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, flags, { requirePage: true });
       const { actor, actorType } = getActor(flags);
@@ -1238,7 +2250,7 @@ export async function main(argv: string[]): Promise<void> {
         const afterFile = files[0];
         const baseTitle =
           getStr(flags, "title") || path.basename(afterFile, path.extname(afterFile));
-        const slotKey = getStr(flags, "slot");
+        const slotKey = getStr(flags, "slot")?.trim();
 
         const resBefore = await uploadSingleFile(config, page!.id, beforeFile, {
           title: baseTitle,
@@ -1255,6 +2267,8 @@ export async function main(argv: string[]): Promise<void> {
           actor,
           actorType,
         });
+        const afterMeta = parseImageMetadata(fs.readFileSync(path.resolve(afterFile)), path.basename(afterFile));
+        const afterDisplay = computeDisplaySize(afterMeta.width, afterMeta.height);
         const resAfter = await uploadSingleFile(config, page!.id, afterFile, {
           title: baseTitle,
           caption: getStr(flags, "caption"),
@@ -1267,6 +2281,7 @@ export async function main(argv: string[]): Promise<void> {
           layout,
           revisionLabel: getStr(flags, "revision-label") || "After",
           commitSha,
+          ...(resBefore.created ? { width: afterDisplay.width, height: afterDisplay.height } : {}),
           actor,
           actorType,
         });
@@ -1317,9 +2332,17 @@ export async function main(argv: string[]): Promise<void> {
       return;
     }
 
-    // ---------- Batch Manifest Upload ----------
+    // ---------- Batch Manifest Upload / Preview ----------
     if (cmd === "batch") {
-      const manifestArg = getStr(flags, "manifest") || positionals[1];
+      const hasManifestFlag = Boolean(getStr(flags, "manifest"));
+      const isPreviewSubcmd = sub === "preview" && (hasManifestFlag || Boolean(positionals[2]));
+      const expectedMaxPositionals = isPreviewSubcmd ? (hasManifestFlag ? 2 : 3) : hasManifestFlag ? 1 : 2;
+      if (positionals.length > expectedMaxPositionals) {
+        const unexpected = positionals.slice(expectedMaxPositionals);
+        throw new Error(`Unexpected positional argument(s) for batch: ${unexpected.join(", ")}`);
+      }
+      const isDryRun = isPreviewSubcmd || getBool(flags, "dry-run", "preview");
+      const manifestArg = getStr(flags, "manifest") || (isPreviewSubcmd ? positionals[2] : positionals[1]);
       if (!manifestArg) {
         throw new Error("Provide --manifest <file.json> (or --manifest - for stdin)");
       }
@@ -1336,7 +2359,11 @@ export async function main(argv: string[]): Promise<void> {
       const baseDir = manifestArg === "-" ? process.cwd() : path.dirname(path.resolve(manifestArg));
 
       // Validate manifest schema and ALL referenced image files BEFORE mutating Pinboard (atomic pre-flight check)
-      const { manifest } = validateBatchManifest(parsedManifest, baseDir);
+      const { manifest, normalizedColumns, normalizedArchiveSlots } = validateBatchManifest(
+        parsedManifest,
+        baseDir,
+        flags
+      );
 
       const mergedFlags: ParsedArgs["flags"] = { ...flags };
       if (!mergedFlags.project && manifest.project) mergedFlags.project = manifest.project;
@@ -1349,128 +2376,198 @@ export async function main(argv: string[]): Promise<void> {
       }
       if (!mergedFlags.author && manifest.author) mergedFlags.author = manifest.author;
 
-      const { project, page, autoCommitSha, commitBinding } = await ensureProjectAndPage(config, mergedFlags, { requirePage: true });
+      const cliArchiveSlots = getStrList(flags, "archive-slot").map((sk) => ({
+        slotKey: sk.trim(),
+        reason: getStr(flags, "archive-reason") || undefined,
+      }));
+      const archiveSlotsDedup: Array<{ slotKey: string; reason?: string }> = [];
+      const seenArchiveKeys = new Set<string>();
+      for (const a of [...normalizedArchiveSlots, ...cliArchiveSlots]) {
+        if (a.slotKey && !seenArchiveKeys.has(a.slotKey)) {
+          seenArchiveKeys.add(a.slotKey);
+          archiveSlotsDedup.push({ slotKey: a.slotKey, reason: a.reason });
+        }
+      }
+      const archiveOmitted =
+        "archive-omitted" in flags ? getBool(flags, "archive-omitted") : manifest.archiveOmitted === true;
+      const fitSections =
+        "fit-sections" in flags ? getBool(flags, "fit-sections") : manifest.fitSections === true;
+
+      // Resolve canonical target (including URL/flag/repo conflict checks) identically for dry-run and publish
+      const { target, autoCommitSha, commitBinding } = await resolveBatchTargetForServer(config, mergedFlags);
       const { actor, actorType } = getActor(mergedFlags);
       const batchCommitSha = getStr(mergedFlags, "commit") || manifest.commitSha || autoCommitSha;
 
-      // 1. Sections
-      for (const sec of manifest.sections || []) {
-        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sections`, {
-          method: "POST",
-          body: JSON.stringify({
-            title: sec.title,
-            description: sec.description ?? null,
-            color: sec.color,
-            actor,
-            actorType,
-          }),
-        });
+      const toMediaSource = (rel?: string) => {
+        if (!rel) return undefined;
+        const abs = path.resolve(baseDir, rel);
+        return { localFilePath: abs, filename: path.basename(abs) };
+      };
+
+      const batchRequest: ServerBatchRequest = {
+        dryRun: isDryRun,
+        target,
+        manifest: {
+          ...(normalizedColumns ? { columns: normalizedColumns } : {}),
+          ...(manifest.sections ? { sections: manifest.sections } : {}),
+          ...(manifest.notes ? { notes: manifest.notes } : {}),
+          items: (manifest.items || []).map((entry) => ({
+            slotKey: entry.slotKey,
+            title: entry.title,
+            caption: entry.caption,
+            sourcePath: entry.sourcePath,
+            badge: entry.badge,
+            group: entry.group,
+            section: entry.section,
+            file: toMediaSource(entry.file),
+            beforeFile: toMediaSource(entry.beforeFile),
+            afterFile: toMediaSource(entry.afterFile),
+            refSlotKey: entry.refSlotKey ?? null,
+            refSection: entry.refSection ?? null,
+            revisionLabel: entry.revisionLabel,
+            commitSha: entry.commitSha ?? null,
+            beforeCommitSha: entry.beforeCommitSha ?? null,
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+          })),
+          ...(archiveSlotsDedup.length > 0 ? { archiveSlots: archiveSlotsDedup } : {}),
+          archiveOmitted,
+          autoLayout: manifest.autoLayout,
+          fitSections,
+          commitSha: batchCommitSha,
+        },
+        actor,
+        actorType,
+      };
+
+      // Execute BOTH preview (--dry-run) and publish through the single transactional POST /api/batch endpoint
+      const batchRes = await apiRequest<Record<string, unknown>>(config, "/api/batch", {
+        method: "POST",
+        body: JSON.stringify(batchRequest),
+      });
+
+      if (isDryRun) {
+        const summary = (batchRes.summary || {}) as Record<string, number>;
+        const previewWarnings = Array.isArray(batchRes.warnings) ? (batchRes.warnings as string[]) : [];
+        const humanLines = [
+          `Batch preview (dry-run — no changes written):`,
+          `  New: ${summary.new ?? 0} · Revised: ${summary.revised ?? 0} · Unchanged: ${summary.unchanged ?? 0} · Omitted: ${summary.omitted ?? 0} · To archive: ${summary.toArchive ?? 0}`,
+        ];
+        if (previewWarnings.length > 0) {
+          humanLines.push("", "Warnings:");
+          for (const w of previewWarnings) humanLines.push(`  - ${w}`);
+        }
+        output(asJson, batchRes, humanLines.join("\n"));
+        return;
       }
 
-      // 2. Notes
-      const createdItems: CanvasItem[] = [];
-      for (const note of manifest.notes || []) {
-        const res = await apiRequest<{ item: CanvasItem }>(
+      const publishedProject = batchRes.project as Project;
+      const publishedPage = batchRes.page as Page;
+      const publishedItems = (batchRes.items as CanvasItem[]) || [];
+      const archivedOut = (batchRes.archived as Array<unknown>) || [];
+      const publishWarnings = Array.isArray(batchRes.warnings) ? (batchRes.warnings as string[]) : [];
+
+      commitBinding(publishedProject, publishedPage);
+      const url = buildPageUrl(config, publishedProject, publishedPage);
+      const humanOut = [
+        `Published ${publishedItems.length} item(s)${archivedOut.length > 0 ? ` and archived ${archivedOut.length} slot(s)` : ""} on "${publishedPage.title}".`,
+        `Open in browser: ${url}`,
+        ...(publishWarnings.length > 0 ? ["", "Warnings:", ...publishWarnings.map((w) => `  - ${w}`)] : []),
+      ].join("\n");
+
+      output(
+        asJson,
+        {
+          ...batchRes,
+          url,
+        },
+        humanOut
+      );
+      return;
+    }
+
+    // ---------- Item Archive / Unarchive ----------
+    if (cmd === "item" || cmd === "items") {
+      if (sub === "archive" || sub === "unarchive") {
+        const isArchive = sub === "archive";
+        let targetId = (positionals[2] || getStr(flags, "id"))?.trim();
+        let expectedPageId: string | undefined;
+        const slotKey = getStr(flags, "slot")?.trim();
+        const hasTargetFlags = Boolean(
+          getStr(flags, "page") ||
+            getStr(flags, "project") ||
+            getStr(flags, "url") ||
+            getStr(flags, "parent") ||
+            getStr(flags, "repo-path")
+        );
+        if (targetId && (slotKey || hasTargetFlags)) {
+          const { page } = await resolveExistingProjectAndPage(config, flags, {
+            requirePage: true,
+            strictPath: true,
+          });
+          expectedPageId = page!.id;
+          const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+          const all = [...detail.items, ...(detail.archivedItems || [])];
+          const match = all.find((it) => it.id === targetId);
+          if (!match) {
+            throw new Error(
+              `Conflicting targets: item "${targetId}" does not belong to page "${page!.path}"`
+            );
+          }
+          if (slotKey && match.slotKey !== slotKey) {
+            throw new Error(
+              `Conflicting targets: item "${targetId}" has slot "${match.slotKey ?? "(none)"}", not --slot "${slotKey}"`
+            );
+          }
+        } else if (!targetId && slotKey) {
+          const { page } = await resolveExistingProjectAndPage(config, flags, {
+            requirePage: true,
+            strictPath: true,
+          });
+          expectedPageId = page!.id;
+          const detail = await apiRequest<PageDetail>(config, `/api/pages/${encodeURIComponent(page!.id)}`);
+          const all = [...detail.items, ...(detail.archivedItems || [])];
+          const match = all.find((it) => it.slotKey === slotKey);
+          if (!match) {
+            throw new Error(`Slot "${slotKey}" not found on page "${page!.path}"`);
+          }
+          targetId = match.id;
+        }
+        if (!targetId) {
+          throw new Error(`Provide an item ID or --slot <slotKey> --page <slug> to ${sub}`);
+        }
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{
+          item: CanvasItem;
+          repositioned?: boolean;
+          sectionOverflow?: SectionOverflowReport;
+        }>(
           config,
-          `/api/pages/${encodeURIComponent(page!.id)}/items/note`,
+          `/api/items/${encodeURIComponent(targetId)}`,
           {
-            method: "POST",
+            method: "PATCH",
             body: JSON.stringify({
-              title: note.title,
-              body: note.body,
-              sectionTitle: note.section ?? null,
-              slotKey: note.slotKey ?? null,
-              color: note.color,
+              archived: isArchive,
+              archivedReason: isArchive ? (getStr(flags, "reason") ?? null) : null,
+              ...(expectedPageId ? { expectedPageId } : {}),
               actor,
               actorType,
             }),
           }
         );
-        createdItems.push(res.item);
+        const movedNote = res.repositioned
+          ? ` (repositioned to ${res.item.x},${res.item.y} to avoid overlap)`
+          : "";
+        output(
+          asJson,
+          res,
+          `${isArchive ? "Archived" : "Unarchived"} "${res.item.title}" (${res.item.id}${res.item.slotKey ? `, slot: ${res.item.slotKey}` : ""})${movedNote}`
+        );
+        return;
       }
-
-      // 3. Visual items (single, grouped horizontal rows, or before/after pairs)
-      let hasManualCoords = false;
-      for (const entry of manifest.items || []) {
-        if (entry.x !== undefined || entry.y !== undefined) hasManualCoords = true;
-        if (entry.beforeFile && entry.afterFile) {
-          // Consolidated single card: v1 = Before, v2 = After (latest)
-          const bRes = await uploadSingleFile(
-            config,
-            page!.id,
-            path.resolve(baseDir, entry.beforeFile),
-            {
-              title: entry.title,
-              caption: entry.caption,
-              sourcePath: entry.sourcePath,
-              badge: entry.badge,
-              pairGroup: entry.group,
-              slotKey: entry.slotKey,
-              sectionTitle: entry.section,
-              revisionLabel: "Before",
-              commitSha: entry.beforeCommitSha ?? null,
-              seedIfEmpty: Boolean(entry.slotKey),
-              x: entry.x,
-              y: entry.y,
-              actor,
-              actorType,
-            }
-          );
-          const aRes = await uploadSingleFile(
-            config,
-            page!.id,
-            path.resolve(baseDir, entry.afterFile),
-            {
-              title: entry.title,
-              caption: entry.caption,
-              sourcePath: entry.sourcePath,
-              badge: entry.badge,
-              pairGroup: entry.group,
-              slotKey: entry.slotKey,
-              replaceItemId: bRes.item.id,
-              sectionTitle: entry.section,
-              revisionLabel: entry.revisionLabel || "After",
-              commitSha: entry.commitSha ?? batchCommitSha,
-              actor,
-              actorType,
-            }
-          );
-          createdItems.push(aRes.item);
-        } else if (entry.file) {
-          const res = await uploadSingleFile(config, page!.id, path.resolve(baseDir, entry.file), {
-            title: entry.title,
-            caption: entry.caption,
-            sourcePath: entry.sourcePath,
-            badge: entry.badge,
-            pairGroup: entry.group,
-            slotKey: entry.slotKey,
-            sectionTitle: entry.section,
-            revisionLabel: entry.revisionLabel,
-            commitSha: entry.commitSha ?? batchCommitSha,
-            x: entry.x,
-            y: entry.y,
-            actor,
-            actorType,
-          });
-          createdItems.push(res.item);
-        }
-      }
-
-      if (manifest.autoLayout !== false && !hasManualCoords) {
-        await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/auto-layout`, {
-          method: "POST",
-          body: JSON.stringify({ actor, actorType }),
-        });
-      }
-
-      commitBinding();
-      const url = buildPageUrl(config, project, page!);
-      output(
-        asJson,
-        { project, page, url, count: createdItems.length, items: createdItems },
-        `Published ${createdItems.length} item(s) to "${page!.title}".\nOpen in browser: ${url}`
-      );
-      return;
+      throw new Error(`Unknown item subcommand: ${sub}`);
     }
 
     // ---------- Note ----------
