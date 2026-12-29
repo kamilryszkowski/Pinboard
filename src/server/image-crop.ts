@@ -5,6 +5,143 @@ import path from "node:path";
 import zlib from "node:zlib";
 import type { CropBounds } from "../shared/types.js";
 
+function setRgbaPixel(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number
+): void {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  if (ix < 0 || ix >= width || iy < 0 || iy >= height) return;
+  const off = (iy * width + ix) * 4;
+  rgba[off] = r;
+  rgba[off + 1] = g;
+  rgba[off + 2] = b;
+  rgba[off + 3] = 255;
+}
+
+function fillRgbaRect(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+  g: number,
+  b: number
+): void {
+  const x0 = Math.max(0, Math.floor(x));
+  const y0 = Math.max(0, Math.floor(y));
+  const x1 = Math.min(width, Math.ceil(x + w));
+  const y1 = Math.min(height, Math.ceil(y + h));
+  for (let py = y0; py < y1; py++) {
+    for (let px = x0; px < x1; px++) {
+      setRgbaPixel(rgba, width, height, px, py, r, g, b);
+    }
+  }
+}
+
+function strokeRgbaRect(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  thickness: number,
+  r: number,
+  g: number,
+  b: number
+): void {
+  if (w <= 0 || h <= 0) return;
+  fillRgbaRect(rgba, width, height, x, y, w, thickness, r, g, b);
+  fillRgbaRect(rgba, width, height, x, y + h - thickness, w, thickness, r, g, b);
+  fillRgbaRect(rgba, width, height, x, y, thickness, h, r, g, b);
+  fillRgbaRect(rgba, width, height, x + w - thickness, y, thickness, h, r, g, b);
+}
+
+/**
+ * Draws a high-contrast hollow reticle around a point pin so the exact target pixels
+ * inside the inner radius remain completely unobscured.
+ */
+export function drawPinMarkerOnRgba(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  localX: number,
+  localY: number
+): void {
+  const cx = Math.max(0, Math.min(width - 1, Math.round(localX)));
+  const cy = Math.max(0, Math.min(height - 1, Math.round(localY)));
+
+  const minDim = Math.min(width, height);
+  const innerR = minDim < 48 ? 6 : 11;
+  const redOuterR = minDim < 48 ? 9 : 15;
+  const haloOuterR = redOuterR + 2;
+
+  const y0 = Math.max(0, cy - haloOuterR - 6);
+  const y1 = Math.min(height - 1, cy + haloOuterR + 6);
+  const x0 = Math.max(0, cx - haloOuterR - 6);
+  const x1 = Math.min(width - 1, cx + haloOuterR + 6);
+
+  for (let py = y0; py <= y1; py++) {
+    const dy = py - cy;
+    for (let px = x0; px <= x1; px++) {
+      const dx = px - cx;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= innerR && dist <= redOuterR) {
+        setRgbaPixel(rgba, width, height, px, py, 239, 68, 68);
+      } else if (
+        (dist >= innerR - 1.5 && dist < innerR) ||
+        (dist > redOuterR && dist <= haloOuterR)
+      ) {
+        setRgbaPixel(rgba, width, height, px, py, 255, 255, 255);
+      }
+    }
+  }
+
+  const tickStart = haloOuterR + 1;
+  const tickLen = minDim < 48 ? 4 : 6;
+  fillRgbaRect(rgba, width, height, cx - 1, cy - tickStart - tickLen, 3, tickLen, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx, cy - tickStart - tickLen, 1, tickLen, 239, 68, 68);
+  fillRgbaRect(rgba, width, height, cx - 1, cy + tickStart, 3, tickLen, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx, cy + tickStart, 1, tickLen, 239, 68, 68);
+  fillRgbaRect(rgba, width, height, cx - tickStart - tickLen, cy - 1, tickLen, 3, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx - tickStart - tickLen, cy, tickLen, 1, 239, 68, 68);
+  fillRgbaRect(rgba, width, height, cx + tickStart, cy - 1, tickLen, 3, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx + tickStart, cy, tickLen, 1, 239, 68, 68);
+}
+
+/**
+ * Draws a crisp high-contrast outline around an area selection box without hiding
+ * any pixels inside the box.
+ */
+export function drawAreaBoxOnRgba(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number
+): void {
+  const x = Math.max(2, Math.min(width - 4, Math.round(boxX)));
+  const y = Math.max(2, Math.min(height - 4, Math.round(boxY)));
+  const w = Math.max(2, Math.min(width - x - 2, Math.round(boxW)));
+  const h = Math.max(2, Math.min(height - y - 2, Math.round(boxH)));
+
+  strokeRgbaRect(rgba, width, height, x - 3, y - 3, w + 6, h + 6, 1, 255, 255, 255);
+  strokeRgbaRect(rgba, width, height, x - 2, y - 2, w + 4, h + 4, 2, 239, 68, 68);
+}
+
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
 const MAX_JPEG_DECODE_PIXELS = 25_000_000;
@@ -1297,7 +1434,7 @@ function getAvailableExternalDecoders(): Array<{ cmd: string; kind: "sips" | "ff
 
 function parseJpegOrientedHeader(
   buf: Buffer
-): { width: number; height: number; orientation: number } | null {
+): { rawWidth: number; rawHeight: number; width: number; height: number; orientation: number } | null {
   if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
   let offset = 2;
   let rawWidth = 0;
@@ -1334,9 +1471,204 @@ function parseJpegOrientedHeader(
   if (rawWidth <= 0 || rawHeight <= 0) return null;
   const swapped = orientation >= 5 && orientation <= 8;
   return {
+    rawWidth,
+    rawHeight,
     width: swapped ? rawHeight : rawWidth,
     height: swapped ? rawWidth : rawHeight,
     orientation,
+  };
+}
+
+export function decodePngToRgba(
+  pngBuffer: Buffer
+): { width: number; height: number; rgba: Buffer } | null {
+  if (pngBuffer.length < 33 || !pngBuffer.subarray(0, 8).equals(PNG_SIG)) return null;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  let plte: Buffer | null = null;
+  let trns: Buffer | null = null;
+  const idatChunks: Buffer[] = [];
+
+  let offset = 8;
+  while (offset + 12 <= pngBuffer.length) {
+    const length = pngBuffer.readUInt32BE(offset);
+    const type = pngBuffer.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > pngBuffer.length) return null;
+    if (type === "IHDR") {
+      if (length !== 13) return null;
+      width = pngBuffer.readUInt32BE(dataStart);
+      height = pngBuffer.readUInt32BE(dataStart + 4);
+      bitDepth = pngBuffer[dataStart + 8];
+      colorType = pngBuffer[dataStart + 9];
+      interlace = pngBuffer[dataStart + 12];
+    } else if (type === "PLTE") {
+      plte = pngBuffer.subarray(dataStart, dataEnd);
+    } else if (type === "tRNS") {
+      trns = pngBuffer.subarray(dataStart, dataEnd);
+    } else if (type === "IDAT") {
+      idatChunks.push(pngBuffer.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  if (width <= 0 || height <= 0 || interlace !== 0 || bitDepth !== 8 || idatChunks.length === 0) {
+    return null;
+  }
+  const channels =
+    colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
+  if (channels === 0) return null;
+  if (colorType === 3 && !plte) return null;
+
+  let inflated: Buffer;
+  try {
+    inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  } catch {
+    return null;
+  }
+  const stride = width * channels;
+  if (inflated.length < (stride + 1) * height) return null;
+
+  const prevRow = Buffer.alloc(stride);
+  const curRow = Buffer.alloc(stride);
+  const rgba = Buffer.alloc(width * height * 4);
+
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (stride + 1);
+    const filter = inflated[rowOff];
+    for (let i = 0; i < stride; i++) {
+      const raw = inflated[rowOff + 1 + i];
+      const a = i >= channels ? curRow[i - channels] : 0;
+      const b = prevRow[i];
+      const c = i >= channels ? prevRow[i - channels] : 0;
+      let val: number;
+      if (filter === 0) val = raw;
+      else if (filter === 1) val = (raw + a) & 0xff;
+      else if (filter === 2) val = (raw + b) & 0xff;
+      else if (filter === 3) val = (raw + ((a + b) >>> 1)) & 0xff;
+      else if (filter === 4) val = (raw + paethPredictor(a, b, c)) & 0xff;
+      else return null;
+      curRow[i] = val;
+    }
+    const outRowOff = y * width * 4;
+    if (colorType === 6) {
+      curRow.copy(rgba, outRowOff);
+    } else if (colorType === 2) {
+      for (let x = 0; x < width; x++) {
+        rgba[outRowOff + x * 4] = curRow[x * 3];
+        rgba[outRowOff + x * 4 + 1] = curRow[x * 3 + 1];
+        rgba[outRowOff + x * 4 + 2] = curRow[x * 3 + 2];
+        rgba[outRowOff + x * 4 + 3] = 255;
+      }
+    } else if (colorType === 0) {
+      for (let x = 0; x < width; x++) {
+        const g = curRow[x];
+        rgba[outRowOff + x * 4] = g;
+        rgba[outRowOff + x * 4 + 1] = g;
+        rgba[outRowOff + x * 4 + 2] = g;
+        rgba[outRowOff + x * 4 + 3] = 255;
+      }
+    } else if (colorType === 4) {
+      for (let x = 0; x < width; x++) {
+        const g = curRow[x * 2];
+        rgba[outRowOff + x * 4] = g;
+        rgba[outRowOff + x * 4 + 1] = g;
+        rgba[outRowOff + x * 4 + 2] = g;
+        rgba[outRowOff + x * 4 + 3] = curRow[x * 2 + 1];
+      }
+    } else if (colorType === 3 && plte) {
+      for (let x = 0; x < width; x++) {
+        const idx = curRow[x];
+        const pOff = idx * 3;
+        rgba[outRowOff + x * 4] = pOff + 2 < plte.length ? plte[pOff] : 0;
+        rgba[outRowOff + x * 4 + 1] = pOff + 2 < plte.length ? plte[pOff + 1] : 0;
+        rgba[outRowOff + x * 4 + 2] = pOff + 2 < plte.length ? plte[pOff + 2] : 0;
+        rgba[outRowOff + x * 4 + 3] = trns && idx < trns.length ? trns[idx] : 255;
+      }
+    }
+    curRow.copy(prevRow);
+  }
+  return { width, height, rgba };
+}
+
+export function encodeRgbaToPng(rgba: Buffer, width: number, height: number): Buffer {
+  const rowBytes = width * 4;
+  const outRaw = Buffer.alloc((rowBytes + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const outOff = y * (rowBytes + 1);
+    outRaw[outOff] = 0;
+    rgba.copy(outRaw, outOff + 1, y * rowBytes, (y + 1) * rowBytes);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const compressed = zlib.deflateSync(outRaw, { level: 6 });
+  return Buffer.concat([
+    PNG_SIG,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function orientRgbaBuffer(
+  rawRgba: Buffer,
+  rawW: number,
+  rawH: number,
+  orientation: number
+): { width: number; height: number; rgba: Buffer } {
+  if (orientation <= 1 || orientation > 8) {
+    return { width: rawW, height: rawH, rgba: rawRgba };
+  }
+  const swapped = orientation >= 5 && orientation <= 8;
+  const outW = swapped ? rawH : rawW;
+  const outH = swapped ? rawW : rawH;
+  const out = Buffer.alloc(outW * outH * 4);
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const [rx, ry] = mapOrientedToRaw(x, y, rawW, rawH, orientation);
+      const srcOff = (ry * rawW + rx) * 4;
+      const dstOff = (y * outW + x) * 4;
+      out[dstOff] = rawRgba[srcOff];
+      out[dstOff + 1] = rawRgba[srcOff + 1];
+      out[dstOff + 2] = rawRgba[srcOff + 2];
+      out[dstOff + 3] = rawRgba[srcOff + 3];
+    }
+  }
+  return { width: outW, height: outH, rgba: out };
+}
+
+function mapOrientedBoundsToRaw(
+  bounds: CropBounds,
+  rawWidth: number,
+  rawHeight: number,
+  orientation: number
+): CropBounds {
+  if (orientation <= 1 || orientation > 8) return bounds;
+  const [rx0, ry0] = mapOrientedToRaw(bounds.x, bounds.y, rawWidth, rawHeight, orientation);
+  const [rx1, ry1] = mapOrientedToRaw(
+    bounds.x + bounds.width - 1,
+    bounds.y + bounds.height - 1,
+    rawWidth,
+    rawHeight,
+    orientation
+  );
+  return {
+    x: Math.min(rx0, rx1),
+    y: Math.min(ry0, ry1),
+    width: Math.abs(rx1 - rx0) + 1,
+    height: Math.abs(ry1 - ry0) + 1,
   };
 }
 
@@ -1361,32 +1693,115 @@ function exifOrientationToFfmpegFilter(orientation: number): string | null {
   }
 }
 
+export function trySipsRasterCrop(
+  sourcePath: string,
+  cropFilePath: string,
+  bounds: CropBounds,
+  exifOrientation = 1,
+  rawDims?: { width: number; height: number } | null
+): boolean {
+  if (process.platform !== "darwin" || !fs.existsSync("/usr/bin/sips")) return false;
+  // sips operates in raw, unrotated pixel coordinates and ignores EXIF orientation.
+  // If orientation != 1 and we don't know raw dimensions, refuse rather than producing a wrong crop.
+  if (exifOrientation !== 1 && (!rawDims || rawDims.width <= 0 || rawDims.height <= 0)) {
+    return false;
+  }
+  const rawBounds =
+    exifOrientation !== 1 && rawDims
+      ? mapOrientedBoundsToRaw(bounds, rawDims.width, rawDims.height, exifOrientation)
+      : bounds;
+
+  const tmpPath = `${cropFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.png`;
+  try {
+    // macOS `sips --cropOffset` mishandles zero offsets (0 0 silently centers; y 0 can skip cropping).
+    // Whenever either offset is 0 and we need a sub-crop, convert to PNG via sips and crop in pure JS.
+    const needsZeroOffsetWorkaround =
+      (rawBounds.x === 0 || rawBounds.y === 0) &&
+      (!rawDims || rawBounds.width < rawDims.width || rawBounds.height < rawDims.height);
+
+    if (needsZeroOffsetWorkaround) {
+      execFileSync("/usr/bin/sips", ["-s", "format", "png", sourcePath, "--out", tmpPath], {
+        stdio: "ignore",
+        timeout: 8000,
+      });
+      const fullPng = fs.readFileSync(tmpPath);
+      const croppedPng = cropPngBuffer(fullPng, rawBounds);
+      if (!croppedPng) return false;
+      if (exifOrientation !== 1) {
+        const decoded = decodePngToRgba(croppedPng);
+        if (!decoded) return false;
+        const oriented = orientRgbaBuffer(decoded.rgba, decoded.width, decoded.height, exifOrientation);
+        const finalPng = encodeRgbaToPng(oriented.rgba, oriented.width, oriented.height);
+        writeBufferAtomically(cropFilePath, finalPng);
+      } else {
+        writeBufferAtomically(cropFilePath, croppedPng);
+      }
+      return isValidPngFile(cropFilePath, bounds);
+    }
+
+    const args = [
+      "-c",
+      String(rawBounds.height),
+      String(rawBounds.width),
+      "--cropOffset",
+      String(rawBounds.y),
+      String(rawBounds.x),
+      "-s",
+      "format",
+      "png",
+      sourcePath,
+      "--out",
+      tmpPath,
+    ];
+    execFileSync("/usr/bin/sips", args, { stdio: "ignore", timeout: 5000 });
+    if (!isValidPngFile(tmpPath, rawBounds)) return false;
+
+    if (exifOrientation !== 1) {
+      const rawPng = fs.readFileSync(tmpPath);
+      const decoded = decodePngToRgba(rawPng);
+      if (!decoded) return false;
+      const oriented = orientRgbaBuffer(decoded.rgba, decoded.width, decoded.height, exifOrientation);
+      const finalPng = encodeRgbaToPng(oriented.rgba, oriented.width, oriented.height);
+      writeBufferAtomically(cropFilePath, finalPng);
+      return isValidPngFile(cropFilePath, bounds);
+    }
+
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore
+    }
+    fs.renameSync(tmpPath, cropFilePath);
+    return isValidPngFile(cropFilePath, bounds);
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function tryExternalRasterCrop(
   sourcePath: string,
   cropFilePath: string,
   bounds: CropBounds,
-  exifOrientation = 1
+  exifOrientation = 1,
+  rawDims?: { width: number; height: number } | null
 ): boolean {
   const decoders = getAvailableExternalDecoders();
   for (const dec of decoders) {
+    if (dec.kind === "sips") {
+      if (trySipsRasterCrop(sourcePath, cropFilePath, bounds, exifOrientation, rawDims)) {
+        return true;
+      }
+      continue;
+    }
     const tmpPath = `${cropFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.png`;
     let args: string[];
-    if (dec.kind === "sips") {
-      args = [
-        "-c",
-        String(bounds.height),
-        String(bounds.width),
-        "--cropOffset",
-        String(bounds.y),
-        String(bounds.x),
-        "-s",
-        "format",
-        "png",
-        sourcePath,
-        "--out",
-        tmpPath,
-      ];
-    } else if (dec.kind === "ffmpeg") {
+    if (dec.kind === "ffmpeg") {
       const orientFilter = exifOrientationToFfmpegFilter(exifOrientation);
       const cropFilter = `crop=${bounds.width}:${bounds.height}:${bounds.x}:${bounds.y}:exact=1`;
       args = [
@@ -1525,6 +1940,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
   let effectiveWidth = opts.naturalWidth;
   let effectiveHeight = opts.naturalHeight;
   let jpegOrientation = 1;
+  let jpegRawDims: { width: number; height: number } | null = null;
   let jpegFileBuf: Buffer | null = null;
 
   // Resolve EXIF-oriented JPEG dimensions before computing crop bounds and cache keys
@@ -1534,6 +1950,8 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     if (cachedDecoded?.status === "ok") {
       effectiveWidth = cachedDecoded.frame.width;
       effectiveHeight = cachedDecoded.frame.height;
+      jpegOrientation = cachedDecoded.frame.orientation;
+      jpegRawDims = { width: cachedDecoded.frame.rawWidth, height: cachedDecoded.frame.rawHeight };
     } else {
       try {
         if (fs.statSync(sourcePath).isFile()) {
@@ -1543,6 +1961,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
             effectiveWidth = oriented.width;
             effectiveHeight = oriented.height;
             jpegOrientation = oriented.orientation;
+            jpegRawDims = { width: oriented.rawWidth, height: oriented.rawHeight };
           }
         }
       } catch {
@@ -1565,12 +1984,64 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     };
   }
 
+  const isArea =
+    opts.width != null &&
+    opts.height != null &&
+    Number.isFinite(opts.width) &&
+    Number.isFinite(opts.height) &&
+    opts.width > 0 &&
+    opts.height > 0;
+  const markerSpec = isArea
+    ? {
+        kind: "area" as const,
+        x: Math.round((opts.x / 100) * effectiveWidth) - bounds.x,
+        y: Math.round((opts.y / 100) * effectiveHeight) - bounds.y,
+        width: Math.max(1, Math.round((opts.width! / 100) * effectiveWidth)),
+        height: Math.max(1, Math.round((opts.height! / 100) * effectiveHeight)),
+      }
+    : {
+        kind: "pin" as const,
+        x: Math.round((opts.x / 100) * effectiveWidth) - bounds.x,
+        y: Math.round((opts.y / 100) * effectiveHeight) - bounds.y,
+      };
+
+  const applyMarkerToPng = (pngBuf: Buffer): Buffer => {
+    const decoded = decodePngToRgba(pngBuf);
+    if (!decoded) return pngBuf;
+    if (markerSpec.kind === "area") {
+      drawAreaBoxOnRgba(
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+        markerSpec.x,
+        markerSpec.y,
+        markerSpec.width,
+        markerSpec.height
+      );
+    } else {
+      drawPinMarkerOnRgba(decoded.rgba, decoded.width, decoded.height, markerSpec.x, markerSpec.y);
+    }
+    return encodeRgbaToPng(decoded.rgba, decoded.width, decoded.height);
+  };
+
+  const applyMarkerToFile = (filePath: string): void => {
+    const raw = fs.readFileSync(filePath);
+    const marked = applyMarkerToPng(raw);
+    writeBufferAtomically(filePath, marked);
+  };
+
+  const markerKey =
+    markerSpec.kind === "area"
+      ? `area:${markerSpec.x},${markerSpec.y},${markerSpec.width},${markerSpec.height}`
+      : `pin:${markerSpec.x},${markerSpec.y}`;
+
+  // Versioned cache key (`m2`) automatically busts legacy unmarked `crop-*.png` files
   const key = crypto
     .createHash("sha256")
-    .update(`${opts.assetFilename}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}`)
+    .update(`m2:${opts.assetFilename}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}:${markerKey}`)
     .digest("hex")
     .slice(0, 16);
-  const cropFilePath = path.join(opts.cropsDir, `crop-${key}.png`);
+  const cropFilePath = path.join(opts.cropsDir, `crop-m2-${key}.png`);
   if (isValidPngFile(cropFilePath, bounds)) {
     return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
   }
@@ -1607,7 +2078,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       const buf = fs.readFileSync(sourcePath);
       const cropped = cropPngBuffer(buf, bounds);
       if (cropped) {
-        writeBufferAtomically(cropFilePath, cropped);
+        writeBufferAtomically(cropFilePath, applyMarkerToPng(cropped));
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       // Only fall back to external tools for valid-but-unsupported PNG features (e.g. Adam7 interlacing),
@@ -1617,6 +2088,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
         buf.subarray(0, 8).equals(PNG_SIG) &&
         buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK);
       if (looksCompletePng && !opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+        applyMarkerToFile(cropFilePath);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = "Failed to decode PNG image";
@@ -1636,7 +2108,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       if (decodedResult.status === "ok") {
         const decoded = cropDecodedJpegFrameToRgb(decodedResult.frame, bounds);
         const cropped = encodeRgbToPng(decoded.rgb, decoded.width, decoded.height);
-        writeBufferAtomically(cropFilePath, cropped);
+        writeBufferAtomically(cropFilePath, applyMarkerToPng(cropped));
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       // Only use external fallback for valid-but-unsupported JPEG encodings (e.g. 12-bit, arithmetic, >budget).
@@ -1644,8 +2116,9 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       if (
         decodedResult.status === "unsupported" &&
         !opts.disableExternalDecoders &&
-        tryExternalRasterCrop(sourcePath, cropFilePath, bounds, jpegOrientation)
+        tryExternalRasterCrop(sourcePath, cropFilePath, bounds, jpegOrientation, jpegRawDims)
       ) {
+        applyMarkerToFile(cropFilePath);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = decodedResult.reason || "Failed to decode JPEG image";
@@ -1659,6 +2132,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     }
 
     if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+      applyMarkerToFile(cropFilePath);
       return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
     }
 

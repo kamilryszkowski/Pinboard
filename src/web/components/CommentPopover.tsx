@@ -1,7 +1,8 @@
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
-import { Check, ImagePlus, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
-import type { CanvasItem, CommentAttachment, CommentThread } from "../../shared/types.js";
+import { Check, ImagePlus, Link2, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
+import type { CanvasItem, CommentAttachment, CommentThread, LinkedCommentSummary } from "../../shared/types.js";
+import { api } from "../api.js";
 import { isSupportedImageFile, MOD_KEY, readFileAsDataUrl, SUPPORTED_IMAGE_ACCEPT } from "../utils.js";
 
 export interface PendingAttachment {
@@ -36,6 +37,7 @@ export function hasDraftContent(
 }
 
 interface CommentPopoverProps {
+  projectId: string;
   draftPin: DraftPin | null;
   activeComment: CommentThread | null;
   anchorScreen: { x: number; y: number } | null;
@@ -47,13 +49,21 @@ interface CommentPopoverProps {
   onCreateComment: (
     draft: DraftPin,
     body: string,
-    attachments: PendingAttachment[]
+    attachments: PendingAttachment[],
+    opts?: { appliesEverywhere?: boolean; raisedBeforeCommentId?: string | null }
   ) => Promise<void>;
   onReply: (commentId: string, body: string, attachments: PendingAttachment[]) => Promise<void>;
   onUpdateComment: (
     commentId: string,
-    patch: { body?: string; status?: "open" | "resolved" }
+    patch: {
+      body?: string;
+      status?: "open" | "resolved";
+      appliesEverywhere?: boolean;
+      raisedBeforeCommentId?: string | null;
+    }
   ) => Promise<void>;
+  onAcceptComment: (commentId: string) => Promise<void>;
+  onOpenReview?: (commentId: string) => void;
   onDeleteComment: (commentId: string) => Promise<void>;
   onUpdateReply: (replyId: string, body: string) => Promise<void>;
   onDeleteReply: (replyId: string) => Promise<void>;
@@ -118,6 +128,7 @@ function formatTime(iso: string): string {
 }
 
 export const CommentPopover: React.FC<CommentPopoverProps> = ({
+  projectId,
   draftPin,
   activeComment,
   anchorScreen,
@@ -129,6 +140,8 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   onCreateComment,
   onReply,
   onUpdateComment,
+  onAcceptComment,
+  onOpenReview,
   onDeleteComment,
   onUpdateReply,
   onDeleteReply,
@@ -141,6 +154,11 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
   const [editText, setEditText] = useState("");
   const [busy, setBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
+  const [draftEverywhere, setDraftEverywhere] = useState(false);
+  const [draftRaisedBefore, setDraftRaisedBefore] = useState<LinkedCommentSummary | null>(null);
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const [linkQuery, setLinkQuery] = useState("");
+  const [linkResults, setLinkResults] = useState<LinkedCommentSummary[]>([]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -153,6 +171,11 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     setEditingId(null);
     setEditText("");
     setDropActive(false);
+    setDraftEverywhere(false);
+    setDraftRaisedBefore(null);
+    setLinkPickerOpen(false);
+    setLinkQuery("");
+    setLinkResults([]);
     const t = setTimeout(() => {
       const el = inputRef.current;
       if (!el) return;
@@ -162,6 +185,25 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
     }, 20);
     return () => clearTimeout(t);
   }, [popoverKey]);
+
+  useEffect(() => {
+    if (!linkPickerOpen || !projectId) return;
+    let cancelled = false;
+    const t = setTimeout(() => {
+      void api
+        .searchProjectComments(projectId, linkQuery, activeComment?.id)
+        .then((res) => {
+          if (!cancelled) setLinkResults(res.comments);
+        })
+        .catch(() => {
+          if (!cancelled) setLinkResults([]);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [linkPickerOpen, linkQuery, projectId, activeComment?.id]);
 
   if (!draftPin && !activeComment) return null;
 
@@ -273,7 +315,10 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
       if (!hasContent || busy) return;
       setBusy(true);
       try {
-        await onCreateComment(draftPin, draftBody.trim(), draftPin.attachments);
+        await onCreateComment(draftPin, draftBody.trim(), draftPin.attachments, {
+          appliesEverywhere: draftEverywhere,
+          raisedBeforeCommentId: draftRaisedBefore?.id ?? null,
+        });
       } catch (err) {
         onError?.(err instanceof Error ? err.message : "Failed to post comment");
       } finally {
@@ -372,6 +417,72 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
               draftPin.id,
               draftPin.attachments.filter((a) => a.id !== attId)
             )
+          )}
+          <div className="pop-options-row">
+            <label className="pop-checkbox">
+              <input
+                type="checkbox"
+                checked={draftEverywhere}
+                onChange={(e) => setDraftEverywhere(e.target.checked)}
+              />
+              <span>Applies everywhere</span>
+            </label>
+            <button
+              type="button"
+              className="clist-inline-btn"
+              onClick={() => setLinkPickerOpen((v) => !v)}
+            >
+              <Link2 size={11} /> {draftRaisedBefore ? `Linked #${draftRaisedBefore.number}` : "Raised before"}
+            </button>
+          </div>
+          {draftRaisedBefore && (
+            <div className="pop-linked-chip">
+              <span>
+                #{draftRaisedBefore.number} ({draftRaisedBefore.pageTitle}): {draftRaisedBefore.body.slice(0, 50)}
+              </span>
+              <button
+                type="button"
+                className="mini-icon-btn"
+                onClick={() => setDraftRaisedBefore(null)}
+                aria-label="Clear link"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+          {linkPickerOpen && (
+            <div className="pop-link-picker">
+              <input
+                type="text"
+                className="pop-link-input"
+                placeholder="Search project comments (#num or text)..."
+                value={linkQuery}
+                onChange={(e) => setLinkQuery(e.target.value)}
+                autoFocus
+              />
+              <div className="pop-link-list">
+                {linkResults.length === 0 ? (
+                  <div className="pop-link-empty">No matching comments</div>
+                ) : (
+                  linkResults.slice(0, 6).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="pop-link-option"
+                      onClick={() => {
+                        setDraftRaisedBefore(item);
+                        setLinkPickerOpen(false);
+                      }}
+                    >
+                      <strong>
+                        #{item.number} · {item.pageTitle}
+                      </strong>
+                      <span>{item.body.slice(0, 65)}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
           )}
           <div className="pop-foot">
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -558,7 +669,159 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           </div>
           {renderMessage(activeComment)}
           {renderAttachments(activeComment.attachments)}
+          <div className="pop-options-row" style={{ marginTop: 6 }}>
+            <label className="pop-checkbox">
+              <input
+                type="checkbox"
+                checked={Boolean(activeComment.appliesEverywhere)}
+                disabled={busy}
+                onChange={(e) =>
+                  void onUpdateComment(activeComment.id, { appliesEverywhere: e.target.checked })
+                }
+              />
+              <span>Applies everywhere</span>
+            </label>
+            <button
+              type="button"
+              className="clist-inline-btn"
+              onClick={() => setLinkPickerOpen((v) => !v)}
+            >
+              <Link2 size={11} />{" "}
+              {activeComment.raisedBefore ? `Linked #${activeComment.raisedBefore.number}` : "Raised before"}
+            </button>
+          </div>
+          {linkPickerOpen && (
+            <div className="pop-link-picker">
+              <input
+                type="text"
+                className="pop-link-input"
+                placeholder="Search project comments (#num or text)..."
+                value={linkQuery}
+                onChange={(e) => setLinkQuery(e.target.value)}
+                autoFocus
+              />
+              <div className="pop-link-list">
+                {activeComment.raisedBefore && (
+                  <button
+                    type="button"
+                    className="pop-link-option"
+                    onClick={() => {
+                      setLinkPickerOpen(false);
+                      void onUpdateComment(activeComment.id, { raisedBeforeCommentId: null });
+                    }}
+                  >
+                    <strong>Unlink current reference</strong>
+                  </button>
+                )}
+                {linkResults.length === 0 ? (
+                  <div className="pop-link-empty">No matching comments</div>
+                ) : (
+                  linkResults.slice(0, 6).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="pop-link-option"
+                      onClick={() => {
+                        setLinkPickerOpen(false);
+                        void onUpdateComment(activeComment.id, { raisedBeforeCommentId: item.id });
+                      }}
+                    >
+                      <strong>
+                        #{item.number} · {item.pageTitle}
+                      </strong>
+                      <span>{item.body.slice(0, 65)}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+          {activeComment.raisedBefore && (
+            <div className="pop-linked-history">
+              <div className="pop-linked-title">
+                Raised before · #{activeComment.raisedBefore.number} on {activeComment.raisedBefore.pageTitle} ({activeComment.raisedBefore.status})
+              </div>
+              <div className="pop-linked-body">{activeComment.raisedBefore.body}</div>
+              {activeComment.raisedBefore.replies.slice(-2).map((lr) => (
+                <div key={lr.id} className="pop-linked-reply">
+                  {lr.author}: {lr.body}
+                </div>
+              ))}
+            </div>
+          )}
+          {activeComment.raisedAgainBy && activeComment.raisedAgainBy.length > 0 && (
+            <div className="pop-linked-history">
+              <div className="pop-linked-title">
+                Raised again in {activeComment.raisedAgainBy.length} later thread(s)
+              </div>
+              {activeComment.raisedAgainBy.map((again) => (
+                <div key={again.id} className="pop-linked-reply">
+                  #{again.number} on {again.pageTitle}: {again.body.slice(0, 80)}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
+
+        {activeComment.currentOutcome && (
+          <div className="pop-outcome-box">
+            <div className="pop-outcome-head">
+              <strong>
+                {activeComment.status === "resolved" && activeComment.resolvedByType === "ai" && !activeComment.acceptedAt
+                  ? "Resolved by AI"
+                  : activeComment.currentOutcome.outcome === "partial" ||
+                      activeComment.currentOutcome.outcome === "disagree" ||
+                      activeComment.currentOutcome.outcome === "question"
+                    ? `Needs you · ${activeComment.currentOutcome.outcome}`
+                    : `Outcome: ${activeComment.currentOutcome.outcome}`}
+              </strong>
+              <span>{activeComment.currentOutcome.author}</span>
+            </div>
+            <div className="msg-text">{activeComment.currentOutcome.explanation}</div>
+            {activeComment.currentVerification && (
+              <div className="pop-ver-line">
+                <span>
+                  {activeComment.currentVerification.verdict} ·{" "}
+                  {activeComment.currentVerification.isIndependent ? "Independently checked" : "Self-checked"}
+                </span>
+                <div>{activeComment.currentVerification.observation}</div>
+              </div>
+            )}
+            <div className="pop-outcome-actions">
+              {activeComment.status === "resolved" &&
+                activeComment.resolvedByType === "ai" &&
+                !activeComment.acceptedAt && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy}
+                      onClick={() => void onAcceptComment(activeComment.id)}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() => void onUpdateComment(activeComment.id, { status: "open" })}
+                    >
+                      Not fixed
+                    </button>
+                  </>
+                )}
+              {onOpenReview && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onOpenReview(activeComment.id)}
+                >
+                  Review crops
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {activeComment.replies.map((rep) => (
           <div className="msg-block" key={rep.id}>

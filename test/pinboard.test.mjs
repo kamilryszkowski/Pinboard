@@ -216,7 +216,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.equal(pageList.pages[1].slug, "pr-206-admin-panel");
   });
 
-  it("performs full comment CRUD, supports global open-comment lookup, and persists history", () => {
+  it("performs full comment CRUD, supports global open-comment lookup, and persists history", async () => {
     // Get image item ID on marketing page
     const pageExport = runCli(
       ["export", "--project", "AcmeApp", "--page", "pr-206-marketing", "--format", "json"],
@@ -262,7 +262,32 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.equal(globalOpen.comments[0].id, created.comment.id);
     assert.equal(globalOpen.comments[0].pageSlug, "pr-206-marketing");
 
-    // 3. AI replies and resolves
+    // 3. AI records outcome + passing verification, then replies and resolves
+    const apiBase = `http://localhost:${testPort}`;
+    const outRes = await fetch(`${apiBase}/api/comments/${created.comment.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Updated font-weight from 600 to 700",
+        noVisualReason: "Verified in CSS unit test",
+        author: "AI (Antigravity)",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(outRes.status, 201);
+    const verRes = await fetch(`${apiBase}/api/comments/${created.comment.id}/verifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: "pass",
+        observation: "Confirmed font-weight: 700 in compiled CSS",
+        author: "Reviewer",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(verRes.status, 201);
+
     const replied = runCli(
       [
         "comments",
@@ -285,7 +310,18 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.equal(reopened.comment.status, "open");
 
     const edited = runCli(
-      ["comments", "edit", created.comment.id, "--body", "Make headline 700 + tighter tracking", "--json"],
+      [
+        "comments",
+        "edit",
+        created.comment.id,
+        "--body",
+        "Make headline 700 + tighter tracking",
+        "--author",
+        "Alex",
+        "--actor-type",
+        "human",
+        "--json",
+      ],
       { json: true }
     );
     assert.equal(edited.comment.body, "Make headline 700 + tighter tracking");
@@ -303,7 +339,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.ok(actions.includes("updated"));
 
     // 6. Delete comment and confirm history retains deleted record
-    runCli(["comments", "delete", created.comment.id, "--json"], { json: true });
+    runCli(["comments", "delete", created.comment.id, "--author", "Alex", "--actor-type", "human", "--json"], { json: true });
     const afterDelete = runCli(
       ["comments", "list", "--project", "AcmeApp", "--page", "pr-206-marketing", "--status", "all", "--json"],
       { json: true }
@@ -833,6 +869,27 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       ],
       { json: true }
     );
+    await fetch(`${baseUrl}/api/comments/${created.comment.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Handled boolean flag test",
+        noVisualReason: "CLI flag verification test",
+        author: "AI (Claude Code)",
+        actorType: "ai",
+      }),
+    });
+    await fetch(`${baseUrl}/api/comments/${created.comment.id}/verifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: "pass",
+        observation: "Verified boolean flag handling",
+        author: "Verifier",
+        actorType: "ai",
+      }),
+    });
     const replied = runCli(
       [
         "comments",

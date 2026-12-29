@@ -21,6 +21,8 @@ export interface Page {
   title: string;
   description: string | null;
   sortOrder: number;
+  archivedAt?: string | null;
+  archivedBy?: string | null;
   createdAt: string;
   updatedAt: string;
   openCommentCount?: number;
@@ -139,7 +141,76 @@ export interface CommentReply {
 
 export type CommentStatus = "open" | "resolved";
 
-export type RevisionRoundStatus = "submitted" | "claimed" | "completed" | "cancelled";
+export type CommentOutcomeKind = "done" | "partial" | "disagree" | "question";
+
+export type CommentVerificationVerdict = "pass" | "fail";
+
+export interface EvidenceBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SlotCheckEntry {
+  slotKey: string;
+  itemId?: string | null;
+  revisionId?: string | null;
+  note?: string | null;
+}
+
+export interface CommentOutcome {
+  id: string;
+  commentId: string;
+  outcome: CommentOutcomeKind;
+  explanation: string;
+  evidenceRevisionId: string | null;
+  evidenceItemId: string | null;
+  evidenceSlotKey: string | null;
+  evidenceBox: EvidenceBox | null;
+  noVisualReason: string | null;
+  slotsChecked: SlotCheckEntry[] | null;
+  author: string;
+  authorType: ActorType;
+  commitSha: string | null;
+  staleAt: string | null;
+  staleReason: string | null;
+  isStale: boolean;
+  createdAt: string;
+}
+
+export interface CommentVerification {
+  id: string;
+  commentId: string;
+  outcomeId: string;
+  verdict: CommentVerificationVerdict;
+  observation: string;
+  evidenceRevisionId: string | null;
+  author: string;
+  authorType: ActorType;
+  isIndependent: boolean;
+  staleAt: string | null;
+  staleReason: string | null;
+  isStale: boolean;
+  createdAt: string;
+}
+
+export interface LinkedCommentSummary {
+  id: string;
+  number: number;
+  pageId: string;
+  pageSlug: string;
+  pagePath: string;
+  pageTitle: string;
+  body: string;
+  status: CommentStatus;
+  author: string;
+  authorType: ActorType;
+  createdAt: string;
+  replies: CommentReply[];
+}
+
+export type RevisionRoundStatus = "submitted" | "claimed" | "handed_back" | "completed" | "cancelled";
 
 export interface RevisionRound {
   id: string;
@@ -190,6 +261,8 @@ export interface CommentThread {
   pixelWidth?: number | null;
   pixelHeight?: number | null;
   cropFilePath?: string | null;
+  beforeCropFilePath?: string | null;
+  afterCropFilePath?: string | null;
   cropBounds?: CropBounds | null;
   cropUnavailableReason?: string | null;
   itemTitle?: string | null;
@@ -206,11 +279,82 @@ export interface CommentThread {
   attachments: CommentAttachment[];
   status: CommentStatus;
   resolvedBy: string | null;
+  resolvedByType?: ActorType | null;
   resolvedAt: string | null;
   resolvedCommitSha: string | null;
+  acceptedAt?: string | null;
+  acceptedBy?: string | null;
+  appliesEverywhere?: boolean;
+  raisedBeforeCommentId?: string | null;
+  raisedBefore?: LinkedCommentSummary | null;
+  raisedAgainBy?: LinkedCommentSummary[];
+  currentOutcome?: CommentOutcome | null;
+  outcomes?: CommentOutcome[];
+  currentVerification?: CommentVerification | null;
+  verifications?: CommentVerification[];
   createdAt: string;
   updatedAt: string;
   replies: CommentReply[];
+}
+
+export interface RoundCheckCommentItem {
+  id: string;
+  number: number;
+  itemTitle: string | null;
+  itemSlotKey: string | null;
+  body: string;
+  status: CommentStatus;
+  appliesEverywhere: boolean;
+  outcome: CommentOutcomeKind | null;
+  explanation: string | null;
+  verdict: CommentVerificationVerdict | null;
+  observation: string | null;
+  isIndependent: boolean | null;
+  staleReason: string | null;
+  reason: string;
+}
+
+export interface RoundCheckReport {
+  allResolved: boolean;
+  pageId: string;
+  pageTitle: string;
+  pagePath: string;
+  projectSlug: string;
+  roundId: string | null;
+  roundNumber: number | null;
+  roundStatus: RevisionRoundStatus | null;
+  totals: {
+    total: number;
+    resolved: number;
+    independentlyChecked: number;
+    selfChecked: number;
+    open: number;
+    unanswered: number;
+    partial: number;
+    disagree: number;
+    question: number;
+    unverified: number;
+    failed: number;
+    stale: number;
+    readyToResolve: number;
+  };
+  categories: {
+    unanswered: RoundCheckCommentItem[];
+    partial: RoundCheckCommentItem[];
+    disagree: RoundCheckCommentItem[];
+    question: RoundCheckCommentItem[];
+    unverified: RoundCheckCommentItem[];
+    failed: RoundCheckCommentItem[];
+    stale: RoundCheckCommentItem[];
+    readyToResolve: RoundCheckCommentItem[];
+  };
+  markdown: string;
+}
+
+export interface BulkOperationError {
+  index: number;
+  comment: string | number;
+  error: string;
 }
 
 export interface HistoryEvent {
@@ -241,7 +385,7 @@ export interface PageDetail {
 }
 
 export interface WorkspaceTree {
-  projects: Array<Project & { pages: Page[] }>;
+  projects: Array<Project & { pages: Page[]; archivedPages?: Page[] }>;
 }
 
 export interface ServerEvent {

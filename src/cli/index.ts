@@ -10,13 +10,17 @@ import { getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js"
 import { parseImageMetadata } from "../server/image-meta.js";
 import type {
   ActorType,
+  BulkOperationError,
   CanvasItem,
+  CommentOutcome,
   CommentThread,
+  CommentVerification,
   HistoryEvent,
   Page,
   PageDetail,
   Project,
   RevisionRound,
+  RoundCheckReport,
   Section,
   SectionOverflowReport,
   ServerEvent,
@@ -25,7 +29,15 @@ import type {
 import { buildPagePath, computeDisplaySize, slugify } from "../shared/utils.js";
 import { PINBOARD_VERSION } from "../shared/version.js";
 import { getActor, getBool, getStr, getStrList, type ParsedArgs, parseArgs } from "./args.js";
-import { apiRequest, checkHealth, ensureServerRunning, isMatchingInstance, stopServer } from "./client.js";
+import {
+  apiRequest,
+  checkHealth,
+  ensureServerRunning,
+  isMatchingInstance,
+  resolvePublicBaseUrl,
+  setCachedServerPublicUrl,
+  stopServer,
+} from "./client.js";
 import {
   branchToPageSlug,
   detectRepoContext,
@@ -228,8 +240,14 @@ function validateImageFilesUpFront(
   }
 }
 
-function buildPageUrl(config: PinboardConfig, project: Project, page: Page, query?: Record<string, string>): string {
-  const base = getBaseUrl(config);
+function buildPageUrl(
+  config: PinboardConfig,
+  project: Project,
+  page: Page,
+  query?: Record<string, string>,
+  opts?: { local?: boolean }
+): string {
+  const base = opts?.local ? getBaseUrl(config) : resolvePublicBaseUrl(config);
   const url = new URL(`${base}${buildPagePath(project.slug, page.path)}`);
   if (query) {
     for (const [k, v] of Object.entries(query)) {
@@ -834,9 +852,38 @@ function formatCommentLines(
       : `Canvas @ (${c.x}, ${c.y})`;
     const src = c.itemSourcePath ? ` (${c.itemSourcePath})` : "";
     const commitTag = c.resolvedCommitSha ? ` [${c.resolvedCommitSha.slice(0, 7)}]` : "";
+    const everywhereTag = c.appliesEverywhere ? " [APPLIES EVERYWHERE]" : "";
+    const aiResolvedTag =
+      c.status === "resolved" && c.resolvedByType === "ai" && !c.acceptedAt
+        ? " [RESOLVED BY AI]"
+        : "";
     const prefix = opts?.includePrefix && c.projectName && c.pageTitle ? `[${c.projectName} / ${c.pageTitle}] ` : "";
-    lines.push(`${prefix}#${c.number} [${c.status.toUpperCase()}${commitTag}] (${c.id}) — ${loc}${src}`);
+    lines.push(`${prefix}#${c.number} [${c.status.toUpperCase()}${commitTag}]${aiResolvedTag}${everywhereTag} (${c.id}) — ${loc}${src}`);
     if (c.body) lines.push(`  ${c.author}: ${c.body}`);
+    if (c.currentOutcome) {
+      const staleTag = c.currentOutcome.isStale
+        ? ` [STALE: ${c.currentOutcome.staleReason || "superseded"}]`
+        : "";
+      lines.push(
+        `  [outcome: ${c.currentOutcome.outcome}${staleTag}] ${c.currentOutcome.author}: ${c.currentOutcome.explanation}`
+      );
+    }
+    if (c.currentVerification) {
+      const staleTag = c.currentVerification.isStale
+        ? ` [STALE: ${c.currentVerification.staleReason || "superseded"}]`
+        : "";
+      const checkLabel = c.currentVerification.isIndependent
+        ? "independently checked"
+        : "self-checked";
+      lines.push(
+        `  [verification: ${c.currentVerification.verdict} · ${checkLabel}${staleTag}] ${c.currentVerification.author}: ${c.currentVerification.observation}`
+      );
+    }
+    if (c.raisedBefore) {
+      lines.push(
+        `  [raised before] #${c.raisedBefore.number} on "${c.raisedBefore.pageTitle}" (${c.raisedBefore.id}, ${c.raisedBefore.status}): ${c.raisedBefore.body.slice(0, 80)}`
+      );
+    }
     if (c.cropFilePath) {
       const b = c.cropBounds;
       const bDesc = b ? ` (${b.x},${b.y} ${b.width}x${b.height}px)` : "";
@@ -845,6 +892,9 @@ function formatCommentLines(
       const b = c.cropBounds;
       const bDesc = b ? ` (bounds ${b.x},${b.y} ${b.width}x${b.height}px)` : "";
       lines.push(`  [crop unavailable] ${c.cropUnavailableReason}${bDesc}`);
+    }
+    if (c.afterCropFilePath) {
+      lines.push(`  [after crop] ${c.afterCropFilePath}`);
     }
     for (const att of c.attachments || []) {
       lines.push(`  [attachment] ${att.originalName} (${att.naturalWidth}x${att.naturalHeight}) — ${att.filePath}`);
@@ -2008,19 +2058,106 @@ export async function main(argv: string[]): Promise<void> {
       printHelp();
       return;
     }
+    // ---------- Config ----------
+    if (cmd === "config") {
+      if (sub === "get" || sub === "list" || !sub) {
+        const key = positionals[2];
+        if (key && key !== "public-url" && key !== "publicUrl") {
+          throw new Error(`Unknown config key: ${key} (supported: public-url)`);
+        }
+        const res = await apiRequest<{
+          publicUrl: string | null;
+          persistedPublicUrl: string | null;
+          envPublicUrl: string | null;
+          effectiveBaseUrl: string;
+          localUrl: string;
+        }>(config, "/api/config");
+        const cliPublicUrl = resolvePublicBaseUrl(config, { publicUrl: res.publicUrl });
+        const payload = { ...res, effectiveBaseUrl: cliPublicUrl };
+        if (key) {
+          output(asJson, payload, res.publicUrl || "(not set)");
+        } else {
+          output(
+            asJson,
+            payload,
+            [
+              `public-url: ${res.persistedPublicUrl || "(not set)"}`,
+              ...(process.env.PINBOARD_PUBLIC_URL
+                ? [`PINBOARD_PUBLIC_URL (env): ${process.env.PINBOARD_PUBLIC_URL}`]
+                : []),
+              `effective URL: ${cliPublicUrl}`,
+              `local URL: ${res.localUrl}`,
+            ].join("\n")
+          );
+        }
+        return;
+      }
+      if (sub === "set") {
+        const key = positionals[2];
+        const value = positionals[3];
+        if (key !== "public-url" && key !== "publicUrl") {
+          throw new Error(`Unknown config key: ${key || "(missing)"} (supported: public-url)`);
+        }
+        if (!value) {
+          throw new Error("Usage: `pinboard config set public-url https://host:port`");
+        }
+        const res = await apiRequest<{
+          publicUrl: string | null;
+          persistedPublicUrl: string | null;
+          effectiveBaseUrl: string;
+          localUrl: string;
+        }>(config, "/api/config", {
+          method: "PATCH",
+          body: JSON.stringify({ publicUrl: value }),
+        });
+        setCachedServerPublicUrl(config, res.publicUrl);
+        output(asJson, res, `Set public-url to ${res.persistedPublicUrl}`);
+        return;
+      }
+      if (sub === "unset" || sub === "delete" || sub === "clear") {
+        const key = positionals[2];
+        if (key !== "public-url" && key !== "publicUrl") {
+          throw new Error(`Unknown config key: ${key || "(missing)"} (supported: public-url)`);
+        }
+        const res = await apiRequest<{
+          publicUrl: string | null;
+          persistedPublicUrl: string | null;
+          effectiveBaseUrl: string;
+          localUrl: string;
+        }>(config, "/api/config", {
+          method: "PATCH",
+          body: JSON.stringify({ publicUrl: null }),
+        });
+        setCachedServerPublicUrl(config, res.publicUrl);
+        output(asJson, res, `Cleared public-url (effective URL: ${res.effectiveBaseUrl})`);
+        return;
+      }
+      throw new Error(`Unknown config subcommand: ${sub} (use get, set, unset, list)`);
+    }
+
     // ---------- Server & Browser ----------
     if (cmd === "status") {
       const health = await checkHealth(config);
-      const url = getBaseUrl(config);
+      if (health) setCachedServerPublicUrl(config, health.publicUrl ?? null);
+      const localUrl = getBaseUrl(config);
+      const url = resolvePublicBaseUrl(config, health);
       const matches = health ? isMatchingInstance(health, config) : false;
       output(
         asJson,
-        { running: !!health && matches, portOccupiedByOtherInstance: !!health && !matches, url, health, homeDir: config.homeDir },
+        {
+          running: !!health && matches,
+          portOccupiedByOtherInstance: !!health && !matches,
+          url,
+          localUrl,
+          publicUrl: health?.publicUrl ?? null,
+          health,
+          homeDir: config.homeDir,
+        },
         health
           ? matches
-            ? `Pinboard running at ${url} (pid ${health.pid}, data: ${health.homeDir})`
+            ? `Pinboard running at ${url}${url !== localUrl ? ` (local: ${localUrl})` : ""} (pid ${health.pid}, data: ${health.homeDir})`
             : `Port ${config.port} is occupied by a DIFFERENT Pinboard instance (data: ${health.homeDir}, expected: ${config.homeDir})`
-          : `Pinboard is not running (expected ${url}). Run \`pinboard start\` or any upload command to auto-start.`
+          : `Pinboard is not running (expected ${localUrl}). Run \`pinboard start\` or any upload command to auto-start.`
       );
       return;
     }
@@ -2028,7 +2165,9 @@ export async function main(argv: string[]): Promise<void> {
     if (cmd === "context") {
       const ctx = detectRepoContext();
       const binding = readWorktreeBinding(ctx);
-      const base = getBaseUrl(config);
+      const health = await checkHealth(config);
+      if (health) setCachedServerPublicUrl(config, health.publicUrl ?? null);
+      const base = resolvePublicBaseUrl(config, health);
       const boundUrl = binding ? `${base}${buildPagePath(binding.project, binding.page)}` : null;
       const suggestedPage = binding?.page || (isFeatureBranch(ctx.branch) ? branchToPageSlug(ctx.branch) : null);
       output(
@@ -2086,7 +2225,7 @@ export async function main(argv: string[]): Promise<void> {
         const { project, page } = await resolveExistingProjectAndPage(config, flags, {
           requirePage: !!getStr(flags, "page"),
         });
-        if (page) url = buildPageUrl(config, project, page);
+        if (page) url = buildPageUrl(config, project, page, undefined, { local: true });
         else url = `${getBaseUrl(config)}${buildPagePath(project.slug)}`;
       }
       let parsedOpenUrl: URL;
@@ -2152,14 +2291,18 @@ export async function main(argv: string[]): Promise<void> {
     if (cmd === "page" || cmd === "pages") {
       if (sub === "list" || !sub) {
         const { project } = await resolveExistingProjectAndPage(config, flags);
+        const q = new URLSearchParams();
+        if (getBool(flags, "archived")) q.set("archived", "1");
+        else if (getBool(flags, "include-archived")) q.set("includeArchived", "1");
+        const qs = q.toString();
         const res = await apiRequest<{ project: Project; pages: Page[] }>(
           config,
-          `/api/projects/${encodeURIComponent(project.id)}/pages`
+          `/api/projects/${encodeURIComponent(project.id)}/pages${qs ? `?${qs}` : ""}`
         );
         const lines = res.pages.length
           ? res.pages.map(
               (pg) =>
-                `- ${pg.path} ("${pg.title}") · ${pg.itemCount ?? 0} item(s) · ${
+                `- ${pg.path} ("${pg.title}")${pg.archivedAt ? " [ARCHIVED]" : ""} (${pg.id}) · ${pg.itemCount ?? 0} item(s) · ${
                   pg.openCommentCount ?? 0
                 } open comment(s) · ${buildPageUrl(config, project, pg)}`
             )
@@ -2172,6 +2315,91 @@ export async function main(argv: string[]): Promise<void> {
         commitBinding();
         const url = buildPageUrl(config, project, page!);
         output(asJson, { project, page, url }, `Page ready: ${url}`);
+        return;
+      }
+      if (sub === "archive" || sub === "delete") {
+        const targetArg = positionals[2] || getStr(flags, "page");
+        const permanent = sub === "delete" && getBool(flags, "permanent");
+        const { actor, actorType } = getActor(flags);
+        let pageId: string | undefined;
+        let pageTitle = targetArg || "";
+        if (targetArg?.startsWith("page_")) {
+          pageId = targetArg;
+        } else {
+          const { project } = await resolveExistingProjectAndPage(config, flags);
+          const allPagesRes = await apiRequest<{ pages: Page[] }>(
+            config,
+            `/api/projects/${encodeURIComponent(project.id)}/pages?includeArchived=1`
+          );
+          const wanted = targetArg || getStr(flags, "page");
+          if (!wanted) throw new Error(`Specify a page ID or --page <slug> to ${sub}`);
+          const candidates = allPagesRes.pages.filter(
+            (p) => p.id === wanted || p.path === wanted || p.slug === wanted || p.slug === slugify(wanted)
+          );
+          const matched = permanent
+            ? candidates.find((p) => Boolean(p.archivedAt)) || candidates[0]
+            : candidates.find((p) => !p.archivedAt) || candidates[0];
+          if (!matched) throw new Error(`Page not found: ${wanted}`);
+          pageId = matched.id;
+          pageTitle = matched.title;
+        }
+        if (permanent) {
+          const res = await apiRequest<{ ok: boolean; permanent: boolean }>(
+            config,
+            `/api/pages/${encodeURIComponent(pageId)}?permanent=1`,
+            {
+              method: "DELETE",
+              headers: {
+                "X-Pinboard-Actor": actor,
+                "X-Pinboard-Actor-Type": actorType,
+              },
+            }
+          );
+          output(asJson, res, `Permanently deleted page "${pageTitle}" (${pageId})`);
+          return;
+        }
+        const res = await apiRequest<{ ok: boolean; archived: boolean; page: Page }>(
+          config,
+          `/api/pages/${encodeURIComponent(pageId)}/archive`,
+          {
+            method: "POST",
+            body: JSON.stringify({ actor, actorType }),
+          }
+        );
+        output(asJson, res, `Archived page "${res.page.title}" (${res.page.id})`);
+        return;
+      }
+      if (sub === "restore") {
+        const targetArg = positionals[2] || getStr(flags, "page");
+        if (!targetArg) throw new Error("Specify a page ID or slug to restore: `pinboard page restore <pageId|slug>`");
+        const { actor, actorType } = getActor(flags);
+        let pageId = targetArg;
+        if (!targetArg.startsWith("page_")) {
+          const { project } = await resolveExistingProjectAndPage(config, flags);
+          const archivedRes = await apiRequest<{ pages: Page[] }>(
+            config,
+            `/api/projects/${encodeURIComponent(project.id)}/pages?archived=1`
+          );
+          const matched = archivedRes.pages.find(
+            (p) => p.id === targetArg || p.path === targetArg || p.slug === targetArg || p.slug === slugify(targetArg)
+          );
+          if (!matched) throw new Error(`Archived page not found: ${targetArg}`);
+          pageId = matched.id;
+        }
+        const slugOverride = getStr(flags, "slug");
+        const res = await apiRequest<{ ok: boolean; page: Page; renamedSlug?: string }>(
+          config,
+          `/api/pages/${encodeURIComponent(pageId)}/restore`,
+          {
+            method: "POST",
+            body: JSON.stringify({ ...(slugOverride ? { slug: slugOverride } : {}), actor, actorType }),
+          }
+        );
+        output(
+          asJson,
+          res,
+          `Restored page "${res.page.title}" (${res.page.id})${res.renamedSlug ? ` as slug "${res.renamedSlug}"` : ""}`
+        );
         return;
       }
       if (sub === "auto-layout") {
@@ -2782,7 +3010,7 @@ export async function main(argv: string[]): Promise<void> {
 
             const enriched = res.comments.map((c) => ({
               ...c,
-              url: `${getBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}?comment=${encodeURIComponent(c.id)}`,
+              url: `${resolvePublicBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}?comment=${encodeURIComponent(c.id)}`,
             }));
 
             const distinctPages = new Map<
@@ -2801,7 +3029,7 @@ export async function main(argv: string[]): Promise<void> {
                   pagePath: c.pagePath,
                   pageTitle: c.pageTitle,
                   count: 1,
-                  url: `${getBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}`,
+                  url: `${resolvePublicBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}`,
                 });
               }
             }
@@ -2849,19 +3077,46 @@ export async function main(argv: string[]): Promise<void> {
           const itemId = getStr(flags, "item");
           const q = new URLSearchParams({ status });
           if (itemId) q.set("itemId", itemId);
-          const res = await apiRequest<{ page: Page; comments: CommentThread[] }>(
+          const res = await apiRequest<{
+            page: Page;
+            comments: CommentThread[];
+            pendingRounds?: RevisionRound[];
+            claimedRounds?: RevisionRound[];
+          }>(
             config,
             `/api/pages/${encodeURIComponent(scopedPage.id)}/comments?${q.toString()}`
           );
           const url = buildPageUrl(config, scopedProject, scopedPage);
+          const pendingRounds = res.pendingRounds || [];
+          const claimedRounds = res.claimedRounds || [];
 
           const lines: string[] = [
             `Comments on ${scopedProject.name} / ${scopedPage.title} (${status}: ${res.comments.length})`,
             `URL: ${url}`,
-            "",
-            ...formatCommentLines(res.comments),
           ];
-          output(asJson, { project: scopedProject, page: scopedPage, url, comments: res.comments }, lines.join("\n").trimEnd());
+          if (pendingRounds.length > 0) {
+            lines.push(
+              `Pending queued round(s): ${pendingRounds.map((r) => `#${r.number} (${r.id}, ${r.commentIds.length} comment(s))`).join(", ")} — claim with \`pinboard rounds claim --page ${scopedPage.path}\``
+            );
+          }
+          if (claimedRounds.length > 0) {
+            lines.push(
+              `Claimed round(s): ${claimedRounds.map((r) => `#${r.number} (${r.id}, claimed by ${r.claimedBy || "agent"})`).join(", ")}`
+            );
+          }
+          lines.push("", ...formatCommentLines(res.comments));
+          output(
+            asJson,
+            {
+              project: scopedProject,
+              page: scopedPage,
+              url,
+              comments: res.comments,
+              pendingRounds,
+              claimedRounds,
+            },
+            lines.join("\n").trimEnd()
+          );
           return;
         }
 
@@ -2881,7 +3136,7 @@ export async function main(argv: string[]): Promise<void> {
 
         const enriched = res.comments.map((c) => ({
           ...c,
-          url: `${getBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}?comment=${encodeURIComponent(c.id)}`,
+          url: `${resolvePublicBaseUrl(config)}${buildPagePath(c.projectSlug, c.pagePath)}?comment=${encodeURIComponent(c.id)}`,
         }));
 
         const lines: string[] = [
@@ -2929,6 +3184,8 @@ export async function main(argv: string[]): Promise<void> {
             throw new Error("Area dimensions --width and --height must be positive finite numbers");
           }
         }
+        const appliesEverywhere = getBool(flags, "applies-everywhere");
+        const raisedBeforeCommentId = getStr(flags, "raised-before") || null;
         const { actor, actorType } = getActor(flags);
         const res = await apiRequest<{ comment: CommentThread }>(
           config,
@@ -2942,6 +3199,8 @@ export async function main(argv: string[]): Promise<void> {
               width,
               height,
               body,
+              appliesEverywhere,
+              raisedBeforeCommentId,
               attachments,
               author: actor,
               authorType: actorType,
@@ -2950,6 +3209,198 @@ export async function main(argv: string[]): Promise<void> {
         );
         const url = buildPageUrl(config, project, page!, { comment: res.comment.id });
         output(asJson, { comment: res.comment, url }, `Created comment #${res.comment.number} (${res.comment.id})\n${url}`);
+        return;
+      }
+
+      if (sub === "link") {
+        const commentId = positionals[2] || getStr(flags, "id");
+        if (!commentId) {
+          throw new Error("Usage: `pinboard comments link <commentId> --raised-before <earlierCommentId>` or `--unlink`");
+        }
+        const unlink = getBool(flags, "unlink");
+        const raisedBefore = getStr(flags, "raised-before");
+        if (!unlink && !raisedBefore) {
+          throw new Error("Pass --raised-before <earlierCommentId> or --unlink");
+        }
+        const { actor, actorType } = getActor(flags);
+        const res = await apiRequest<{ comment: CommentThread }>(
+          config,
+          `/api/comments/${encodeURIComponent(commentId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              raisedBeforeCommentId: unlink ? null : raisedBefore,
+              actor,
+              actorType,
+            }),
+          }
+        );
+        output(
+          asJson,
+          res,
+          unlink
+            ? `Unlinked repeat feedback on comment #${res.comment.number}`
+            : `Linked comment #${res.comment.number} as raised before (${raisedBefore})`
+        );
+        return;
+      }
+
+      if (sub === "outcomes") {
+        const manifestFlag = getStr(flags, "manifest");
+        if (!manifestFlag) {
+          throw new Error("Usage: `pinboard comments outcomes --manifest <file.json | -> [--page <slug>] [--dry-run] [--json]`");
+        }
+        const rawText =
+          manifestFlag === "-"
+            ? fs.readFileSync(0, "utf8")
+            : fs.readFileSync(path.resolve(manifestFlag), "utf8");
+        let parsed: Record<string, unknown> | unknown[];
+        try {
+          parsed = JSON.parse(rawText) as Record<string, unknown> | unknown[];
+        } catch {
+          throw new Error("Invalid JSON in outcomes manifest");
+        }
+        const outcomes = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray((parsed as { outcomes?: unknown }).outcomes)
+            ? ((parsed as { outcomes: unknown[] }).outcomes)
+            : [];
+        if (outcomes.length === 0) {
+          throw new Error("Outcomes manifest must contain a non-empty array (or { \"outcomes\": [...] })");
+        }
+        const manifestFlags = { ...flags };
+        if (!Array.isArray(parsed)) {
+          if (typeof parsed.page === "string" && !getStr(flags, "page")) manifestFlags.page = parsed.page;
+          if (typeof parsed.project === "string" && !getStr(flags, "project")) manifestFlags.project = parsed.project;
+          if (typeof parsed.author === "string" && !getStr(flags, "author")) manifestFlags.author = parsed.author;
+        }
+        const { project, page } = await resolveExistingProjectAndPage(config, manifestFlags, { requirePage: true });
+        const { actor, actorType } = getActor(manifestFlags);
+        const dryRun = getBool(flags, "dry-run");
+        const commitSha = getStr(flags, "commit") || detectRepoContext().commitSha;
+        const res = await apiRequest<{
+          ok: boolean;
+          dryRun: boolean;
+          errors: BulkOperationError[];
+          results: Array<{ comment: CommentThread; outcome: CommentOutcome }>;
+        }>(config, `/api/pages/${encodeURIComponent(page!.id)}/comments/outcomes`, {
+          method: "POST",
+          body: JSON.stringify({
+            dryRun,
+            author: actor,
+            actorType,
+            commitSha,
+            outcomes,
+          }),
+        });
+        const lines = res.results.map(
+          (r) =>
+            `${dryRun ? "[DRY RUN] " : ""}#${r.comment.number} (${r.comment.id}) -> ${r.outcome.outcome}: ${r.outcome.explanation}`
+        );
+        output(asJson, { project, page: page!, ...res }, lines.join("\n"));
+        return;
+      }
+
+      if (sub === "verify") {
+        const manifestFlag = getStr(flags, "manifest");
+        if (!manifestFlag) {
+          throw new Error("Usage: `pinboard comments verify --manifest <file.json | -> [--page <slug>] [--resolve] [--dry-run] [--json]`");
+        }
+        const rawText =
+          manifestFlag === "-"
+            ? fs.readFileSync(0, "utf8")
+            : fs.readFileSync(path.resolve(manifestFlag), "utf8");
+        let parsed: Record<string, unknown> | unknown[];
+        try {
+          parsed = JSON.parse(rawText) as Record<string, unknown> | unknown[];
+        } catch {
+          throw new Error("Invalid JSON in verification manifest");
+        }
+        const verifications = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray((parsed as { verifications?: unknown }).verifications)
+            ? ((parsed as { verifications: unknown[] }).verifications)
+            : [];
+        if (verifications.length === 0) {
+          throw new Error("Verification manifest must contain a non-empty array (or { \"verifications\": [...] })");
+        }
+        const manifestFlags = { ...flags };
+        if (!Array.isArray(parsed)) {
+          if (typeof parsed.page === "string" && !getStr(flags, "page")) manifestFlags.page = parsed.page;
+          if (typeof parsed.project === "string" && !getStr(flags, "project")) manifestFlags.project = parsed.project;
+          if (typeof parsed.author === "string" && !getStr(flags, "author")) manifestFlags.author = parsed.author;
+        }
+        const { project, page } = await resolveExistingProjectAndPage(config, manifestFlags, { requirePage: true });
+        const { actor, actorType } = getActor(manifestFlags);
+        const dryRun = getBool(flags, "dry-run");
+        const resolveFlag = getBool(flags, "resolve");
+        const commitSha = getStr(flags, "commit") || detectRepoContext().commitSha;
+        const res = await apiRequest<{
+          ok: boolean;
+          dryRun: boolean;
+          errors: BulkOperationError[];
+          results: Array<{ comment: CommentThread; verification: CommentVerification; resolved: boolean }>;
+        }>(config, `/api/pages/${encodeURIComponent(page!.id)}/comments/verifications`, {
+          method: "POST",
+          body: JSON.stringify({
+            dryRun,
+            resolve: resolveFlag,
+            author: actor,
+            actorType,
+            commitSha,
+            verifications,
+          }),
+        });
+        const lines = res.results.map(
+          (r) =>
+            `${dryRun ? "[DRY RUN] " : ""}#${r.comment.number} (${r.comment.id}) -> ${r.verification.verdict} (${
+              r.verification.isIndependent ? "independently checked" : "self-checked"
+            })${r.resolved ? " [RESOLVED]" : ""}: ${r.verification.observation}`
+        );
+        output(asJson, { project, page: page!, ...res }, lines.join("\n"));
+        return;
+      }
+
+      if (sub === "sheet" || sub === "sheets") {
+        const roundIdArg = positionals[2]?.startsWith("rnd_") ? positionals[2] : getStr(flags, "round");
+        const maxPerSheet = getStr(flags, "max-per-sheet") ? Number(getStr(flags, "max-per-sheet")) : undefined;
+        let res: {
+          sheetPaths: string[];
+          tiles: Array<{
+            commentId: string;
+            number: number;
+            sheetPath: string;
+            beforeCropFilePath: string | null;
+            afterCropFilePath: string | null;
+          }>;
+        };
+        if (roundIdArg) {
+          res = await apiRequest(config, `/api/rounds/${encodeURIComponent(roundIdArg)}/sheets`, {
+            method: "POST",
+            body: JSON.stringify({ maxPerSheet }),
+          });
+        } else {
+          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          const status = getStr(flags, "status") || "all";
+          res = await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sheets`, {
+            method: "POST",
+            body: JSON.stringify({ status, maxPerSheet }),
+          });
+        }
+        const outDir = getStr(flags, "out-dir");
+        if (outDir && res.sheetPaths.length > 0) {
+          const destDir = path.resolve(outDir);
+          fs.mkdirSync(destDir, { recursive: true });
+          res.sheetPaths = res.sheetPaths.map((src) => {
+            const dest = path.join(destDir, path.basename(src));
+            fs.copyFileSync(src, dest);
+            return dest;
+          });
+        }
+        const lines = res.sheetPaths.length
+          ? res.sheetPaths.map((p) => p)
+          : ["No comments to render on overview sheet."];
+        output(asJson, res, lines.join("\n"));
         return;
       }
 
@@ -2974,28 +3425,25 @@ export async function main(argv: string[]): Promise<void> {
         const { actor, actorType } = getActor(flags);
         const ctx = detectRepoContext();
         const commitSha = getStr(flags, "commit") || ctx.commitSha;
+        const resolveFlag = getBool(flags, "resolve");
+        // Atomic reply + resolve in a single server transaction
         const res = await apiRequest<{ comment: CommentThread; pendingRounds?: RevisionRound[] }>(
           config,
           `/api/comments/${encodeURIComponent(commentId)}/replies`,
           {
             method: "POST",
-            body: JSON.stringify({ body, commitSha, attachments, author: actor, authorType: actorType }),
+            body: JSON.stringify({
+              body,
+              commitSha,
+              resolve: resolveFlag,
+              attachments,
+              author: actor,
+              authorType: actorType,
+            }),
           }
         );
-        let finalComment = res.comment;
-        let pendingRounds = res.pendingRounds || [];
-        if (getBool(flags, "resolve")) {
-          const resolved = await apiRequest<{ comment: CommentThread; pendingRounds?: RevisionRound[] }>(
-            config,
-            `/api/comments/${encodeURIComponent(commentId)}`,
-            {
-              method: "PATCH",
-              body: JSON.stringify({ status: "resolved", commitSha, actor, actorType }),
-            }
-          );
-          finalComment = resolved.comment;
-          pendingRounds = resolved.pendingRounds || [];
-        }
+        const finalComment = res.comment;
+        const pendingRounds = res.pendingRounds || [];
         const pendingNotice = formatPendingRoundsNotice(pendingRounds);
         output(
           asJson,
@@ -3116,6 +3564,99 @@ export async function main(argv: string[]): Promise<void> {
           { project, page: page!, round: res.round },
           `Submitted revision round #${res.round.number} (${res.round.id}) with ${res.round.commentIds.length} comment(s)`
         );
+        return;
+      }
+
+      if (sub === "claim") {
+        const { project, page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+        const { actor } = getActor(flags);
+        const res = await apiRequest<{
+          project: Project;
+          page: Page;
+          round: RevisionRound | null;
+          claimedRounds: RevisionRound[];
+        }>(config, `/api/pages/${encodeURIComponent(page!.id)}/rounds/claim`, {
+          method: "POST",
+          body: JSON.stringify({ actor }),
+        });
+        if (!res.round) {
+          output(asJson, { project, page: page!, round: null, claimedRounds: res.claimedRounds }, "No pending revision rounds to claim.");
+          return;
+        }
+        const url = buildPageUrl(config, project, page!);
+        const comments = res.round.comments || [];
+        const lines = [
+          `Claimed revision round #${res.round.number} (${res.round.id}) — ${comments.length} comment(s)`,
+          `URL: ${url}`,
+          "",
+          ...formatCommentLines(comments),
+        ];
+        output(asJson, { ...res, url }, lines.join("\n").trimEnd());
+        return;
+      }
+
+      if (sub === "check") {
+        const roundIdArg = positionals[2] && !positionals[2].startsWith("-") ? positionals[2] : getStr(flags, "round");
+        let report: RoundCheckReport;
+        if (roundIdArg) {
+          report = await apiRequest<RoundCheckReport>(
+            config,
+            `/api/rounds/${encodeURIComponent(roundIdArg)}/check`
+          );
+        } else {
+          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          report = await apiRequest<RoundCheckReport>(
+            config,
+            `/api/pages/${encodeURIComponent(page!.id)}/check`
+          );
+        }
+        output(asJson, report, report.markdown);
+        if (!report.allResolved) {
+          process.exitCode = 1;
+        }
+        return;
+      }
+
+      if (sub === "sheet" || sub === "sheets") {
+        const roundIdArg = positionals[2] && !positionals[2].startsWith("-") ? positionals[2] : getStr(flags, "round");
+        const maxPerSheet = getStr(flags, "max-per-sheet") ? Number(getStr(flags, "max-per-sheet")) : undefined;
+        let res: {
+          sheetPaths: string[];
+          tiles: Array<{
+            commentId: string;
+            number: number;
+            sheetPath: string;
+            beforeCropFilePath: string | null;
+            afterCropFilePath: string | null;
+          }>;
+        };
+        if (roundIdArg) {
+          res = await apiRequest(config, `/api/rounds/${encodeURIComponent(roundIdArg)}/sheets`, {
+            method: "POST",
+            body: JSON.stringify({ maxPerSheet }),
+          });
+        } else {
+          const { page } = await resolveExistingProjectAndPage(config, flags, { requirePage: true });
+          const status = getStr(flags, "status") || "all";
+          res = await apiRequest(config, `/api/pages/${encodeURIComponent(page!.id)}/sheets`, {
+            method: "POST",
+            body: JSON.stringify({ status, maxPerSheet }),
+          });
+        }
+        const outDir = getStr(flags, "out-dir");
+        if (outDir && res.sheetPaths.length > 0) {
+          const destDir = path.resolve(outDir);
+          fs.mkdirSync(destDir, { recursive: true });
+          res.sheetPaths = res.sheetPaths.map((src) => {
+            const dest = path.join(destDir, path.basename(src));
+            fs.copyFileSync(src, dest);
+            return dest;
+          });
+        }
+        const lines = res.sheetPaths.length
+          ? res.sheetPaths.map((p) => p)
+          : ["No comments to render on overview sheet."];
+        output(asJson, res, lines.join("\n"));
         return;
       }
 

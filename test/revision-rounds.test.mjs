@@ -283,6 +283,27 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
     assert.equal(uploadWhileQueued.pendingRounds?.length, 1);
     assert.equal(uploadWhileQueued.pendingRounds[0].id, r2.id);
 
+    await fetch(`${baseUrl}/api/comments/${c1.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Fixed in v2",
+        noVisualReason: "Confirmed in test",
+        author: "AI",
+        actorType: "ai",
+      }),
+    });
+    await fetch(`${baseUrl}/api/comments/${c1.id}/verifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: "pass",
+        observation: "Verified fix",
+        author: "Verifier",
+        actorType: "ai",
+      }),
+    });
     const resolveWhileQueued = runCli(
       ["comments", "reply", c1.id, "--body", "Fixed in v2", "--resolve", "--json"],
       { json: true }
@@ -314,6 +335,27 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
     );
 
     // Resolving remaining comment in Round #1 auto-completes Round #1 without extra CLI call
+    await fetch(`${baseUrl}/api/comments/${c2.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Fixed c2",
+        noVisualReason: "Verified in test",
+        author: "AI",
+        actorType: "ai",
+      }),
+    });
+    await fetch(`${baseUrl}/api/comments/${c2.id}/verifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: "pass",
+        observation: "Verified c2",
+        author: "Verifier",
+        actorType: "ai",
+      }),
+    });
     runCli(["comments", "resolve", c2.id]);
     const r1After = await (await fetch(`${baseUrl}/api/rounds/${encodeURIComponent(r1.id)}`)).json();
     assert.equal(r1After.round.status, "completed");
@@ -653,6 +695,27 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
     );
 
     // Human mode when claiming Round #3 while Round #1 is still claimed mentions the earlier claimed round
+    await fetch(`${baseUrl}/api/comments/${c2.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Resolved c2",
+        noVisualReason: "Confirmed in test",
+        author: "AI",
+        actorType: "ai",
+      }),
+    });
+    await fetch(`${baseUrl}/api/comments/${c2.id}/verifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: "pass",
+        observation: "Verified c2",
+        author: "Verifier",
+        actorType: "ai",
+      }),
+    });
     runCli(["comments", "resolve", c2.id]);
     const c3 = runCli(
       [
@@ -694,8 +757,30 @@ describe("Pinboard Revision Rounds & Live Agent Watchers", () => {
     assert.match(humanClaimR3.stdout, new RegExp(r1.id));
 
     // Once all claimed rounds are resolved/cancelled, watch timeout omits claimedRounds
-    runCli(["comments", "resolve", c1.id]);
-    runCli(["comments", "resolve", c3.id]);
+    for (const cid of [c1.id, c3.id]) {
+      await fetch(`${baseUrl}/api/comments/${cid}/outcomes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          outcome: "done",
+          explanation: "Fixed in test",
+          noVisualReason: "Verified in test",
+          author: "AI",
+          actorType: "ai",
+        }),
+      });
+      await fetch(`${baseUrl}/api/comments/${cid}/verifications`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          verdict: "pass",
+          observation: "Verified in test",
+          author: "Verifier",
+          actorType: "ai",
+        }),
+      });
+      runCli(["comments", "resolve", cid]);
+    }
     const cleanTimeout = await spawnCli([
       "comments",
       "watch",

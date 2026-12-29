@@ -1,6 +1,6 @@
 import type React from "react";
 import { useState } from "react";
-import { Check, Copy, History, MessageSquare, RotateCcw } from "lucide-react";
+import { Check, CheckCheck, Copy, History, ListChecks, MessageSquare, RotateCcw } from "lucide-react";
 import type { CanvasItem, CommentThread, HistoryEvent } from "../../shared/types.js";
 
 export type CommentFilter = "open" | "all";
@@ -14,7 +14,24 @@ interface RightPanelProps {
   onFilterChange: (filter: CommentFilter) => void;
   onSelectComment: (comment: CommentThread) => void;
   onToggleResolve: (comment: CommentThread) => void;
+  onAcceptComment: (comment: CommentThread) => void;
+  onAcceptAllComments: () => void;
+  onOpenReview: (commentId?: string) => void;
   onCopyFixPrompt: (comment?: CommentThread) => void;
+}
+
+export function isAiResolvedUnaccepted(c: CommentThread): boolean {
+  return c.status === "resolved" && c.resolvedByType === "ai" && !c.acceptedAt;
+}
+
+function getNeedsHumanLabel(c: CommentThread): string | null {
+  if (c.status !== "open") return null;
+  const out = c.currentOutcome;
+  if (!out || out.isStale) return null;
+  if (out.outcome === "partial" || out.outcome === "disagree" || out.outcome === "question") {
+    return out.outcome;
+  }
+  return null;
 }
 
 function relativeTime(iso: string): string {
@@ -34,6 +51,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onFilterChange,
   onSelectComment,
   onToggleResolve,
+  onAcceptComment,
+  onAcceptAllComments,
+  onOpenReview,
   onCopyFixPrompt,
 }) => {
   const [tab, setTab] = useState<"comments" | "history">("comments");
@@ -47,7 +67,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   };
 
   const openCount = comments.filter((c) => c.status === "open").length;
-  const filtered = comments.filter((c) => filter === "all" || c.status === "open");
+  const aiUnacceptedCount = comments.filter(isAiResolvedUnaccepted).length;
+  const activeReviewCount = openCount + aiUnacceptedCount;
+  const filtered = comments.filter(
+    (c) => filter === "all" || c.status === "open" || isAiResolvedUnaccepted(c)
+  );
 
   return (
     <aside className="rightbar">
@@ -81,7 +105,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               className={`filter-pill ${filter === "open" ? "active" : ""}`}
               onClick={() => onFilterChange("open")}
             >
-              Open ({openCount})
+              Active ({activeReviewCount})
             </button>
             <button
               aria-pressed={filter === "all"}
@@ -92,21 +116,45 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </button>
           </div>
 
-          {openCount > 0 && (
+          {(openCount > 0 || aiUnacceptedCount > 0 || comments.length > 0) && (
             <div className="panel-agent-bar">
-              <button
-                type="button"
-                className="btn agent-prompt-btn"
-                title="Copy a ready-to-paste prompt for your coding agent"
-                onClick={() => triggerCopy("all")}
-              >
-                {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
-                <span>
-                  {copiedId === "all"
-                    ? "Copied fix prompt"
-                    : `Copy fix prompt (${openCount} open)`}
-                </span>
-              </button>
+              {filtered.length > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  title="Step through comments with before/after crops"
+                  onClick={() => onOpenReview()}
+                >
+                  <ListChecks size={13} />
+                  <span>Review</span>
+                </button>
+              )}
+              {aiUnacceptedCount > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  title="Accept all AI-resolved comments"
+                  onClick={onAcceptAllComments}
+                >
+                  <CheckCheck size={13} />
+                  <span>Accept all ({aiUnacceptedCount})</span>
+                </button>
+              )}
+              {openCount > 0 && (
+                <button
+                  type="button"
+                  className="btn agent-prompt-btn"
+                  title="Copy a ready-to-paste prompt for your coding agent"
+                  onClick={() => triggerCopy("all")}
+                >
+                  {copiedId === "all" ? <Check size={13} /> : <Copy size={13} />}
+                  <span>
+                    {copiedId === "all"
+                      ? "Copied"
+                      : `Copy prompt (${openCount})`}
+                  </span>
+                </button>
+              )}
             </div>
           )}
 
@@ -121,7 +169,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               filtered.map((c) => (
                 <div
                   key={c.id}
-                  className={`comment-list-card ${c.status === "resolved" ? "resolved" : ""} ${
+                  className={`comment-list-card ${c.status === "resolved" && !isAiResolvedUnaccepted(c) ? "resolved" : ""} ${
                     c.id === activeCommentId ? "active" : ""
                   }`}
                   role="button"
@@ -192,6 +240,43 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     </button>
                   </div>
                   {c.body && <div className="clist-body">{c.body}</div>}
+                  {(isAiResolvedUnaccepted(c) || getNeedsHumanLabel(c) || c.appliesEverywhere) && (
+                    <div className="clist-status-row">
+                      {isAiResolvedUnaccepted(c) && (
+                        <>
+                          <span className="clist-status-tag ai">Resolved by AI</span>
+                          <button
+                            type="button"
+                            className="clist-inline-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onAcceptComment(c);
+                            }}
+                          >
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            className="clist-inline-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleResolve(c);
+                            }}
+                          >
+                            Not fixed
+                          </button>
+                        </>
+                      )}
+                      {getNeedsHumanLabel(c) && (
+                        <span className="clist-status-tag warn">
+                          Needs you · {getNeedsHumanLabel(c)}
+                        </span>
+                      )}
+                      {c.appliesEverywhere && (
+                        <span className="clist-status-tag">Applies everywhere</span>
+                      )}
+                    </div>
+                  )}
                   {c.attachments && c.attachments.length > 0 && (
                     <div className="clist-attachments">
                       {c.attachments.slice(0, 4).map((att) => (

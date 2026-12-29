@@ -141,33 +141,25 @@ pinboard comments watch --page <page-slug> --timeout 30m --author "AI (Claude Co
 - When you upload the next revision (`--slot`), the pill morphs into **Revision ready · Refresh** (alongside the top banner). Resolving all comments in the round auto-completes it.
 - Check `"status"` in the JSON output of `watch`: `"round"` (exit `0`) delivers the frozen round; `"timeout"` (exit `124`) means no round was submitted before `--timeout` (not an error). If `claimedRounds` is present, earlier claimed rounds on this page have not finished yet — they may still belong to another active agent session, or to a session terminated abruptly (e.g. `SIGKILL` or a lost HTTP response). Inspect them with `pinboard comments list --round <roundId> --json`, and only release a specific round with `pinboard rounds cancel <roundId>` after confirming it was abandoned (note: clicking `×` on the canvas pill cancels **all** active rounds on the page).
 - For safe retries on an already-claimed round without re-waiting, run `pinboard comments list --round <roundId> --json`.
-- If your harness does not wake on background command exit (e.g. **Codex**) or the user opted out of watching, skip background `watch` — the user can click **Copy fix prompt** or tell you when ready.
+- **Send without a watcher**: Users can click **Send N comments** even when no watcher is connected — the round queues (`status: "submitted"`). Pending rounds surface in `pinboard comments list` and can be claimed with `pinboard rounds claim --page <slug> --author "AI (...)" --json`. `pinboard comments watch` also claims an already-queued round immediately.
+- **Codex (foreground watch)**: Because **Codex** is not woken by background command exits, run `pinboard comments watch --page <slug> --timeout 30m --author "AI (Codex)" --json` as a **foreground blocking session** when waiting for feedback (or run `pinboard rounds claim --page <slug> --json` to pick up an already-queued round).
 
 ---
 
-## Workflow 2: Read Feedback Directly, Apply Fixes & Reply
+## Workflow 2: Read Feedback, Record Outcomes, Verify & Resolve
 
-When the user says they left comments on Pinboard:
+AI agents **cannot** resolve comments directly with arbitrary reply text. The server enforces an evidence + verification gate on every resolve path:
 
-1. **Fetch open comments for your canvas directly via CLI**:
+1. **Read every comment, reply, attachment, and linked thread**:
    ```bash
-   # Uses this worktree's bound page automatically (or warns if ambiguous across multiple pages)
-   pinboard comments list --status open --json
-
-   # Explicitly scope to the page you own in this thread
    pinboard comments list --page <page-slug> --status open --json
-
-   # Or read directly from a Pinboard URL pasted by the user
-   pinboard comments list --url http://localhost:4789/p/<project>/<page> --status open --json
+   # Or inspect a claimed round:
+   pinboard comments list --round <roundId> --json
    ```
-   Each comment includes `id`, `number`, `itemTitle`, `itemSlotKey`, `itemSectionId`, `itemSectionTitle`, `itemPairGroup`, `itemBadge`, `itemSourcePath`, `itemArchived`, `revisionId`, `pinnedRevisionId`, `pinnedRevisionVersion`, `pinnedRevisionMimeType`, `currentRevisionId`, `currentRevisionVersion`, `isOnCurrentRevision`, `(x%, y%)`, `(pixelX, pixelY)` (plus `width`/`height` & `pixelWidth`/`pixelHeight` when the user dragged a highlight area box), `cropFilePath`, `cropBounds` & `cropUnavailableReason` (auto-cropped local PNG for PNG and JPEG screenshots on both Linux and macOS, with computed bounds and a reason if decoding fails), `body`, `attachments[]` (each with local `filePath` for reference images attached by the user), `author`, `status`, `resolvedCommitSha`, and `replies[]` (which may also include `commitSha` and `attachments[]`).
-2. **Understand every pin precisely**:
-   - Inspect `cropFilePath` when present — on tall full-page screenshots, the auto-cropped PNG gives you an immediate close-up of the exact pinned element or highlighted box without downscaling.
-   - Check `(x%, y%)`, `(pixelX, pixelY)`, and any `(width%, height%)` area box against the full screenshot if broader layout context is needed.
-   - If a comment or reply includes `attachments[]`, read those attached image files via `filePath` so you don't miss visual references or mockups the user attached.
-   - If a comment is ambiguous, reply asking a clarifying question and leave it **open**.
-3. **Implement fixes & upload v2 revisions**:
-   Uploads automatically record the current git `HEAD` short commit SHA on the revision (override with `--commit <sha>` if needed).
+   - Inspect every comment's `body`, `replies[]`, `attachments[]` (`filePath`), `appliesEverywhere` flag, and any `raisedBefore` linked thread.
+   - Inspect `cropFilePath` (marked close-up PNG with pin reticle or area box outline) and generate numbered overview sheets when helpful with `pinboard rounds sheet [roundId] --page <slug>`.
+2. **Implement fixes & upload new revisions (`--slot`)**:
+   Uploads auto-record `HEAD` commit SHA (`--commit <sha>` to override). A revision must be created **after** the comment and differ in content hash from the pinned revision to count as visual evidence.
    ```bash
    pinboard upload ./after/team-access-v2.png \
      --page <page-slug> \
@@ -175,15 +167,53 @@ When the user says they left comments on Pinboard:
      --revision-label "Tightened header spacing & aligned badge" \
      --author "AI (Antigravity)"
    ```
-4. **Reply to each thread & resolve addressed ones**:
-   Replies and resolutions also auto-record the current git `HEAD` commit SHA (`--commit <sha>` to override).
+3. **Record an honest outcome for every comment** (`done`, `partial`, `disagree`, or `question`):
+   - `partial`, `disagree`, and `question` always leave the comment **open** for the human (if all remaining open comments in a claimed round need the human, the round transitions to `handed_back`).
+   - `done` requires either post-comment visual evidence (`evidenceRevisionId` or `evidenceSlot`, optional `evidenceBox`) or an explicit `noVisualReason`.
+   - Comments marked `appliesEverywhere: true` require `slotsChecked` covering every active image/video slot on the page (optional per-slot `note`).
    ```bash
-   pinboard comments reply <commentId> \
-     --body "Updated in v2: tightened header gap from 16px to 8px." \
-     --author "AI (Antigravity)" \
-     --resolve
+   pinboard comments outcomes --page <page-slug> --manifest - --author "AI (Antigravity)" --json <<'EOF'
+   [
+     {
+       "comment": 1,
+       "outcome": "done",
+       "explanation": "Tightened header gap from 16px to 8px in v2.",
+       "evidenceSlot": "team-access-desktop"
+     },
+     {
+       "comment": 2,
+       "outcome": "question",
+       "explanation": "Should this badge wrap on narrow viewports or truncate with ellipsis?"
+     }
+   ]
+   EOF
    ```
-5. **Resume watching & share the updated link**: the user's open browser tab receives a non-blocking **Revision ready · Refresh** prompt via SSE so any in-progress comments aren't disturbed. In harnesses that support background-command wakeup (Claude Code, Antigravity), start `pinboard comments watch --page <page-slug> --timeout 30m --author "AI (...)" --json` in the background again by default (unless the user opted out) so follow-up rounds wake you automatically.
+4. **Verify by inspecting before/after crops, then resolve**:
+   - Inspect the before (`beforeCropFilePath`) and after (`afterCropFilePath`) crops against **every part** of the user's request.
+   - **Use an independent agent for verification whenever available** (a different verifier `--author` records `independently checked` instead of `self-checked`).
+   - Record pass/fail verifications with a non-empty observation and the inspected `evidenceRevisionId`. Passing `--resolve` atomically resolves passing comments (failed verifications remain open):
+   ```bash
+   pinboard comments verify --page <page-slug> --manifest - --resolve --author "AI (Verifier)" --json <<'EOF'
+   [
+     {
+       "comment": 1,
+       "verdict": "pass",
+       "observation": "After crop on v2 shows 8px header gap and aligned badge with no overlap.",
+       "evidenceRevisionId": "rev_..."
+     }
+   ]
+   EOF
+   ```
+   - `pinboard comments reply <id> --body "..." --resolve` and `pinboard comments resolve <id>` obey the same server gate (atomic: if resolve is refused with `409`, the reply is not posted either).
+   - Outcomes and verifications go **stale** if a human later replies, edits or deletes a reply, edits or moves/resizes the comment pin/area, or reopens the comment, or if the evidence slot receives a newer revision.
+   - **Human-only boundaries**: Non-human actors cannot accept AI-resolved comments, cannot edit or delete human-authored comments or replies (or threads with human replies), cannot clear `appliesEverywhere`, and cannot delete items/pages/projects containing human feedback (use `pinboard item archive` or `pinboard page archive` instead). Evidence revisions must belong to an active (non-archived) item and differ from the pre-comment revision on that slot.
+5. **Run `pinboard rounds check` and paste its result**:
+   ```bash
+   pinboard rounds check [roundId] --page <page-slug>
+   ```
+   - Exits `0` only when every comment is resolved; exits non-zero if any comment is unanswered, partial, disagree, question, unverified, stale, or failed.
+   - **Always paste the `rounds check` markdown report into your final response. Never claim "all addressed" when `rounds check` exits non-zero.**
+6. **Resume watching & share the public URL**: In harnesses that wake on background command exit (Claude Code, Antigravity), restart `pinboard comments watch --page <slug> --timeout 30m --author "AI (...)" --json` in the background (opt-out).
 
 ---
 
@@ -192,8 +222,10 @@ When the user says they left comments on Pinboard:
 | Action | Command |
 |---|---|
 | Inspect repo/worktree/commit binding | `pinboard context --json` |
+| Configure public share URL | `pinboard config set public-url https://host:8443` / `pinboard config get` |
 | Check/start single local server | `pinboard status` / `pinboard start` |
-| List projects & pages | `pinboard project list --json` / `pinboard page list --json` |
+| List projects & pages | `pinboard project list --json` / `pinboard page list [--archived \| --include-archived] --json` |
+| Archive / restore / permanently delete page | `pinboard page archive <slug>` / `pinboard page restore <id>` / `pinboard page delete <id> --permanent` |
 | Tidy / re-layout a page | `pinboard page auto-layout --page <slug>` |
 | Upload visual(s) | `pinboard upload <file...> --page <slug> [--section <s>] [--group <g>] [--slot <k>] [--commit <sha>]` |
 | Before/After pair | `pinboard upload <after> --before <before> --page <slug> --title <t> --slot <k>` |
@@ -201,10 +233,13 @@ When the user says they left comments on Pinboard:
 | Archive / restore retired slot | `pinboard item archive\|unarchive --slot <k> --page <slug> [--reason "..."]` |
 | Add sticky note | `pinboard note add --page <slug> --title <t> --body <text>` |
 | Read open comments (worktree/page/url) | `pinboard comments list [--page <slug> \| --url <url> \| --round <id>] --status open --json` |
-| Watch for submitted revision round | `pinboard comments watch [--page <slug> \| --url <url>] [--timeout 30m] --author "AI (...)" --json` |
-| List / submit / cancel / complete rounds | `pinboard rounds list\|submit --page <slug>` / `pinboard rounds cancel\|complete <roundId>` |
-| Add pin or area comment | `pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] --body "..."` |
-| Reply (+ attach / resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] [--commit <sha>] --author "AI (...)" [--resolve]` |
+| Watch / claim revision rounds | `pinboard comments watch --page <slug> --timeout 30m --author "AI (...)" --json` / `pinboard rounds claim --page <slug>` |
+| Record bulk outcomes / verifications | `pinboard comments outcomes --manifest - [--dry-run]` / `pinboard comments verify --manifest - [--resolve] [--dry-run]` |
+| Check round or page completion | `pinboard rounds check [roundId] [--page <slug>] [--json]` |
+| Generate numbered overview PNG sheets | `pinboard rounds sheet [roundId] [--page <slug>] [--out-dir <dir>] [--json]` |
+| Link repeat feedback ("Raised before") | `pinboard comments link <id> --raised-before <earlierId>` (or `--unlink`) |
+| Add pin or area comment | `pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--applies-everywhere] [--raised-before <id>] --body "..."` |
+| Reply (+ attach / atomic resolve) | `pinboard comments reply <id> --body "..." [--attach <img...>] [--commit <sha>] --author "AI (...)" [--resolve]` |
 | Resolve / Reopen | `pinboard comments resolve <id> [--commit <sha>]` / `pinboard comments reopen <id>` |
 | Edit / Delete comment | `pinboard comments edit <id> --body "..."` / `pinboard comments delete <id>` |
 | View CRUD history | `pinboard history --page <slug> --limit 50 --json` |

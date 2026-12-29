@@ -49,7 +49,8 @@ import {
   type CanvasTool,
   type InfiniteCanvasHandle,
 } from "./components/InfiniteCanvas.js";
-import { RightPanel, type CommentFilter } from "./components/RightPanel.js";
+import { RightPanel, type CommentFilter, isAiResolvedUnaccepted } from "./components/RightPanel.js";
+import { ReviewModal } from "./components/ReviewModal.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { type ConfirmModalState, WorkspaceModals } from "./components/WorkspaceModals.js";
 import { useTheme } from "./hooks/useTheme.js";
@@ -335,6 +336,7 @@ export const App: React.FC = () => {
   const [pageModal, setPageModal] = useState<{ project: Project } | null>(null);
   const [noteModal, setNoteModal] = useState(false);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
+  const [reviewModalTarget, setReviewModalTarget] = useState<string | null | undefined>(undefined);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [modalBusy, setModalBusy] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
@@ -867,7 +869,9 @@ export const App: React.FC = () => {
   }, [pendingLiveFocusIds, compareMode]);
 
   // Keyboard shortcuts
-  const anyModalOpen = Boolean(projectModal || pageModal || noteModal || confirmModal || lightbox);
+  const anyModalOpen = Boolean(
+    projectModal || pageModal || noteModal || confirmModal || lightbox || reviewModalTarget !== undefined
+  );
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -1265,9 +1269,9 @@ export const App: React.FC = () => {
             }}
             onDeletePage={(pg) => {
               setConfirmModal({
-                title: `Delete page "${pg.title}"?`,
-                message: "This removes the page, its visuals, and its comments from active boards.",
-                confirmLabel: "Delete page",
+                title: `Archive page "${pg.title}"?`,
+                message: "The page will be hidden from active boards while keeping all visuals, revisions, comments, and history. You can restore it anytime from Archived.",
+                confirmLabel: "Archive page",
                 onConfirm: async () => {
                   if (activePageId === pg.id) {
                     navSeqRef.current++;
@@ -1291,7 +1295,36 @@ export const App: React.FC = () => {
                       window.history.replaceState(null, "", "/");
                     }
                   }
-                  toast(`Deleted page "${pg.title}"`);
+                  toast(`Archived page "${pg.title}"`);
+                },
+              });
+            }}
+            onRestorePage={async (pg) => {
+              try {
+                const res = await api.restorePage(pg.id);
+                const ws = await loadWorkspace();
+                const proj = ws.projects.find((p) => p.id === pg.projectId);
+                if (proj) {
+                  await navigateToPage(proj, res.page);
+                }
+                toast(
+                  res.renamedSlug
+                    ? `Restored "${pg.title}" as "${res.renamedSlug}"`
+                    : `Restored "${pg.title}"`
+                );
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to restore page");
+              }
+            }}
+            onPermanentlyDeletePage={(pg) => {
+              setConfirmModal({
+                title: `Permanently delete "${pg.title}"?`,
+                message: "This permanently removes the archived page, its visuals, and its comments. This cannot be undone.",
+                confirmLabel: "Delete permanently",
+                onConfirm: async () => {
+                  await api.deletePage(pg.id, true);
+                  await loadWorkspace();
+                  toast(`Permanently deleted "${pg.title}"`);
                 },
               });
             }}
@@ -1532,6 +1565,7 @@ export const App: React.FC = () => {
               )}
 
               <CommentPopover
+                projectId={pageDetail.project.id}
                 draftPin={activeDraft}
                 activeComment={activeComment}
                 anchorScreen={popoverAnchor}
@@ -1543,7 +1577,7 @@ export const App: React.FC = () => {
                 onDraftChange={updateDraftBody}
                 onDraftAttachmentsChange={updateDraftAttachments}
                 onDiscardDraft={discardDraft}
-                onCreateComment={async (draft, body, attachments) => {
+                onCreateComment={async (draft, body, attachments, opts) => {
                   const targetPageId = pageDetail.page.id;
                   const { comment } = await api.createComment(targetPageId, {
                     itemId: draft.itemId,
@@ -1553,6 +1587,8 @@ export const App: React.FC = () => {
                     width: draft.width ?? null,
                     height: draft.height ?? null,
                     body,
+                    appliesEverywhere: opts?.appliesEverywhere,
+                    raisedBeforeCommentId: opts?.raisedBeforeCommentId ?? null,
                     attachments: attachments.map((a) => ({
                       filename: a.filename,
                       dataBase64: a.dataUrl,
@@ -1564,6 +1600,15 @@ export const App: React.FC = () => {
                     setActiveCommentId(comment.id);
                   }
                   await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+                }}
+                onAcceptComment={async (commentId) => {
+                  const targetPageId = pageDetail.page.id;
+                  await api.acceptComment(commentId);
+                  await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+                }}
+                onOpenReview={(commentId) => {
+                  setActiveCommentId(null);
+                  setReviewModalTarget(commentId);
                 }}
                 onReply={async (commentId, body, attachments) => {
                   const targetPageId = pageDetail.page.id;
@@ -1726,6 +1771,30 @@ export const App: React.FC = () => {
                 toast(err instanceof Error ? err.message : "Failed to update comment");
               }
             }}
+            onAcceptComment={async (c) => {
+              const targetPageId = pageDetail.page.id;
+              if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
+              try {
+                await api.acceptComment(c.id);
+                await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to accept comment");
+              }
+            }}
+            onAcceptAllComments={async () => {
+              const targetPageId = pageDetail.page.id;
+              if (isNavigating || selectedPageIdRef.current !== targetPageId) return;
+              try {
+                const res = await api.acceptAllComments(targetPageId);
+                await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+                toast(`Accepted ${res.acceptedCount} AI-resolved ${res.acceptedCount === 1 ? "comment" : "comments"}`);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : "Failed to accept all");
+              }
+            }}
+            onOpenReview={(commentId) => {
+              setReviewModalTarget(commentId ?? null);
+            }}
             onCopyFixPrompt={(singleComment) => {
               const pageUrl = `${window.location.origin}${buildPagePath(
                 pageDetail.project.slug,
@@ -1837,6 +1906,47 @@ export const App: React.FC = () => {
           }
         }}
       />
+
+      {reviewModalTarget !== undefined && pageDetail && (
+        <ReviewModal
+          comments={
+            commentFilter === "all"
+              ? pageDetail.comments
+              : pageDetail.comments.filter((c) => c.status === "open" || isAiResolvedUnaccepted(c))
+          }
+          initialCommentId={reviewModalTarget}
+          onClose={() => setReviewModalTarget(undefined)}
+          onAccept={async (c) => {
+            const targetPageId = pageDetail.page.id;
+            await api.acceptComment(c.id);
+            await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+          }}
+          onNotFixed={async (c, note) => {
+            const targetPageId = pageDetail.page.id;
+            await api.updateComment(c.id, { status: "open" });
+            if (note) {
+              await api.addReply(c.id, note);
+            }
+            await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+          }}
+          onReply={async (c, body) => {
+            const targetPageId = pageDetail.page.id;
+            await api.addReply(c.id, body);
+            await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+          }}
+          onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
+          onToggleResolve={async (c) => {
+            const targetPageId = pageDetail.page.id;
+            await api.updateComment(c.id, {
+              status: c.status === "resolved" ? "open" : "resolved",
+            });
+            await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+          }}
+          onJumpToCanvas={(c) => {
+            canvasRef.current?.focusComment(c);
+          }}
+        />
+      )}
 
       {/* Toast */}
       {toastMsg && <div className="toast">{toastMsg}</div>}

@@ -4,23 +4,33 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ActorType,
+  BulkOperationError,
   CanvasItem,
   CommentAttachment,
+  CommentOutcome,
+  CommentOutcomeKind,
   CommentReply,
   CommentStatus,
   CommentThread,
+  CommentVerification,
+  CommentVerificationVerdict,
+  EvidenceBox,
   HistoryEvent,
   ItemKind,
   ItemRevision,
+  LinkedCommentSummary,
   Page,
   PageDetail,
   Project,
   RevisionRound,
   RevisionRoundStatus,
+  RoundCheckCommentItem,
+  RoundCheckReport,
   Section,
+  SlotCheckEntry,
   WorkspaceTree,
 } from "../shared/types.js";
-import { computeDisplaySize, slugify } from "../shared/utils.js";
+import { computeDisplaySize, slugify, validatePublicUrl } from "../shared/utils.js";
 import { ensureDataDirs, type PinboardConfig } from "./config.js";
 import {
   type CommentCropResult,
@@ -31,14 +41,43 @@ import {
 
 export { computeDisplaySize, slugify };
 
+export const UNIDENTIFIED_ACTOR = "Unidentified API client";
+
+export class DbError extends Error {
+  status: number;
+  details?: unknown;
+  constructor(status: number, message: string, details?: unknown) {
+    super(message);
+    this.status = status;
+    this.details = details;
+  }
+}
+
+export function resolveDbActor(
+  actor?: string | null,
+  actorType?: ActorType | null
+): { actor: string; actorType: ActorType } {
+  const trimmed = typeof actor === "string" ? actor.trim() : "";
+  if (actorType === "human") {
+    return { actor: trimmed || "You", actorType: "human" };
+  }
+  if (actorType === "ai") {
+    return { actor: trimmed || "AI", actorType: "ai" };
+  }
+  return { actor: trimmed || UNIDENTIFIED_ACTOR, actorType: "ai" };
+}
+
 function normalizeCommitSha(raw?: string | null): string | null {
   if (!raw || typeof raw !== "string") return null;
   const cleaned = raw.trim().toLowerCase();
   return /^[0-9a-f]{4,40}$/.test(cleaned) ? cleaned : null;
 }
 
+let lastNowMs = 0;
 function nowIso(): string {
-  return new Date().toISOString();
+  const now = Date.now();
+  lastNowMs = now > lastNowMs ? now : lastNowMs + 1;
+  return new Date(lastNowMs).toISOString();
 }
 
 function makeId(prefix: string): string {
@@ -88,12 +127,17 @@ export class PinboardDB {
         title TEXT NOT NULL,
         description TEXT,
         sort_order INTEGER NOT NULL DEFAULT 0,
+        archived_at TEXT,
+        archived_by TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_project_parent_slug
-        ON pages(project_id, COALESCE(parent_id, ''), slug);
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS sections (
         id TEXT PRIMARY KEY,
@@ -177,10 +221,52 @@ export class PinboardDB {
         body TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'open',
         resolved_by TEXT,
+        resolved_by_type TEXT,
         resolved_at TEXT,
         resolved_commit_sha TEXT,
+        accepted_at TEXT,
+        accepted_by TEXT,
+        applies_everywhere INTEGER NOT NULL DEFAULT 0,
+        raised_before_comment_id TEXT REFERENCES comments(id) ON DELETE SET NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS comment_outcomes (
+        id TEXT PRIMARY KEY,
+        comment_id TEXT NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+        outcome TEXT NOT NULL,
+        explanation TEXT NOT NULL,
+        evidence_revision_id TEXT REFERENCES item_revisions(id) ON DELETE SET NULL,
+        evidence_item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+        evidence_slot_key TEXT,
+        evidence_x REAL,
+        evidence_y REAL,
+        evidence_width REAL,
+        evidence_height REAL,
+        no_visual_reason TEXT,
+        slots_checked_json TEXT,
+        author TEXT NOT NULL,
+        author_type TEXT NOT NULL DEFAULT 'ai',
+        commit_sha TEXT,
+        stale_at TEXT,
+        stale_reason TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS comment_verifications (
+        id TEXT PRIMARY KEY,
+        comment_id TEXT NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+        outcome_id TEXT NOT NULL REFERENCES comment_outcomes(id) ON DELETE CASCADE,
+        verdict TEXT NOT NULL,
+        observation TEXT NOT NULL,
+        evidence_revision_id TEXT,
+        author TEXT NOT NULL,
+        author_type TEXT NOT NULL DEFAULT 'ai',
+        is_independent INTEGER NOT NULL DEFAULT 0,
+        stale_at TEXT,
+        stale_reason TEXT,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS comment_replies (
@@ -241,9 +327,31 @@ export class PinboardDB {
       CREATE INDEX IF NOT EXISTS idx_items_page ON items(page_id);
       CREATE INDEX IF NOT EXISTS idx_projects_repo_path ON projects(repo_path);
       CREATE INDEX IF NOT EXISTS idx_revision_rounds_page ON revision_rounds(page_id, number DESC);
+      CREATE INDEX IF NOT EXISTS idx_comment_outcomes_comment ON comment_outcomes(comment_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_comment_verifications_comment ON comment_verifications(comment_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_comment_verifications_outcome ON comment_verifications(outcome_id, created_at DESC);
     `);
 
     // Safe additive migrations for existing databases
+    const pageCols = this.db.prepare(`PRAGMA table_info(pages)`).all() as Array<{ name: string }>;
+    if (!pageCols.some((c) => c.name === "archived_at")) {
+      this.db.exec(`ALTER TABLE pages ADD COLUMN archived_at TEXT;`);
+    }
+    if (!pageCols.some((c) => c.name === "archived_by")) {
+      this.db.exec(`ALTER TABLE pages ADD COLUMN archived_by TEXT;`);
+    }
+    // Replace legacy full unique index with active-only partial unique index so archived page slugs can be reused
+    const legacyPageIdx = this.db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_pages_project_parent_slug'`)
+      .get() as { sql?: string } | undefined;
+    if (legacyPageIdx?.sql && !legacyPageIdx.sql.includes("archived_at IS NULL")) {
+      this.db.exec(`DROP INDEX IF EXISTS idx_pages_project_parent_slug;`);
+    }
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_project_parent_slug_active
+        ON pages(project_id, COALESCE(parent_id, ''), slug) WHERE archived_at IS NULL;
+    `);
+
     const revCols = this.db.prepare(`PRAGMA table_info(item_revisions)`).all() as Array<{ name: string }>;
     if (!revCols.some((c) => c.name === "content_hash")) {
       this.db.exec(`ALTER TABLE item_revisions ADD COLUMN content_hash TEXT;`);
@@ -261,6 +369,32 @@ export class PinboardDB {
     }
     if (!commentCols.some((c) => c.name === "resolved_commit_sha")) {
       this.db.exec(`ALTER TABLE comments ADD COLUMN resolved_commit_sha TEXT;`);
+    }
+    if (!commentCols.some((c) => c.name === "resolved_by_type")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN resolved_by_type TEXT;`);
+    }
+    let addedAcceptedAt = false;
+    if (!commentCols.some((c) => c.name === "accepted_at")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN accepted_at TEXT;`);
+      addedAcceptedAt = true;
+    }
+    if (!commentCols.some((c) => c.name === "accepted_by")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN accepted_by TEXT;`);
+    }
+    if (!commentCols.some((c) => c.name === "applies_everywhere")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN applies_everywhere INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!commentCols.some((c) => c.name === "raised_before_comment_id")) {
+      this.db.exec(`ALTER TABLE comments ADD COLUMN raised_before_comment_id TEXT;`);
+    }
+    if (addedAcceptedAt) {
+      // Mark comments that were already resolved before this migration as accepted so old boards don't flood
+      this.db.exec(`
+        UPDATE comments
+        SET accepted_at = COALESCE(resolved_at, updated_at),
+            accepted_by = COALESCE(resolved_by, 'Migrated')
+        WHERE status = 'resolved' AND accepted_at IS NULL;
+      `);
     }
 
     const replyCols = this.db.prepare(`PRAGMA table_info(comment_replies)`).all() as Array<{ name: string }>;
@@ -325,6 +459,49 @@ export class PinboardDB {
     }
   }
 
+  // ---------- Settings ----------
+
+  getSetting(key: string): string | null {
+    const row = this.db.prepare(`SELECT value FROM settings WHERE key = ?`).get(key) as
+      | { value: string }
+      | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  setSetting(key: string, value: string): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, ts);
+  }
+
+  deleteSetting(key: string): void {
+    this.db.prepare(`DELETE FROM settings WHERE key = ?`).run(key);
+  }
+
+  getPublicUrl(): string | null {
+    const raw = this.getSetting("public_url");
+    if (!raw) return null;
+    try {
+      return validatePublicUrl(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  setPublicUrl(raw: string | null): string | null {
+    if (raw === null || raw.trim() === "") {
+      this.deleteSetting("public_url");
+      return null;
+    }
+    const normalized = validatePublicUrl(raw);
+    this.setSetting("public_url", normalized);
+    return normalized;
+  }
+
   // ---------- History ----------
 
   recordHistory(input: {
@@ -340,8 +517,7 @@ export class PinboardDB {
   }): HistoryEvent {
     const id = makeId("evt");
     const createdAt = nowIso();
-    const actor = input.actor || "You";
-    const actorType: ActorType = input.actorType || "human";
+    const { actor, actorType } = resolveDbActor(input.actor, input.actorType);
     const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
 
     this.db
@@ -430,8 +606,8 @@ export class PinboardDB {
     const rows = this.db
       .prepare(
         `SELECT p.*,
-          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
-          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
+          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id AND pg.archived_at IS NULL) AS page_count,
+          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND pg.archived_at IS NULL AND c.status = 'open') AS open_comment_count
          FROM projects p
          ORDER BY p.updated_at DESC, p.name ASC`
       )
@@ -444,8 +620,8 @@ export class PinboardDB {
     const row = this.db
       .prepare(
         `SELECT p.*,
-          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
-          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
+          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id AND pg.archived_at IS NULL) AS page_count,
+          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND pg.archived_at IS NULL AND c.status = 'open') AS open_comment_count
          FROM projects p
          WHERE p.id = ? OR p.slug = ?
          ORDER BY CASE WHEN p.id = ? THEN 0 ELSE 1 END
@@ -460,8 +636,8 @@ export class PinboardDB {
     const row = this.db
       .prepare(
         `SELECT p.*,
-          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id) AS page_count,
-          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND c.status = 'open') AS open_comment_count
+          (SELECT COUNT(*) FROM pages pg WHERE pg.project_id = p.id AND pg.archived_at IS NULL) AS page_count,
+          (SELECT COUNT(*) FROM comments c JOIN pages pg ON pg.id = c.page_id WHERE pg.project_id = p.id AND pg.archived_at IS NULL AND c.status = 'open') AS open_comment_count
          FROM projects p
          WHERE p.repo_path = ?`
       )
@@ -590,14 +766,33 @@ export class PinboardDB {
   deleteProject(idOrSlug: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getProject(idOrSlug);
     if (!existing) return false;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      const humanHit = this.db
+        .prepare(
+          `SELECT 1 FROM comments c
+           JOIN pages pg ON pg.id = c.page_id
+           WHERE pg.project_id = ?
+             AND (c.author_type = 'human'
+               OR EXISTS (SELECT 1 FROM comment_replies r WHERE r.comment_id = c.id AND r.author_type = 'human'))
+           LIMIT 1`
+        )
+        .get(existing.id);
+      if (humanHit) {
+        throw new DbError(
+          403,
+          `Cannot delete project "${existing.name}" because it contains human feedback. Archive pages individually instead or ask a human to delete the project.`
+        );
+      }
+    }
     this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(existing.id);
     this.recordHistory({
       projectId: existing.id,
       entityType: "project",
       entityId: existing.id,
       action: "deleted",
-      actor,
-      actorType,
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Deleted project "${existing.name}"`,
       payload: { slug: existing.slug },
     });
@@ -632,6 +827,8 @@ export class PinboardDB {
       title: String(r.title),
       description: r.description ? String(r.description) : null,
       sortOrder: Number(r.sort_order ?? 0),
+      archivedAt: r.archived_at ? String(r.archived_at) : null,
+      archivedBy: r.archived_by ? String(r.archived_by) : null,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
       openCommentCount: r.open_comment_count !== undefined ? Number(r.open_comment_count) : undefined,
@@ -639,8 +836,8 @@ export class PinboardDB {
     }));
   }
 
-  listPages(projectId: string): Page[] {
-    const rows = this.db
+  listPages(projectId: string, opts?: { includeArchived?: boolean; onlyArchived?: boolean }): Page[] {
+    const allRows = this.db
       .prepare(
         `SELECT pg.*,
           (SELECT COUNT(*) FROM comments c WHERE c.page_id = pg.id AND c.status = 'open') AS open_comment_count,
@@ -650,16 +847,25 @@ export class PinboardDB {
          ORDER BY pg.updated_at DESC, pg.created_at DESC`
       )
       .all(projectId) as Record<string, unknown>[];
-    return this.buildPagePaths(rows);
+    const allBuilt = this.buildPagePaths(allRows);
+    if (opts?.onlyArchived) return allBuilt.filter((p) => Boolean(p.archivedAt));
+    if (opts?.includeArchived) return allBuilt;
+    return allBuilt.filter((p) => !p.archivedAt);
   }
 
-  getWorkspaceTree(): WorkspaceTree {
+  getWorkspaceTree(opts?: { includeArchived?: boolean }): WorkspaceTree {
     const projects = this.listProjects();
     return {
-      projects: projects.map((proj) => ({
-        ...proj,
-        pages: this.listPages(proj.id),
-      })),
+      projects: projects.map((proj) => {
+        const all = this.listPages(proj.id, { includeArchived: true });
+        const pages = all.filter((p) => !p.archivedAt);
+        const archivedPages = all.filter((p) => Boolean(p.archivedAt));
+        return {
+          ...proj,
+          pages,
+          ...(opts?.includeArchived || archivedPages.length > 0 ? { archivedPages } : {}),
+        };
+      }),
     };
   }
 
@@ -668,14 +874,29 @@ export class PinboardDB {
       | { project_id: string }
       | undefined;
     if (!row) return null;
-    const pages = this.listPages(row.project_id);
+    const pages = this.listPages(row.project_id, { includeArchived: true });
     return pages.find((p) => p.id === pageId) || null;
   }
 
-  resolvePage(projectIdOrSlug: string, pageIdOrPath: string): { project: Project; page: Page } | null {
+  assertPageActive(page: Page | null, pageIdForMsg?: string): Page {
+    if (!page) throw new DbError(404, `Page not found${pageIdForMsg ? `: ${pageIdForMsg}` : ""}`);
+    if (page.archivedAt) {
+      throw new DbError(
+        409,
+        `Page "${page.title}" (${page.slug}) is archived. Restore it first or target a different page.`
+      );
+    }
+    return page;
+  }
+
+  resolvePage(
+    projectIdOrSlug: string,
+    pageIdOrPath: string,
+    opts?: { includeArchived?: boolean }
+  ): { project: Project; page: Page } | null {
     const project = this.getProject(projectIdOrSlug);
     if (!project) return null;
-    const pages = this.listPages(project.id);
+    const pages = this.listPages(project.id, { includeArchived: opts?.includeArchived });
     const cleaned = pageIdOrPath.trim().replace(/^\/+|\/+$/g, "");
     const exact =
       pages.find((p) => p.id === cleaned) ||
@@ -701,20 +922,34 @@ export class PinboardDB {
     actor?: string;
     actorType?: ActorType;
   }): Page {
-    const pages = this.listPages(input.projectId);
+    const allPages = this.listPages(input.projectId, { includeArchived: true });
+    const activePages = allPages.filter((p) => !p.archivedAt);
     const parentId = input.parentId ?? null;
     if (parentId) {
-      const parent = pages.find((p) => p.id === parentId);
+      const parent = activePages.find((p) => p.id === parentId);
       if (!parent) {
+        const archivedParent = allPages.find((p) => p.id === parentId && p.archivedAt);
+        if (archivedParent) {
+          throw new DbError(409, `Parent page "${archivedParent.title}" is archived. Restore it first.`);
+        }
         throw new Error(`Parent page ${parentId} does not belong to project ${input.projectId}`);
       }
     }
     const rawInput = (input.slug || input.title).trim();
     const rawSlug = rawInput.replace(/\//g, "-");
     const slug = slugify(rawSlug);
+    if (parentId === null) {
+      const archivedById = allPages.find((p) => p.id === rawInput && p.archivedAt);
+      if (archivedById) {
+        throw new DbError(
+          409,
+          `Page "${archivedById.title}" (${archivedById.id}) is archived. Restore it first before uploading.`
+        );
+      }
+    }
     const existing =
-      (parentId === null ? pages.find((p) => p.id === rawInput) : undefined) ||
-      pages.find((p) => (p.parentId ?? null) === parentId && p.slug === slug);
+      (parentId === null ? activePages.find((p) => p.id === rawInput) : undefined) ||
+      activePages.find((p) => (p.parentId ?? null) === parentId && p.slug === slug);
     if (existing) {
       if (input.description && input.description !== existing.description) {
         return this.updatePage(existing.id, {
@@ -729,7 +964,7 @@ export class PinboardDB {
     const id = makeId("page");
     const ts = nowIso();
     const maxSortRow = this.db
-      .prepare(`SELECT COALESCE(MAX(sort_order), -1) AS m FROM pages WHERE project_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '')`)
+      .prepare(`SELECT COALESCE(MAX(sort_order), -1) AS m FROM pages WHERE project_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') AND archived_at IS NULL`)
       .get(input.projectId, parentId) as { m: number };
     const sortOrder = Number(maxSortRow.m) + 1;
 
@@ -813,22 +1048,150 @@ export class PinboardDB {
     return this.getPageById(existing.id);
   }
 
-  deletePage(pageId: string, actor?: string, actorType?: ActorType): boolean {
+  archivePage(pageId: string, actor?: string, actorType?: ActorType): Page | null {
+    const existing = this.getPageById(pageId);
+    if (!existing) return null;
+    if (existing.archivedAt) return existing;
+    const resolved = resolveDbActor(actor, actorType);
+    const ts = nowIso();
+    // Archive this page and any active descendant subpages so nothing is orphaned
+    const allPages = this.listPages(existing.projectId, { includeArchived: true });
+    const toArchive = new Set<string>([existing.id]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const p of allPages) {
+        if (!p.archivedAt && p.parentId && toArchive.has(p.parentId) && !toArchive.has(p.id)) {
+          toArchive.add(p.id);
+          added = true;
+        }
+      }
+    }
+    const stmt = this.db.prepare(
+      `UPDATE pages SET archived_at = ?, archived_by = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL`
+    );
+    for (const id of toArchive) {
+      stmt.run(ts, resolved.actor, ts, id);
+    }
+    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, existing.projectId);
+    this.recordHistory({
+      projectId: existing.projectId,
+      pageId: existing.id,
+      entityType: "page",
+      entityId: existing.id,
+      action: "archived",
+      actor: resolved.actor,
+      actorType: resolved.actorType,
+      summary: `Archived page "${existing.title}"`,
+      payload: { path: existing.path, archivedCount: toArchive.size },
+    });
+    return this.getPageById(existing.id);
+  }
+
+  restorePage(
+    pageId: string,
+    opts?: { slug?: string; actor?: string; actorType?: ActorType }
+  ): { page: Page; renamedSlug?: string } | null {
+    const existing = this.getPageById(pageId);
+    if (!existing) return null;
+    if (!existing.archivedAt) return { page: existing };
+    const resolved = resolveDbActor(opts?.actor, opts?.actorType);
+    const ts = nowIso();
+
+    // If parent is archived, reparent to root (null) or fail? Reparenting to root if parent is archived keeps it accessible.
+    let nextParentId = existing.parentId;
+    if (nextParentId) {
+      const parent = this.getPageById(nextParentId);
+      if (!parent || parent.archivedAt) {
+        nextParentId = null;
+      }
+    }
+
+    const activeSiblings = this.listPages(existing.projectId).filter(
+      (p) => (p.parentId ?? null) === (nextParentId ?? null)
+    );
+    const activeSlugs = new Set(activeSiblings.map((p) => p.slug));
+    const desiredSlug = opts?.slug ? slugify(opts.slug) : existing.slug;
+    let finalSlug = desiredSlug;
+    let renamedSlug: string | undefined;
+    if (activeSlugs.has(finalSlug)) {
+      if (opts?.slug) {
+        throw new DbError(409, `Active page with slug "${finalSlug}" already exists in this project`);
+      }
+      let suffix = 2;
+      finalSlug = `${desiredSlug}-restored`;
+      while (activeSlugs.has(finalSlug)) {
+        finalSlug = `${desiredSlug}-restored-${suffix++}`;
+      }
+      renamedSlug = finalSlug;
+    }
+
+    this.db
+      .prepare(
+        `UPDATE pages SET parent_id = ?, slug = ?, archived_at = NULL, archived_by = NULL, updated_at = ? WHERE id = ?`
+      )
+      .run(nextParentId, finalSlug, ts, existing.id);
+    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, existing.projectId);
+
+    this.recordHistory({
+      projectId: existing.projectId,
+      pageId: existing.id,
+      entityType: "page",
+      entityId: existing.id,
+      action: "restored",
+      actor: resolved.actor,
+      actorType: resolved.actorType,
+      summary: `Restored page "${existing.title}"${renamedSlug ? ` as "${renamedSlug}"` : ""}`,
+      payload: { previousSlug: existing.slug, slug: finalSlug, renamedSlug: renamedSlug ?? null },
+    });
+
+    return { page: this.getPageById(existing.id)!, ...(renamedSlug ? { renamedSlug } : {}) };
+  }
+
+  permanentlyDeletePage(pageId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getPageById(pageId);
     if (!existing) return false;
+    if (!existing.archivedAt) {
+      throw new DbError(
+        409,
+        `Page "${existing.title}" must be archived before permanent deletion.`
+      );
+    }
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      const humanHit = this.db
+        .prepare(
+          `SELECT 1 FROM comments c
+           WHERE c.page_id = ?
+             AND (c.author_type = 'human'
+               OR EXISTS (SELECT 1 FROM comment_replies r WHERE r.comment_id = c.id AND r.author_type = 'human'))
+           LIMIT 1`
+        )
+        .get(existing.id);
+      if (humanHit) {
+        throw new DbError(
+          403,
+          `Cannot permanently delete archived page "${existing.title}" because it contains human feedback. Keep it archived or ask a human to permanently delete it.`
+        );
+      }
+    }
     this.db.prepare(`DELETE FROM pages WHERE id = ?`).run(existing.id);
     this.recordHistory({
       projectId: existing.projectId,
       pageId: existing.id,
       entityType: "page",
       entityId: existing.id,
-      action: "deleted",
-      actor,
-      actorType,
-      summary: `Deleted page "${existing.title}"`,
+      action: "permanently_deleted",
+      actor: resolved.actor,
+      actorType: resolved.actorType,
+      summary: `Permanently deleted page "${existing.title}"`,
       payload: { path: existing.path },
     });
     return true;
+  }
+
+  deletePage(pageId: string, actor?: string, actorType?: ActorType): boolean {
+    return Boolean(this.archivePage(pageId, actor, actorType));
   }
 
   // ---------- Sections ----------
@@ -896,8 +1259,7 @@ export class PinboardDB {
     actor?: string;
     actorType?: ActorType;
   }): Section {
-    const page = this.getPageById(input.pageId);
-    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    const page = this.assertPageActive(this.getPageById(input.pageId), input.pageId);
     const slug = slugify(input.slug || input.title);
     const existingSections = this.listSections(input.pageId);
     const existing = this.findSectionByNameOrSlug(input.pageId, input.slug || input.title);
@@ -1227,8 +1589,7 @@ export class PinboardDB {
     actor?: string;
     actorType?: ActorType;
   }): { item: CanvasItem; revision: ItemRevision; created: boolean; deduped?: boolean } {
-    const page = this.getPageById(input.pageId);
-    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    const page = this.assertPageActive(this.getPageById(input.pageId), input.pageId);
     if (
       input.width !== undefined &&
       input.height !== undefined &&
@@ -1483,6 +1844,9 @@ export class PinboardDB {
       this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
       this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
 
+      // Mark any non-stale outcomes/verifications referencing this evidence item as stale
+      this.markEvidenceOutcomesStaleForItem(existing.id, revId, "Evidence slot received a newer revision", ts);
+
       this.recordHistory({
         projectId: page.projectId,
         pageId: page.id,
@@ -1608,8 +1972,7 @@ export class PinboardDB {
     actor?: string;
     actorType?: ActorType;
   }): CanvasItem {
-    const page = this.getPageById(input.pageId);
-    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    const page = this.assertPageActive(this.getPageById(input.pageId), input.pageId);
     if (input.sectionId) {
       const sec = this.getSection(input.sectionId);
       if (!sec || sec.pageId !== input.pageId) {
@@ -1823,8 +2186,7 @@ export class PinboardDB {
     actor?: string;
     actorType?: ActorType;
   }): { item: CanvasItem; created: boolean } {
-    const page = this.getPageById(input.pageId);
-    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    const page = this.assertPageActive(this.getPageById(input.pageId), input.pageId);
     if (input.sectionId) {
       const sec = this.getSection(input.sectionId);
       if (!sec || sec.pageId !== input.pageId) {
@@ -1954,8 +2316,7 @@ export class PinboardDB {
     }
     const page = this.getPageById(existing.pageId);
     const ts = nowIso();
-    const actor = patch.actor || "You";
-    const actorType: ActorType = patch.actorType || "human";
+    const { actor, actorType } = resolveDbActor(patch.actor, patch.actorType);
 
     const normOpt = (v?: string | null): string | null => (v ? v : null);
     const title = patch.title !== undefined ? patch.title.trim() : existing.title;
@@ -2165,6 +2526,24 @@ export class PinboardDB {
   deleteItem(itemId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getItem(itemId);
     if (!existing) return false;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      const humanHit = this.db
+        .prepare(
+          `SELECT 1 FROM comments c
+           WHERE c.item_id = ?
+             AND (c.author_type = 'human'
+               OR EXISTS (SELECT 1 FROM comment_replies r WHERE r.comment_id = c.id AND r.author_type = 'human'))
+           LIMIT 1`
+        )
+        .get(existing.id);
+      if (humanHit) {
+        throw new DbError(
+          403,
+          `Cannot delete "${existing.title}" because it has human comments. Use \`pinboard item archive\` instead to retire the slot while preserving comments and history.`
+        );
+      }
+    }
     if (!existing.archivedAt) {
       const activeReferrers = this.listItems(existing.pageId).filter(
         (other) =>
@@ -2189,8 +2568,8 @@ export class PinboardDB {
       entityType: "item",
       entityId: existing.id,
       action: "deleted",
-      actor,
-      actorType,
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Deleted "${existing.title}"`,
       payload: { kind: existing.kind, sourcePath: existing.sourcePath },
     });
@@ -2297,6 +2676,76 @@ export class PinboardDB {
       replyMap.set(rep.commentId, list);
     }
 
+    // Load outcomes and verifications for all comments on this page
+    const outcomeRows = this.db
+      .prepare(
+        `SELECT o.* FROM comment_outcomes o
+         JOIN comments c ON c.id = o.comment_id
+         WHERE c.page_id = ?
+         ORDER BY o.created_at DESC, o.rowid DESC`
+      )
+      .all(pageId) as Record<string, unknown>[];
+    const outcomesByComment = new Map<string, CommentOutcome[]>();
+    for (const orow of outcomeRows) {
+      const mapped = this.mapOutcomeRow(orow, itemMap);
+      const list = outcomesByComment.get(mapped.commentId) || [];
+      list.push(mapped);
+      outcomesByComment.set(mapped.commentId, list);
+    }
+
+    const verRows = this.db
+      .prepare(
+        `SELECT v.* FROM comment_verifications v
+         JOIN comments c ON c.id = v.comment_id
+         WHERE c.page_id = ?
+         ORDER BY v.created_at DESC, v.rowid DESC`
+      )
+      .all(pageId) as Record<string, unknown>[];
+    const outcomeById = new Map<string, CommentOutcome>();
+    for (const list of outcomesByComment.values()) {
+      for (const o of list) outcomeById.set(o.id, o);
+    }
+    const verificationsByComment = new Map<string, CommentVerification[]>();
+    for (const vrow of verRows) {
+      const mapped = this.mapVerificationRow(vrow, outcomeById);
+      const list = verificationsByComment.get(mapped.commentId) || [];
+      list.push(mapped);
+      verificationsByComment.set(mapped.commentId, list);
+    }
+
+    // Load "Raised before" and "Raised again by" links across pages in the same project
+    const linkedIds = new Set<string>();
+    const commentIdsOnPage = rows.map((r) => String(r.id));
+    for (const r of rows) {
+      if (r.raised_before_comment_id) linkedIds.add(String(r.raised_before_comment_id));
+    }
+    const raisedAgainByMap = new Map<string, LinkedCommentSummary[]>();
+    let linkedSummaryMap = new Map<string, LinkedCommentSummary>();
+    if (commentIdsOnPage.length > 0) {
+      const placeholders = commentIdsOnPage.map(() => "?").join(",");
+      const reverseRows = this.db
+        .prepare(
+          `SELECT id, raised_before_comment_id FROM comments
+           WHERE raised_before_comment_id IN (${placeholders})
+           ORDER BY created_at ASC`
+        )
+        .all(...commentIdsOnPage) as Array<{ id: string; raised_before_comment_id: string }>;
+      for (const rr of reverseRows) {
+        linkedIds.add(String(rr.id));
+      }
+      const summaryCache = this.loadLinkedCommentSummaries(Array.from(linkedIds));
+      for (const rr of reverseRows) {
+        const targetId = String(rr.raised_before_comment_id);
+        const sum = summaryCache.get(String(rr.id));
+        if (sum) {
+          const list = raisedAgainByMap.get(targetId) || [];
+          list.push(sum);
+          raisedAgainByMap.set(targetId, list);
+        }
+      }
+      linkedSummaryMap = summaryCache;
+    }
+
     // Pre-resolve crop jobs grouped by revision assetFilename so at most ONE decoded JPEG frame
     // is retained in memory at any moment (bounded aggregate memory even on huge boards).
     const effectiveDimsByAsset = new Map<string, { width: number; height: number }>();
@@ -2399,9 +2848,42 @@ export class PinboardDB {
 
       const pinnedRevisionId = rev?.id ?? revId;
       const currentRevisionId = currentRev?.id ?? item?.currentRevisionId ?? null;
+      const cid = String(r.id);
+      const outcomes = outcomesByComment.get(cid) || [];
+      const currentOutcome = outcomes[0] ?? null;
+      const verifications = verificationsByComment.get(cid) || [];
+      const currentVerification =
+        currentOutcome
+          ? verifications.find((v) => v.outcomeId === currentOutcome.id) ?? null
+          : verifications[0] ?? null;
+
+      let afterCropFilePath: string | null = null;
+      if (opts?.includeCrops && currentOutcome?.evidenceRevisionId) {
+        const evItem = currentOutcome.evidenceItemId ? itemMap.get(currentOutcome.evidenceItemId) : undefined;
+        const evRev = evItem?.revisions.find((rv) => rv.id === currentOutcome.evidenceRevisionId);
+        if (evRev) {
+          const evEff = getEffectiveRevDims(evRev);
+          const evBox = currentOutcome.evidenceBox;
+          const evCrop = resolveCommentCrop({
+            assetsDir: this.config.assetsDir,
+            cropsDir: this.config.cropsDir,
+            assetFilename: evRev.assetFilename,
+            mimeType: evRev.mimeType,
+            naturalWidth: evEff.width,
+            naturalHeight: evEff.height,
+            x: evBox ? evBox.x : currentOutcome.evidenceItemId === itemId ? x : 50,
+            y: evBox ? evBox.y : currentOutcome.evidenceItemId === itemId ? y : 50,
+            width: evBox ? evBox.width : currentOutcome.evidenceItemId === itemId ? width : null,
+            height: evBox ? evBox.height : currentOutcome.evidenceItemId === itemId ? height : null,
+          });
+          afterCropFilePath = evCrop.cropFilePath;
+        }
+      }
+
+      const raisedBeforeCommentId = r.raised_before_comment_id ? String(r.raised_before_comment_id) : null;
 
       return {
-        id: String(r.id),
+        id: cid,
         pageId: String(r.page_id),
         itemId,
         revisionId: revId,
@@ -2424,6 +2906,8 @@ export class PinboardDB {
         ...(opts?.includeCrops
           ? {
               cropFilePath: crop?.cropFilePath ?? null,
+              beforeCropFilePath: crop?.cropFilePath ?? null,
+              afterCropFilePath,
               cropBounds: crop?.cropBounds ?? null,
               cropUnavailableReason: crop?.cropUnavailableReason ?? null,
             }
@@ -2439,16 +2923,305 @@ export class PinboardDB {
         author: String(r.author),
         authorType: String(r.author_type) as ActorType,
         body: String(r.body),
-        attachments: commentAttMap.get(String(r.id)) || [],
+        attachments: commentAttMap.get(cid) || [],
         status: String(r.status) as CommentStatus,
         resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
+        resolvedByType: r.resolved_by_type ? (String(r.resolved_by_type) as ActorType) : null,
         resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
         resolvedCommitSha: r.resolved_commit_sha ? String(r.resolved_commit_sha) : null,
+        acceptedAt: r.accepted_at ? String(r.accepted_at) : null,
+        acceptedBy: r.accepted_by ? String(r.accepted_by) : null,
+        appliesEverywhere: Boolean(Number(r.applies_everywhere ?? 0)),
+        raisedBeforeCommentId,
+        raisedBefore: raisedBeforeCommentId ? (linkedSummaryMap.get(raisedBeforeCommentId) ?? null) : null,
+        raisedAgainBy: raisedAgainByMap.get(cid) || [],
+        currentOutcome,
+        outcomes,
+        currentVerification,
+        verifications,
         createdAt: String(r.created_at),
         updatedAt: String(r.updated_at),
-        replies: replyMap.get(String(r.id)) || [],
+        replies: replyMap.get(cid) || [],
       };
     });
+  }
+
+  private mapOutcomeRow(
+    row: Record<string, unknown>,
+    itemMap: Map<string, CanvasItem>
+  ): CommentOutcome {
+    const evidenceItemId = row.evidence_item_id ? String(row.evidence_item_id) : null;
+    const evidenceRevisionId = row.evidence_revision_id ? String(row.evidence_revision_id) : null;
+    let staleAt = row.stale_at ? String(row.stale_at) : null;
+    let staleReason = row.stale_reason ? String(row.stale_reason) : null;
+    if (!staleAt && evidenceItemId && evidenceRevisionId) {
+      const evItem = itemMap.get(evidenceItemId);
+      const latestRev = evItem?.revisions[evItem.revisions.length - 1];
+      if (latestRev && latestRev.id !== evidenceRevisionId) {
+        staleAt = latestRev.createdAt;
+        staleReason = "Evidence slot received a newer revision";
+      }
+    }
+    const evidenceBox: EvidenceBox | null =
+      row.evidence_x != null &&
+      row.evidence_y != null &&
+      row.evidence_width != null &&
+      row.evidence_height != null
+        ? {
+            x: Number(row.evidence_x),
+            y: Number(row.evidence_y),
+            width: Number(row.evidence_width),
+            height: Number(row.evidence_height),
+          }
+        : null;
+    let slotsChecked: SlotCheckEntry[] | null = null;
+    if (row.slots_checked_json) {
+      try {
+        const parsed = JSON.parse(String(row.slots_checked_json));
+        if (Array.isArray(parsed)) slotsChecked = parsed as SlotCheckEntry[];
+      } catch {
+        slotsChecked = null;
+      }
+    }
+    return {
+      id: String(row.id),
+      commentId: String(row.comment_id),
+      outcome: String(row.outcome) as CommentOutcomeKind,
+      explanation: String(row.explanation),
+      evidenceRevisionId,
+      evidenceItemId,
+      evidenceSlotKey: row.evidence_slot_key ? String(row.evidence_slot_key) : null,
+      evidenceBox,
+      noVisualReason: row.no_visual_reason ? String(row.no_visual_reason) : null,
+      slotsChecked,
+      author: String(row.author),
+      authorType: String(row.author_type) as ActorType,
+      commitSha: row.commit_sha ? String(row.commit_sha) : null,
+      staleAt,
+      staleReason,
+      isStale: Boolean(staleAt),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  private mapVerificationRow(
+    row: Record<string, unknown>,
+    outcomeById: Map<string, CommentOutcome>
+  ): CommentVerification {
+    const outcomeId = String(row.outcome_id);
+    const parentOutcome = outcomeById.get(outcomeId);
+    const staleAt = row.stale_at
+      ? String(row.stale_at)
+      : parentOutcome?.staleAt ?? null;
+    const staleReason = row.stale_reason
+      ? String(row.stale_reason)
+      : parentOutcome?.staleReason ?? null;
+    return {
+      id: String(row.id),
+      commentId: String(row.comment_id),
+      outcomeId,
+      verdict: String(row.verdict) as CommentVerificationVerdict,
+      observation: String(row.observation),
+      evidenceRevisionId: row.evidence_revision_id ? String(row.evidence_revision_id) : null,
+      author: String(row.author),
+      authorType: String(row.author_type) as ActorType,
+      isIndependent: Boolean(Number(row.is_independent ?? 0)),
+      staleAt,
+      staleReason,
+      isStale: Boolean(staleAt),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  private loadLinkedCommentSummaries(commentIds: string[]): Map<string, LinkedCommentSummary> {
+    const map = new Map<string, LinkedCommentSummary>();
+    if (commentIds.length === 0) return map;
+    const placeholders = commentIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, c.page_id, c.number, c.body, c.status, c.author, c.author_type, c.created_at,
+                pg.project_id, pg.slug AS page_slug, pg.title AS page_title
+         FROM comments c
+         JOIN pages pg ON pg.id = c.page_id
+         WHERE c.id IN (${placeholders})`
+      )
+      .all(...commentIds) as Record<string, unknown>[];
+    if (rows.length === 0) return map;
+
+    const projectPagesCache = new Map<string, Map<string, Page>>();
+    const getPagePath = (projectId: string, pageId: string, fallbackSlug: string): string => {
+      let pm = projectPagesCache.get(projectId);
+      if (!pm) {
+        pm = new Map(this.listPages(projectId, { includeArchived: true }).map((p) => [p.id, p]));
+        projectPagesCache.set(projectId, pm);
+      }
+      return pm.get(pageId)?.path || fallbackSlug;
+    };
+
+    const replyRows = this.db
+      .prepare(
+        `SELECT * FROM comment_replies
+         WHERE comment_id IN (${placeholders})
+         ORDER BY created_at ASC`
+      )
+      .all(...commentIds) as Record<string, unknown>[];
+    const repliesByCid = new Map<string, CommentReply[]>();
+    for (const rr of replyRows) {
+      const rep = this.mapReply(rr, []);
+      const list = repliesByCid.get(rep.commentId) || [];
+      list.push(rep);
+      repliesByCid.set(rep.commentId, list);
+    }
+
+    for (const r of rows) {
+      const id = String(r.id);
+      const pageId = String(r.page_id);
+      const pageSlug = String(r.page_slug);
+      map.set(id, {
+        id,
+        number: Number(r.number),
+        pageId,
+        pageSlug,
+        pagePath: getPagePath(String(r.project_id), pageId, pageSlug),
+        pageTitle: String(r.page_title),
+        body: String(r.body),
+        status: String(r.status) as CommentStatus,
+        author: String(r.author),
+        authorType: String(r.author_type) as ActorType,
+        createdAt: String(r.created_at),
+        replies: repliesByCid.get(id) || [],
+      });
+    }
+    return map;
+  }
+
+  private markCommentOutcomesStale(commentId: string, reason: string, ts = nowIso()): void {
+    this.db
+      .prepare(
+        `UPDATE comment_outcomes
+         SET stale_at = ?, stale_reason = ?
+         WHERE comment_id = ? AND stale_at IS NULL`
+      )
+      .run(ts, reason, commentId);
+    this.db
+      .prepare(
+        `UPDATE comment_verifications
+         SET stale_at = ?, stale_reason = ?
+         WHERE comment_id = ? AND stale_at IS NULL`
+      )
+      .run(ts, reason, commentId);
+  }
+
+  private markEvidenceOutcomesStaleForItem(
+    itemId: string,
+    newRevisionId: string,
+    reason: string,
+    ts = nowIso()
+  ): void {
+    const affected = this.db
+      .prepare(
+        `SELECT id FROM comment_outcomes
+         WHERE evidence_item_id = ? AND evidence_revision_id IS NOT NULL
+           AND evidence_revision_id != ? AND stale_at IS NULL`
+      )
+      .all(itemId, newRevisionId) as Array<{ id: string }>;
+    if (affected.length === 0) return;
+    this.db
+      .prepare(
+        `UPDATE comment_outcomes
+         SET stale_at = ?, stale_reason = ?
+         WHERE evidence_item_id = ? AND evidence_revision_id IS NOT NULL
+           AND evidence_revision_id != ? AND stale_at IS NULL`
+      )
+      .run(ts, reason, itemId, newRevisionId);
+    const placeholders = affected.map(() => "?").join(",");
+    this.db
+      .prepare(
+        `UPDATE comment_verifications
+         SET stale_at = ?, stale_reason = ?
+         WHERE outcome_id IN (${placeholders}) AND stale_at IS NULL`
+      )
+      .run(ts, reason, ...affected.map((a) => a.id));
+  }
+
+  private assertCanResolveInTx(commentId: string, actorType: ActorType): void {
+    if (actorType === "human") return;
+    const cRow = this.db
+      .prepare(`SELECT id, number, page_id FROM comments WHERE id = ?`)
+      .get(commentId) as { id: string; number: number; page_id: string } | undefined;
+    if (!cRow) throw new DbError(404, `Comment not found: ${commentId}`);
+    const num = Number(cRow.number);
+
+    const outRow = this.db
+      .prepare(
+        `SELECT * FROM comment_outcomes WHERE comment_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`
+      )
+      .get(commentId) as Record<string, unknown> | undefined;
+    if (!outRow) {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: missing outcome. Record a 'done' outcome with evidence and a passing verification first.`
+      );
+    }
+    const outcomeKind = String(outRow.outcome);
+    if (outcomeKind !== "done") {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: current outcome is "${outcomeKind}" (only "done" outcomes can be resolved).`
+      );
+    }
+    if (outRow.stale_at) {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: current "done" outcome is stale (${String(outRow.stale_reason || "superseded")}). Record a fresh outcome and verification.`
+      );
+    }
+    const evItemId = outRow.evidence_item_id ? String(outRow.evidence_item_id) : null;
+    const evRevId = outRow.evidence_revision_id ? String(outRow.evidence_revision_id) : null;
+    if (evItemId && evRevId) {
+      const latestRev = this.db
+        .prepare(`SELECT id FROM item_revisions WHERE item_id = ? ORDER BY version DESC LIMIT 1`)
+        .get(evItemId) as { id: string } | undefined;
+      if (latestRev && latestRev.id !== evRevId) {
+        throw new DbError(
+          409,
+          `Cannot resolve comment #${num}: current "done" outcome is stale (evidence slot received a newer revision).`
+        );
+      }
+    }
+
+    const verRow = this.db
+      .prepare(
+        `SELECT * FROM comment_verifications
+         WHERE comment_id = ? AND outcome_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`
+      )
+      .get(commentId, String(outRow.id)) as Record<string, unknown> | undefined;
+    if (!verRow) {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: missing passing verification for the current "done" outcome.`
+      );
+    }
+    if (verRow.stale_at) {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: verification is stale (${String(verRow.stale_reason || "superseded")}).`
+      );
+    }
+    if (String(verRow.verdict) !== "pass") {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: latest verification verdict is "${String(verRow.verdict)}" (must be "pass").`
+      );
+    }
+    const verEvRevId = verRow.evidence_revision_id ? String(verRow.evidence_revision_id) : null;
+    if (evRevId && verEvRevId !== evRevId) {
+      throw new DbError(
+        409,
+        `Cannot resolve comment #${num}: verification evidence revision does not match the current outcome's evidence revision.`
+      );
+    }
   }
 
   listAllComments(opts?: {
@@ -2541,6 +3314,8 @@ export class PinboardDB {
     width?: number | null;
     height?: number | null;
     body: string;
+    appliesEverywhere?: boolean;
+    raisedBeforeCommentId?: string | null;
     attachments?: Array<{
       assetFilename: string;
       originalName: string;
@@ -2552,8 +3327,7 @@ export class PinboardDB {
     author?: string;
     authorType?: ActorType;
   }): CommentThread {
-    const page = this.getPageById(input.pageId);
-    if (!page) throw new Error(`Page not found: ${input.pageId}`);
+    const page = this.assertPageActive(this.getPageById(input.pageId), input.pageId);
 
     const maxNumRow = this.db
       .prepare(`SELECT COALESCE(MAX(number), 0) AS m FROM comments WHERE page_id = ?`)
@@ -2579,12 +3353,18 @@ export class PinboardDB {
       throw new Error("revisionId cannot be set without an itemId");
     }
 
+    let raisedBeforeCommentId: string | null = null;
+    if (input.raisedBeforeCommentId) {
+      const target = this.validateRaisedBeforeTarget(page.projectId, null, input.raisedBeforeCommentId);
+      raisedBeforeCommentId = target.id;
+    }
+
     const id = makeId("cmt");
     const ts = nowIso();
-    const author = input.author || "You";
-    const authorType: ActorType = input.authorType || "human";
+    const { actor: author, actorType: authorType } = resolveDbActor(input.author, input.authorType);
     const trimmedBody = (input.body || "").trim();
     const attachments = input.attachments || [];
+    const appliesEverywhere = input.appliesEverywhere ? 1 : 0;
 
     const hasArea =
       input.itemId != null &&
@@ -2597,61 +3377,156 @@ export class PinboardDB {
     const width = hasArea ? Number(Math.min(100, input.width!).toFixed(2)) : null;
     const height = hasArea ? Number(Math.min(100, input.height!).toFixed(2)) : null;
 
-    this.db
-      .prepare(
-        `INSERT INTO comments
-         (id, page_id, item_id, revision_id, number, x, y, width, height, author, author_type, body, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
-      )
-      .run(
-        id,
-        input.pageId,
-        input.itemId ?? null,
-        revisionId,
-        number,
-        Number(input.x.toFixed(2)),
-        Number(input.y.toFixed(2)),
-        width,
-        height,
-        author,
-        authorType,
-        trimmedBody,
-        ts,
-        ts
-      );
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO comments
+           (id, page_id, item_id, revision_id, number, x, y, width, height, author, author_type, body, status, applies_everywhere, raised_before_comment_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.pageId,
+          input.itemId ?? null,
+          revisionId,
+          number,
+          Number(input.x.toFixed(2)),
+          Number(input.y.toFixed(2)),
+          width,
+          height,
+          author,
+          authorType,
+          trimmedBody,
+          appliesEverywhere,
+          raisedBeforeCommentId,
+          ts,
+          ts
+        );
 
-    if (attachments.length > 0) {
-      this.insertAttachments(id, null, attachments, ts);
+      if (attachments.length > 0) {
+        this.insertAttachments(id, null, attachments, ts);
+      }
+
+      if (raisedBeforeCommentId) {
+        this.reopenLinkedCommentInTx(raisedBeforeCommentId, author, authorType, ts);
+      }
+
+      this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+      this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+
+      const summaryText =
+        trimmedBody || (attachments.length === 1 ? `[attached ${attachments[0].originalName}]` : `[attached ${attachments.length} images]`);
+
+      this.recordHistory({
+        projectId: page.projectId,
+        pageId: page.id,
+        entityType: "comment",
+        entityId: id,
+        action: "created",
+        actor: author,
+        actorType: authorType,
+        summary: `Pinned #${number}${itemTitle ? ` on "${itemTitle}"` : ""}: ${summaryText.slice(0, 80)}`,
+        payload: {
+          number,
+          itemId: input.itemId ?? null,
+          x: input.x,
+          y: input.y,
+          width,
+          height,
+          body: trimmedBody,
+          appliesEverywhere: Boolean(appliesEverywhere),
+          raisedBeforeCommentId,
+          attachmentCount: attachments.length,
+        },
+      });
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
     }
 
-    this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
-    this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
-
-    const summaryText =
-      trimmedBody || (attachments.length === 1 ? `[attached ${attachments[0].originalName}]` : `[attached ${attachments.length} images]`);
-
-    this.recordHistory({
-      projectId: page.projectId,
-      pageId: page.id,
-      entityType: "comment",
-      entityId: id,
-      action: "created",
-      actor: author,
-      actorType: authorType,
-      summary: `Pinned #${number}${itemTitle ? ` on "${itemTitle}"` : ""}: ${summaryText.slice(0, 80)}`,
-      payload: {
-        number,
-        itemId: input.itemId ?? null,
-        x: input.x,
-        y: input.y,
-        width,
-        height,
-        body: trimmedBody,
-        attachmentCount: attachments.length,
-      },
-    });
-
     return this.getComment(id, { includeCrops: true })!;
+  }
+
+  private validateRaisedBeforeTarget(
+    projectId: string,
+    selfCommentId: string | null,
+    targetCommentId: string
+  ): { id: string; pageId: string; number: number; status: CommentStatus } {
+    const trimmed = targetCommentId.trim();
+    if (!trimmed) {
+      throw new DbError(400, "raisedBeforeCommentId cannot be empty");
+    }
+    if (selfCommentId && trimmed === selfCommentId) {
+      throw new DbError(400, "A comment cannot be linked to itself");
+    }
+    const row = this.db
+      .prepare(
+        `SELECT c.id, c.page_id, c.number, c.status, pg.project_id
+         FROM comments c
+         JOIN pages pg ON pg.id = c.page_id
+         WHERE c.id = ?`
+      )
+      .get(trimmed) as
+      | { id: string; page_id: string; number: number; status: string; project_id: string }
+      | undefined;
+    if (!row) {
+      throw new DbError(404, `Linked comment not found: ${trimmed}`);
+    }
+    if (String(row.project_id) !== projectId) {
+      throw new DbError(400, `Linked comment ${trimmed} does not belong to the same project`);
+    }
+    return {
+      id: String(row.id),
+      pageId: String(row.page_id),
+      number: Number(row.number),
+      status: String(row.status) as CommentStatus,
+    };
+  }
+
+  private reopenLinkedCommentInTx(
+    targetCommentId: string,
+    actor: string,
+    actorType: ActorType,
+    ts: string
+  ): void {
+    const row = this.db
+      .prepare(
+        `SELECT c.id, c.page_id, c.number, c.status, pg.project_id
+         FROM comments c
+         JOIN pages pg ON pg.id = c.page_id
+         WHERE c.id = ?`
+      )
+      .get(targetCommentId) as
+      | { id: string; page_id: string; number: number; status: string; project_id: string }
+      | undefined;
+    if (!row || String(row.status) !== "resolved") return;
+    this.db
+      .prepare(
+        `UPDATE comments
+         SET status = 'open', resolved_by = NULL, resolved_by_type = NULL,
+             resolved_at = NULL, resolved_commit_sha = NULL,
+             accepted_at = NULL, accepted_by = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(ts, targetCommentId);
+    this.markCommentOutcomesStale(targetCommentId, "Reopened via repeat feedback link", ts);
+    this.recordHistory({
+      projectId: String(row.project_id),
+      pageId: String(row.page_id),
+      entityType: "comment",
+      entityId: targetCommentId,
+      action: "reopened",
+      actor,
+      actorType,
+      summary: `Reopened comment #${row.number} (raised again)`,
+      payload: { reason: "raised_before_link" },
+    });
   }
 
   updateComment(
@@ -2663,6 +3538,8 @@ export class PinboardDB {
       width?: number | null;
       height?: number | null;
       status?: CommentStatus;
+      appliesEverywhere?: boolean;
+      raisedBeforeCommentId?: string | null;
       commitSha?: string | null;
       actor?: string;
       actorType?: ActorType;
@@ -2672,8 +3549,7 @@ export class PinboardDB {
     if (!existing) return null;
     const page = this.getPageById(existing.pageId);
     const ts = nowIso();
-    const actor = patch.actor || "You";
-    const actorType: ActorType = patch.actorType || "human";
+    const { actor, actorType } = resolveDbActor(patch.actor, patch.actorType);
 
     const body = patch.body !== undefined ? patch.body.trim() : existing.body;
     const x = patch.x !== undefined ? Number(patch.x.toFixed(2)) : existing.x;
@@ -2691,74 +3567,344 @@ export class PinboardDB {
           ? Number(Math.min(100, patch.height).toFixed(2))
           : existing.height;
     const status = patch.status !== undefined ? patch.status : existing.status;
+    const appliesEverywhere =
+      patch.appliesEverywhere !== undefined
+        ? patch.appliesEverywhere
+          ? 1
+          : 0
+        : existing.appliesEverywhere
+          ? 1
+          : 0;
     const commitSha = normalizeCommitSha(patch.commitSha);
 
-    let resolvedBy = existing.resolvedBy;
-    let resolvedAt = existing.resolvedAt;
-    let resolvedCommitSha = existing.resolvedCommitSha;
-    if (patch.status === "resolved" && existing.status !== "resolved") {
-      resolvedBy = actor;
-      resolvedAt = ts;
-      resolvedCommitSha = commitSha;
-    } else if (patch.status === "resolved" && commitSha && !existing.resolvedCommitSha) {
-      resolvedCommitSha = commitSha;
-    } else if (patch.status === "open" && existing.status !== "open") {
-      resolvedBy = null;
-      resolvedAt = null;
-      resolvedCommitSha = null;
+    if (actorType !== "human") {
+      if (patch.body !== undefined && body !== existing.body && existing.authorType === "human") {
+        throw new DbError(
+          403,
+          `Non-human actors cannot edit the body of human-authored comment #${existing.number}. Post a reply or record an outcome instead.`
+        );
+      }
+      if (patch.appliesEverywhere === false && existing.appliesEverywhere) {
+        throw new DbError(
+          403,
+          `Only a human reviewer can clear "Applies everywhere" on comment #${existing.number}. Cover all active visual slots in slotsChecked instead.`
+        );
+      }
     }
 
+    let raisedBeforeCommentId = existing.raisedBeforeCommentId ?? null;
+    let newlyLinkedTargetId: string | null = null;
+    if (patch.raisedBeforeCommentId !== undefined) {
+      if (patch.raisedBeforeCommentId === null || patch.raisedBeforeCommentId === "") {
+        raisedBeforeCommentId = null;
+      } else {
+        const target = this.validateRaisedBeforeTarget(
+          page!.projectId,
+          existing.id,
+          patch.raisedBeforeCommentId
+        );
+        raisedBeforeCommentId = target.id;
+        if (raisedBeforeCommentId !== (existing.raisedBeforeCommentId ?? null)) {
+          newlyLinkedTargetId = raisedBeforeCommentId;
+        }
+      }
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Only enforce resolve gate and update resolution fields when transitioning open -> resolved;
+      // re-sending status: "resolved" on an already-resolved/accepted comment leaves resolution & acceptance untouched.
+      if (patch.status === "resolved" && existing.status !== "resolved") {
+        this.assertCanResolveInTx(existing.id, actorType);
+      }
+
+      let resolvedBy = existing.resolvedBy;
+      let resolvedByType: ActorType | null = existing.resolvedByType ?? null;
+      let resolvedAt = existing.resolvedAt;
+      let resolvedCommitSha = existing.resolvedCommitSha;
+      let acceptedAt = existing.acceptedAt ?? null;
+      let acceptedBy = existing.acceptedBy ?? null;
+
+      if (patch.status === "resolved" && existing.status !== "resolved") {
+        resolvedBy = actor;
+        resolvedByType = actorType;
+        resolvedAt = ts;
+        resolvedCommitSha = commitSha;
+        if (actorType === "human") {
+          acceptedAt = ts;
+          acceptedBy = actor;
+        } else {
+          acceptedAt = null;
+          acceptedBy = null;
+        }
+      } else if (patch.status === "resolved" && commitSha && !existing.resolvedCommitSha) {
+        resolvedCommitSha = commitSha;
+      } else if (patch.status === "open" && existing.status !== "open") {
+        resolvedBy = null;
+        resolvedByType = null;
+        resolvedAt = null;
+        resolvedCommitSha = null;
+        acceptedAt = null;
+        acceptedBy = null;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE comments
+           SET body = ?, x = ?, y = ?, width = ?, height = ?, status = ?,
+               resolved_by = ?, resolved_by_type = ?, resolved_at = ?, resolved_commit_sha = ?,
+               accepted_at = ?, accepted_by = ?,
+               applies_everywhere = ?, raised_before_comment_id = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          body,
+          x,
+          y,
+          width,
+          height,
+          status,
+          resolvedBy,
+          resolvedByType,
+          resolvedAt,
+          resolvedCommitSha,
+          acceptedAt,
+          acceptedBy,
+          appliesEverywhere,
+          raisedBeforeCommentId,
+          ts,
+          existing.id
+        );
+
+      // Mark outcomes/verifications stale on human edit, pin/area change, or reopen
+      const reopened = patch.status === "open" && existing.status !== "open";
+      const geomChanged =
+        (patch.x !== undefined && x !== existing.x) ||
+        (patch.y !== undefined && y !== existing.y) ||
+        (patch.width !== undefined && width !== existing.width) ||
+        (patch.height !== undefined && height !== existing.height);
+      const humanEdited =
+        actorType === "human" &&
+        ((patch.body !== undefined && body !== existing.body) ||
+          (patch.appliesEverywhere !== undefined && Boolean(appliesEverywhere) !== Boolean(existing.appliesEverywhere)) ||
+          geomChanged);
+      if (reopened) {
+        this.markCommentOutcomesStale(existing.id, "Comment was reopened", ts);
+      } else if (humanEdited) {
+        this.markCommentOutcomesStale(
+          existing.id,
+          geomChanged ? "Human moved pin or changed area after outcome" : "Human edited comment after outcome",
+          ts
+        );
+      }
+
+      if (newlyLinkedTargetId) {
+        this.reopenLinkedCommentInTx(newlyLinkedTargetId, actor, actorType, ts);
+      }
+
+      let action = "updated";
+      let summary = `Edited comment #${existing.number}`;
+      if (patch.status === "resolved" && existing.status !== "resolved") {
+        action = "resolved";
+        summary = `Resolved comment #${existing.number}`;
+      } else if (reopened) {
+        action = "reopened";
+        summary = `Reopened comment #${existing.number}`;
+      } else if ((patch.x !== undefined || patch.y !== undefined) && patch.body === undefined) {
+        action = "moved";
+        summary = `Moved pin #${existing.number}`;
+      }
+
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: existing.pageId,
+        entityType: "comment",
+        entityId: existing.id,
+        action,
+        actor,
+        actorType,
+        summary,
+        payload: {
+          number: existing.number,
+          before: existing.body,
+          after: body,
+          status,
+          x,
+          y,
+          width,
+          height,
+          appliesEverywhere: Boolean(appliesEverywhere),
+          raisedBeforeCommentId,
+          commitSha: action === "resolved" ? resolvedCommitSha : commitSha,
+        },
+      });
+
+      this.reconcileActiveRoundsForPage(existing.pageId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    return this.getComment(existing.id, { includeCrops: true });
+  }
+
+  acceptComment(
+    commentId: string,
+    opts?: { actor?: string; actorType?: ActorType }
+  ): CommentThread | null {
+    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
+    if (actorType !== "human") {
+      throw new DbError(403, "Only a human reviewer can accept AI-resolved comments.");
+    }
+    const existing = this.getComment(commentId);
+    if (!existing) return null;
+    if (existing.status !== "resolved") {
+      throw new DbError(409, `Comment #${existing.number} is not resolved`);
+    }
+    const page = this.getPageById(existing.pageId);
+    const ts = nowIso();
     this.db
-      .prepare(
-        `UPDATE comments
-         SET body = ?, x = ?, y = ?, width = ?, height = ?, status = ?, resolved_by = ?, resolved_at = ?, resolved_commit_sha = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(body, x, y, width, height, status, resolvedBy, resolvedAt, resolvedCommitSha, ts, existing.id);
-
-    let action = "updated";
-    let summary = `Edited comment #${existing.number}`;
-    if (patch.status === "resolved" && existing.status !== "resolved") {
-      action = "resolved";
-      summary = `Resolved comment #${existing.number}`;
-    } else if (patch.status === "open" && existing.status !== "open") {
-      action = "reopened";
-      summary = `Reopened comment #${existing.number}`;
-    } else if ((patch.x !== undefined || patch.y !== undefined) && patch.body === undefined) {
-      action = "moved";
-      summary = `Moved pin #${existing.number}`;
-    }
-
+      .prepare(`UPDATE comments SET accepted_at = ?, accepted_by = ?, updated_at = ? WHERE id = ?`)
+      .run(ts, actor, ts, existing.id);
     this.recordHistory({
       projectId: page?.projectId ?? null,
       pageId: existing.pageId,
       entityType: "comment",
       entityId: existing.id,
-      action,
+      action: "accepted",
       actor,
       actorType,
-      summary,
-      payload: {
-        number: existing.number,
-        before: existing.body,
-        after: body,
-        status,
-        x,
-        y,
-        width,
-        height,
-        commitSha: action === "resolved" ? resolvedCommitSha : commitSha,
-      },
+      summary: `Accepted AI resolution on #${existing.number}`,
+      payload: { number: existing.number },
     });
-
-    this.reconcileActiveRoundsForPage(existing.pageId);
-
     return this.getComment(existing.id, { includeCrops: true });
+  }
+
+  acceptAllComments(
+    pageId: string,
+    opts?: { actor?: string; actorType?: ActorType }
+  ): { acceptedCount: number } {
+    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
+    if (actorType !== "human") {
+      throw new DbError(403, "Only a human reviewer can accept AI-resolved comments.");
+    }
+    const page = this.getPageById(pageId);
+    if (!page) throw new DbError(404, `Page not found: ${pageId}`);
+    const ts = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE comments
+         SET accepted_at = ?, accepted_by = ?, updated_at = ?
+         WHERE page_id = ? AND status = 'resolved' AND accepted_at IS NULL`
+      )
+      .run(ts, actor, ts, pageId);
+    const acceptedCount = Number(res.changes ?? 0);
+    if (acceptedCount > 0) {
+      this.recordHistory({
+        projectId: page.projectId,
+        pageId,
+        entityType: "page",
+        entityId: pageId,
+        action: "accepted_all",
+        actor,
+        actorType,
+        summary: `Accepted ${acceptedCount} AI-resolved ${acceptedCount === 1 ? "comment" : "comments"}`,
+        payload: { acceptedCount },
+      });
+    }
+    return { acceptedCount };
+  }
+
+  searchProjectComments(
+    projectId: string,
+    query: string,
+    opts?: { excludeCommentId?: string; limit?: number }
+  ): LinkedCommentSummary[] {
+    const limit = Math.max(1, Math.min(50, opts?.limit ?? 20));
+    const q = query.trim();
+    const numMatch = /^#?(\d+)$/.exec(q);
+    let rows: Array<{ id: string }>;
+    if (numMatch) {
+      rows = this.db
+        .prepare(
+          `SELECT c.id FROM comments c
+           JOIN pages pg ON pg.id = c.page_id
+           WHERE pg.project_id = ? AND (? IS NULL OR c.id != ?)
+             AND (c.number = ? OR c.body LIKE ?)
+           ORDER BY c.created_at DESC
+           LIMIT ?`
+        )
+        .all(
+          projectId,
+          opts?.excludeCommentId ?? null,
+          opts?.excludeCommentId ?? null,
+          Number(numMatch[1]),
+          `%${q}%`,
+          limit
+        ) as Array<{ id: string }>;
+    } else if (q) {
+      rows = this.db
+        .prepare(
+          `SELECT c.id FROM comments c
+           JOIN pages pg ON pg.id = c.page_id
+           WHERE pg.project_id = ? AND (? IS NULL OR c.id != ?)
+             AND (c.body LIKE ? OR pg.title LIKE ? OR pg.slug LIKE ?)
+           ORDER BY c.created_at DESC
+           LIMIT ?`
+        )
+        .all(
+          projectId,
+          opts?.excludeCommentId ?? null,
+          opts?.excludeCommentId ?? null,
+          `%${q}%`,
+          `%${q}%`,
+          `%${q}%`,
+          limit
+        ) as Array<{ id: string }>;
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT c.id FROM comments c
+           JOIN pages pg ON pg.id = c.page_id
+           WHERE pg.project_id = ? AND (? IS NULL OR c.id != ?)
+           ORDER BY c.created_at DESC
+           LIMIT ?`
+        )
+        .all(
+          projectId,
+          opts?.excludeCommentId ?? null,
+          opts?.excludeCommentId ?? null,
+          limit
+        ) as Array<{ id: string }>;
+    }
+    const ids = rows.map((r) => String(r.id));
+    const map = this.loadLinkedCommentSummaries(ids);
+    return ids.map((id) => map.get(id)).filter((x): x is LinkedCommentSummary => Boolean(x));
   }
 
   deleteComment(commentId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getComment(commentId);
     if (!existing) return false;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      if (existing.authorType === "human") {
+        throw new DbError(
+          403,
+          `Non-human actors cannot delete human-authored comment #${existing.number}. Record an outcome (disagree/question/partial) or reply instead.`
+        );
+      }
+      if (existing.replies.some((r) => r.authorType === "human")) {
+        throw new DbError(
+          403,
+          `Non-human actors cannot delete comment #${existing.number} because a human has replied in this thread. Record an outcome or reply instead.`
+        );
+      }
+    }
     const page = this.getPageById(existing.pageId);
     this.db.prepare(`DELETE FROM comments WHERE id = ?`).run(existing.id);
     this.reconcileActiveRoundsForPage(existing.pageId);
@@ -2769,8 +3915,8 @@ export class PinboardDB {
       entityType: "comment",
       entityId: existing.id,
       action: "deleted",
-      actor,
-      actorType,
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Deleted comment #${existing.number}`,
       payload: { number: existing.number, body: existing.body, replies: existing.replies },
     });
@@ -2781,6 +3927,7 @@ export class PinboardDB {
     commentId: string;
     body: string;
     commitSha?: string | null;
+    resolve?: boolean;
     attachments?: Array<{
       assetFilename: string;
       originalName: string;
@@ -2798,53 +3945,916 @@ export class PinboardDB {
 
     const id = makeId("rep");
     const ts = nowIso();
-    const author = input.author || "You";
-    const authorType: ActorType = input.authorType || "human";
+    const { actor: author, actorType: authorType } = resolveDbActor(input.author, input.authorType);
     const trimmedBody = (input.body || "").trim();
     const commitSha = normalizeCommitSha(input.commitSha);
     const attachments = input.attachments || [];
 
-    this.db
-      .prepare(
-        `INSERT INTO comment_replies (id, comment_id, author, author_type, body, commit_sha, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, existing.id, author, authorType, trimmedBody, commitSha, ts, ts);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const liveRow = this.db
+        .prepare(`SELECT status FROM comments WHERE id = ?`)
+        .get(existing.id) as { status: string } | undefined;
+      const alreadyResolved = liveRow?.status === "resolved";
 
-    if (attachments.length > 0) {
-      this.insertAttachments(existing.id, id, attachments, ts);
+      // If atomic resolve is requested on an open comment, enforce the resolve gate BEFORE writing the reply
+      if (input.resolve && !alreadyResolved) {
+        this.assertCanResolveInTx(existing.id, authorType);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO comment_replies (id, comment_id, author, author_type, body, commit_sha, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(id, existing.id, author, authorType, trimmedBody, commitSha, ts, ts);
+
+      if (attachments.length > 0) {
+        this.insertAttachments(existing.id, id, attachments, ts);
+      }
+
+      if (authorType === "human" && !input.resolve) {
+        this.markCommentOutcomesStale(existing.id, "Human replied after outcome", ts);
+      }
+
+      if (input.resolve && !alreadyResolved) {
+        const acceptedAt = authorType === "human" ? ts : null;
+        const acceptedBy = authorType === "human" ? author : null;
+        this.db
+          .prepare(
+            `UPDATE comments
+             SET status = 'resolved',
+                 resolved_by = ?,
+                 resolved_by_type = ?,
+                 resolved_at = COALESCE(resolved_at, ?),
+                 resolved_commit_sha = COALESCE(?, resolved_commit_sha),
+                 accepted_at = ?,
+                 accepted_by = ?,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(author, authorType, ts, commitSha, acceptedAt, acceptedBy, ts, existing.id);
+      } else {
+        // Leave existing resolution & acceptance fields untouched if already resolved
+        this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, existing.id);
+      }
+
+      if (page) {
+        this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
+        this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
+      }
+
+      const summaryText =
+        trimmedBody || (attachments.length === 1 ? `[attached ${attachments[0].originalName}]` : `[attached ${attachments.length} images]`);
+
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: existing.pageId,
+        entityType: "reply",
+        entityId: id,
+        action: "replied",
+        actor: author,
+        actorType: authorType,
+        summary: `Replied on #${existing.number}: ${summaryText.slice(0, 80)}`,
+        payload: {
+          commentId: existing.id,
+          number: existing.number,
+          body: trimmedBody,
+          commitSha,
+          resolved: Boolean(input.resolve),
+          attachmentCount: attachments.length,
+        },
+      });
+
+      if (input.resolve && existing.status !== "resolved") {
+        this.recordHistory({
+          projectId: page?.projectId ?? null,
+          pageId: existing.pageId,
+          entityType: "comment",
+          entityId: existing.id,
+          action: "resolved",
+          actor: author,
+          actorType: authorType,
+          summary: `Resolved comment #${existing.number}`,
+          payload: { number: existing.number, commitSha },
+        });
+      }
+
+      this.reconcileActiveRoundsForPage(existing.pageId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
     }
 
-    this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, existing.id);
-    if (page) {
-      this.db.prepare(`UPDATE pages SET updated_at = ? WHERE id = ?`).run(ts, page.id);
-      this.db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(ts, page.projectId);
-    }
-
-    const summaryText =
-      trimmedBody || (attachments.length === 1 ? `[attached ${attachments[0].originalName}]` : `[attached ${attachments.length} images]`);
-
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: existing.pageId,
-      entityType: "reply",
-      entityId: id,
-      action: "replied",
-      actor: author,
-      actorType: authorType,
-      summary: `Replied on #${existing.number}: ${summaryText.slice(0, 80)}`,
-      payload: {
-        commentId: existing.id,
-        number: existing.number,
-        body: trimmedBody,
-        commitSha,
-        attachmentCount: attachments.length,
-      },
-    });
-
-    const updated = this.getComment(existing.id)!;
+    const updated = this.getComment(existing.id, { includeCrops: true })!;
     const reply = updated.replies.find((r) => r.id === id)!;
     return { comment: updated, reply };
+  }
+
+  // ---------- Outcomes & Verifications ----------
+
+  private resolveCommentOnPage(
+    pageId: string,
+    commentRef: string | number
+  ): CommentThread | null {
+    const all = this.listComments(pageId, { status: "all" });
+    if (typeof commentRef === "number" && Number.isInteger(commentRef)) {
+      return all.find((c) => c.number === commentRef) || null;
+    }
+    const raw = String(commentRef).trim();
+    const byId = all.find((c) => c.id === raw);
+    if (byId) return byId;
+    const numMatch = /^#?(\d+)$/.exec(raw);
+    if (numMatch) {
+      const num = Number(numMatch[1]);
+      return all.find((c) => c.number === num) || null;
+    }
+    return null;
+  }
+
+  private validateAndPrepareOutcome(
+    pageId: string,
+    input: {
+      comment: string | number;
+      outcome: CommentOutcomeKind;
+      explanation: string;
+      evidenceRevisionId?: string | null;
+      evidenceSlot?: string | null;
+      evidenceItemId?: string | null;
+      evidenceBox?: EvidenceBox | null;
+      noVisualReason?: string | null;
+      slotsChecked?: Array<string | { slotKey: string; note?: string | null }> | null;
+      author?: string;
+      authorType?: ActorType;
+      commitSha?: string | null;
+    }
+  ): {
+    comment: CommentThread;
+    outcome: CommentOutcomeKind;
+    explanation: string;
+    evidenceRevisionId: string | null;
+    evidenceItemId: string | null;
+    evidenceSlotKey: string | null;
+    evidenceBox: EvidenceBox | null;
+    noVisualReason: string | null;
+    slotsChecked: SlotCheckEntry[] | null;
+    author: string;
+    authorType: ActorType;
+    commitSha: string | null;
+  } {
+    const comment = this.resolveCommentOnPage(pageId, input.comment);
+    if (!comment) {
+      throw new DbError(404, `Comment not found on page: ${String(input.comment)}`);
+    }
+    const validOutcomes: CommentOutcomeKind[] = ["done", "partial", "disagree", "question"];
+    if (!validOutcomes.includes(input.outcome)) {
+      throw new DbError(
+        400,
+        `Invalid outcome "${String(input.outcome)}" for comment #${comment.number}; must be one of: ${validOutcomes.join(", ")}`
+      );
+    }
+    const explanation = typeof input.explanation === "string" ? input.explanation.trim() : "";
+    if (!explanation) {
+      throw new DbError(400, `Comment #${comment.number}: explanation must be non-empty`);
+    }
+
+    const { actor: author, actorType: authorType } = resolveDbActor(input.author, input.authorType);
+    const commitSha = normalizeCommitSha(input.commitSha);
+
+    let evidenceRevisionId: string | null = null;
+    let evidenceItemId: string | null = null;
+    let evidenceSlotKey: string | null = null;
+    let evidenceBox: EvidenceBox | null = null;
+    const noVisualReason: string | null =
+      typeof input.noVisualReason === "string" && input.noVisualReason.trim()
+        ? input.noVisualReason.trim()
+        : null;
+    let slotsChecked: SlotCheckEntry[] | null = null;
+
+    if (input.evidenceBox != null) {
+      const b = input.evidenceBox;
+      if (
+        typeof b.x !== "number" ||
+        !Number.isFinite(b.x) ||
+        typeof b.y !== "number" ||
+        !Number.isFinite(b.y) ||
+        typeof b.width !== "number" ||
+        !Number.isFinite(b.width) ||
+        typeof b.height !== "number" ||
+        !Number.isFinite(b.height) ||
+        b.x < 0 ||
+        b.x > 100 ||
+        b.y < 0 ||
+        b.y > 100 ||
+        b.width <= 0 ||
+        b.width > 100 ||
+        b.height <= 0 ||
+        b.height > 100
+      ) {
+        throw new DbError(
+          400,
+          `Comment #${comment.number}: evidenceBox must have finite x, y in [0,100] and width, height in (0,100]`
+        );
+      }
+      evidenceBox = {
+        x: Number(b.x.toFixed(2)),
+        y: Number(b.y.toFixed(2)),
+        width: Number(b.width.toFixed(2)),
+        height: Number(b.height.toFixed(2)),
+      };
+    }
+
+    if (input.outcome === "done") {
+      const items = this.listItems(pageId, { includeArchived: true });
+      const activeVisualItems = items.filter((it) => !it.archivedAt && it.kind === "image");
+
+      const hasVisualRef = Boolean(
+        input.evidenceRevisionId || input.evidenceSlot || input.evidenceItemId
+      );
+      if (!hasVisualRef && !noVisualReason) {
+        throw new DbError(
+          400,
+          `Comment #${comment.number}: "done" outcome requires visual evidence (evidenceRevisionId or evidenceSlot) or an explicit noVisualReason`
+        );
+      }
+
+      if (hasVisualRef) {
+        let targetItem: CanvasItem | undefined;
+        let targetRev: ItemRevision | undefined;
+
+        if (input.evidenceRevisionId) {
+          for (const it of items) {
+            const hit = it.revisions.find((rv) => rv.id === input.evidenceRevisionId);
+            if (hit) {
+              targetItem = it;
+              targetRev = hit;
+              break;
+            }
+          }
+          if (!targetItem || !targetRev) {
+            throw new DbError(
+              400,
+              `Comment #${comment.number}: evidenceRevisionId "${input.evidenceRevisionId}" not found on this page`
+            );
+          }
+        } else if (input.evidenceSlot) {
+          const slotKey = input.evidenceSlot.trim();
+          targetItem = items.find((it) => !it.archivedAt && it.slotKey === slotKey);
+          if (!targetItem) {
+            throw new DbError(
+              400,
+              `Comment #${comment.number}: evidenceSlot "${slotKey}" not found as an active slot on this page`
+            );
+          }
+          targetRev = targetItem.revisions[targetItem.revisions.length - 1];
+        } else if (input.evidenceItemId) {
+          targetItem = items.find((it) => it.id === input.evidenceItemId);
+          if (!targetItem) {
+            throw new DbError(
+              400,
+              `Comment #${comment.number}: evidenceItemId "${input.evidenceItemId}" not found on this page`
+            );
+          }
+          targetRev = targetItem.revisions[targetItem.revisions.length - 1];
+        }
+
+        if (!targetItem || !targetRev) {
+          throw new DbError(
+            400,
+            `Comment #${comment.number}: evidence target has no revisions`
+          );
+        }
+
+        // Reject evidence on an archived item
+        if (targetItem.archivedAt) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: evidence revision ${targetRev.id} belongs to archived item "${targetItem.title}". Upload evidence to an active slot instead.`
+          );
+        }
+
+        // Check revision is newer than comment
+        if (targetRev.createdAt <= comment.createdAt) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: evidence revision ${targetRev.id} (v${targetRev.version}) was created before or at the same time as the comment. Upload a newer revision after the comment.`
+          );
+        }
+
+        // Check identical-content re-upload against pinned revision
+        if (comment.itemId && comment.pinnedRevisionId) {
+          const pinnedItem = items.find((it) => it.id === comment.itemId);
+          const pinnedRev = pinnedItem?.revisions.find((rv) => rv.id === comment.pinnedRevisionId);
+          if (
+            pinnedRev?.contentHash &&
+            targetRev.contentHash &&
+            pinnedRev.contentHash === targetRev.contentHash
+          ) {
+            throw new DbError(
+              409,
+              `Comment #${comment.number}: evidence revision ${targetRev.id} has identical content to the pinned revision ${pinnedRev.id} and is not valid evidence.`
+            );
+          }
+        }
+
+        // When evidence is on another slot, also reject if identical to that slot's latest revision from before the comment
+        // (comparing only against the pre-comment latest revision allows a legitimate revert to an older version).
+        if (targetItem.id !== comment.itemId && targetRev.contentHash) {
+          const preCommentTargetRevs = targetItem.revisions.filter(
+            (rv) => rv.id !== targetRev.id && rv.createdAt <= comment.createdAt
+          );
+          const latestPreCommentTargetRev = preCommentTargetRevs[preCommentTargetRevs.length - 1];
+          if (
+            latestPreCommentTargetRev?.contentHash &&
+            latestPreCommentTargetRev.contentHash === targetRev.contentHash
+          ) {
+            throw new DbError(
+              409,
+              `Comment #${comment.number}: evidence revision ${targetRev.id} on "${targetItem.title}" has identical content to that slot's pre-comment revision ${latestPreCommentTargetRev.id} and is not valid evidence.`
+            );
+          }
+        }
+
+        // Check evidence revision is the latest on its item (otherwise immediately stale)
+        const latestRev = targetItem.revisions[targetItem.revisions.length - 1];
+        if (latestRev && latestRev.id !== targetRev.id) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: evidence revision ${targetRev.id} is superseded by newer revision ${latestRev.id} on "${targetItem.title}".`
+          );
+        }
+
+        evidenceRevisionId = targetRev.id;
+        evidenceItemId = targetItem.id;
+        evidenceSlotKey = targetItem.slotKey ?? null;
+      }
+
+      // Enforce "Applies everywhere" slot coverage
+      if (comment.appliesEverywhere) {
+        const rawList = Array.isArray(input.slotsChecked) ? input.slotsChecked : [];
+        const normalizedEntries: SlotCheckEntry[] = [];
+        const checkedKeySet = new Set<string>();
+        for (const entry of rawList) {
+          if (typeof entry === "string") {
+            const k = entry.trim();
+            if (!k) continue;
+            checkedKeySet.add(k);
+            const matched = activeVisualItems.find((it) => it.slotKey === k || it.id === k);
+            normalizedEntries.push({
+              slotKey: matched?.slotKey || k,
+              itemId: matched?.id ?? null,
+              revisionId: matched?.currentRevisionId ?? null,
+              note: null,
+            });
+          } else if (entry && typeof entry === "object" && typeof entry.slotKey === "string") {
+            const k = entry.slotKey.trim();
+            if (!k) continue;
+            checkedKeySet.add(k);
+            const matched = activeVisualItems.find((it) => it.slotKey === k || it.id === k);
+            normalizedEntries.push({
+              slotKey: matched?.slotKey || k,
+              itemId: matched?.id ?? null,
+              revisionId: matched?.currentRevisionId ?? null,
+              note: typeof entry.note === "string" && entry.note.trim() ? entry.note.trim() : null,
+            });
+          }
+        }
+
+        const missingSlots: string[] = [];
+        for (const it of activeVisualItems) {
+          const key = it.slotKey || it.id;
+          if (!checkedKeySet.has(key) && (!it.slotKey || !checkedKeySet.has(it.slotKey)) && !checkedKeySet.has(it.id)) {
+            missingSlots.push(it.slotKey ? `${it.slotKey} ("${it.title}")` : `${it.id} ("${it.title}")`);
+          }
+        }
+        if (missingSlots.length > 0) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number} applies everywhere; missing slotsChecked coverage for: ${missingSlots.join(", ")}`
+          );
+        }
+        slotsChecked = normalizedEntries;
+      }
+    }
+
+    return {
+      comment,
+      outcome: input.outcome,
+      explanation,
+      evidenceRevisionId,
+      evidenceItemId,
+      evidenceSlotKey,
+      evidenceBox,
+      noVisualReason,
+      slotsChecked,
+      author,
+      authorType,
+      commitSha,
+    };
+  }
+
+  recordOutcome(
+    commentId: string,
+    input: {
+      outcome: CommentOutcomeKind;
+      explanation: string;
+      evidenceRevisionId?: string | null;
+      evidenceSlot?: string | null;
+      evidenceItemId?: string | null;
+      evidenceBox?: EvidenceBox | null;
+      noVisualReason?: string | null;
+      slotsChecked?: Array<string | { slotKey: string; note?: string | null }> | null;
+      author?: string;
+      authorType?: ActorType;
+      commitSha?: string | null;
+    }
+  ): { comment: CommentThread; outcome: CommentOutcome } {
+    const existing = this.getComment(commentId);
+    if (!existing) throw new DbError(404, `Comment not found: ${commentId}`);
+    const bulk = this.bulkRecordOutcomes(existing.pageId, {
+      outcomes: [{ ...input, comment: existing.id }],
+      author: input.author,
+      authorType: input.authorType,
+      commitSha: input.commitSha,
+    });
+    return bulk.results[0]!;
+  }
+
+  bulkRecordOutcomes(
+    pageId: string,
+    input: {
+      dryRun?: boolean;
+      author?: string;
+      authorType?: ActorType;
+      commitSha?: string | null;
+      outcomes: Array<{
+        comment: string | number;
+        outcome: CommentOutcomeKind;
+        explanation: string;
+        evidenceRevisionId?: string | null;
+        evidenceSlot?: string | null;
+        evidenceItemId?: string | null;
+        evidenceBox?: EvidenceBox | null;
+        noVisualReason?: string | null;
+        slotsChecked?: Array<string | { slotKey: string; note?: string | null }> | null;
+        author?: string;
+        commitSha?: string | null;
+      }>;
+    }
+  ): {
+    ok: boolean;
+    dryRun: boolean;
+    errors: BulkOperationError[];
+    results: Array<{ comment: CommentThread; outcome: CommentOutcome }>;
+  } {
+    const page = this.assertPageActive(this.getPageById(pageId), pageId);
+    if (!Array.isArray(input.outcomes) || input.outcomes.length === 0) {
+      throw new DbError(400, "outcomes array must contain at least one entry");
+    }
+
+    const errors: BulkOperationError[] = [];
+    const prepared: Array<ReturnType<PinboardDB["validateAndPrepareOutcome"]>> = [];
+
+    for (let i = 0; i < input.outcomes.length; i++) {
+      const entry = input.outcomes[i];
+      try {
+        prepared.push(
+          this.validateAndPrepareOutcome(pageId, {
+            ...entry,
+            author: entry.author ?? input.author,
+            authorType: input.authorType,
+            commitSha: entry.commitSha ?? input.commitSha,
+          })
+        );
+      } catch (err) {
+        errors.push({
+          index: i,
+          comment: entry?.comment ?? i,
+          error: err instanceof Error ? err.message : "Invalid outcome entry",
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      const detailLines = errors.map((e) => `- ${e.error}`).join("\n");
+      throw new DbError(
+        409,
+        `Outcome validation failed for ${errors.length} comment(s):\n${detailLines}`,
+        { errors }
+      );
+    }
+
+    if (input.dryRun) {
+      const ts = nowIso();
+      return {
+        ok: true,
+        dryRun: true,
+        errors: [],
+        results: prepared.map((p) => ({
+          comment: p.comment,
+          outcome: {
+            id: "dry_run",
+            commentId: p.comment.id,
+            outcome: p.outcome,
+            explanation: p.explanation,
+            evidenceRevisionId: p.evidenceRevisionId,
+            evidenceItemId: p.evidenceItemId,
+            evidenceSlotKey: p.evidenceSlotKey,
+            evidenceBox: p.evidenceBox,
+            noVisualReason: p.noVisualReason,
+            slotsChecked: p.slotsChecked,
+            author: p.author,
+            authorType: p.authorType,
+            commitSha: p.commitSha,
+            staleAt: null,
+            staleReason: null,
+            isStale: false,
+            createdAt: ts,
+          },
+        })),
+      };
+    }
+
+    const createdIds: Array<{ commentId: string; outcomeId: string }> = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const p of prepared) {
+        const ts = nowIso();
+        const id = makeId("out");
+        this.db
+          .prepare(
+            `INSERT INTO comment_outcomes
+             (id, comment_id, outcome, explanation, evidence_revision_id, evidence_item_id, evidence_slot_key,
+              evidence_x, evidence_y, evidence_width, evidence_height, no_visual_reason, slots_checked_json,
+              author, author_type, commit_sha, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            p.comment.id,
+            p.outcome,
+            p.explanation,
+            p.evidenceRevisionId,
+            p.evidenceItemId,
+            p.evidenceSlotKey,
+            p.evidenceBox?.x ?? null,
+            p.evidenceBox?.y ?? null,
+            p.evidenceBox?.width ?? null,
+            p.evidenceBox?.height ?? null,
+            p.noVisualReason,
+            p.slotsChecked ? JSON.stringify(p.slotsChecked) : null,
+            p.author,
+            p.authorType,
+            p.commitSha,
+            ts
+          );
+        this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, p.comment.id);
+        this.recordHistory({
+          projectId: page.projectId,
+          pageId,
+          entityType: "comment",
+          entityId: p.comment.id,
+          action: "outcome_recorded",
+          actor: p.author,
+          actorType: p.authorType,
+          summary: `Recorded "${p.outcome}" outcome on #${p.comment.number}`,
+          payload: {
+            outcomeId: id,
+            outcome: p.outcome,
+            explanation: p.explanation,
+            evidenceRevisionId: p.evidenceRevisionId,
+            noVisualReason: p.noVisualReason,
+          },
+        });
+        createdIds.push({ commentId: p.comment.id, outcomeId: id });
+      }
+      this.reconcileActiveRoundsForPage(pageId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    const results = createdIds.map(({ commentId, outcomeId }) => {
+      const updated = this.getComment(commentId, { includeCrops: true })!;
+      const outcome = updated.outcomes!.find((o) => o.id === outcomeId)!;
+      return { comment: updated, outcome };
+    });
+    return { ok: true, dryRun: false, errors: [], results };
+  }
+
+  recordVerification(
+    commentId: string,
+    input: {
+      outcomeId?: string;
+      verdict: CommentVerificationVerdict;
+      observation: string;
+      evidenceRevisionId?: string | null;
+      author?: string;
+      authorType?: ActorType;
+      resolve?: boolean;
+      commitSha?: string | null;
+    }
+  ): { comment: CommentThread; verification: CommentVerification } {
+    const existing = this.getComment(commentId);
+    if (!existing) throw new DbError(404, `Comment not found: ${commentId}`);
+    const bulk = this.bulkRecordVerifications(existing.pageId, {
+      verifications: [{ ...input, comment: existing.id }],
+      author: input.author,
+      authorType: input.authorType,
+      resolve: input.resolve,
+      commitSha: input.commitSha,
+    });
+    return bulk.results[0]!;
+  }
+
+  bulkRecordVerifications(
+    pageId: string,
+    input: {
+      dryRun?: boolean;
+      resolve?: boolean;
+      author?: string;
+      authorType?: ActorType;
+      commitSha?: string | null;
+      verifications: Array<{
+        comment: string | number;
+        outcomeId?: string;
+        verdict: CommentVerificationVerdict;
+        observation: string;
+        evidenceRevisionId?: string | null;
+        author?: string;
+        resolve?: boolean;
+        commitSha?: string | null;
+      }>;
+    }
+  ): {
+    ok: boolean;
+    dryRun: boolean;
+    errors: BulkOperationError[];
+    results: Array<{ comment: CommentThread; verification: CommentVerification; resolved: boolean }>;
+  } {
+    const page = this.assertPageActive(this.getPageById(pageId), pageId);
+    if (!Array.isArray(input.verifications) || input.verifications.length === 0) {
+      throw new DbError(400, "verifications array must contain at least one entry");
+    }
+
+    const errors: BulkOperationError[] = [];
+    const prepared: Array<{
+      comment: CommentThread;
+      outcome: CommentOutcome;
+      verdict: CommentVerificationVerdict;
+      observation: string;
+      evidenceRevisionId: string | null;
+      author: string;
+      authorType: ActorType;
+      isIndependent: boolean;
+      shouldResolve: boolean;
+      commitSha: string | null;
+    }> = [];
+
+    for (let i = 0; i < input.verifications.length; i++) {
+      const entry = input.verifications[i];
+      try {
+        const comment = this.resolveCommentOnPage(pageId, entry.comment);
+        if (!comment) {
+          throw new DbError(404, `Comment not found on page: ${String(entry.comment)}`);
+        }
+        if (entry.verdict !== "pass" && entry.verdict !== "fail") {
+          throw new DbError(
+            400,
+            `Comment #${comment.number}: verdict must be "pass" or "fail"`
+          );
+        }
+        const observation = typeof entry.observation === "string" ? entry.observation.trim() : "";
+        if (!observation) {
+          throw new DbError(400, `Comment #${comment.number}: observation must be non-empty`);
+        }
+
+        const outcome = entry.outcomeId
+          ? comment.outcomes?.find((o) => o.id === entry.outcomeId) ?? null
+          : comment.currentOutcome ?? null;
+        if (!outcome) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: no outcome found to verify`
+          );
+        }
+        if (outcome.outcome !== "done") {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: cannot verify outcome "${outcome.outcome}" (must be "done")`
+          );
+        }
+        if (outcome.isStale) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: outcome ${outcome.id} is stale (${outcome.staleReason || "superseded"})`
+          );
+        }
+        if (outcome.evidenceRevisionId) {
+          if (!entry.evidenceRevisionId) {
+            throw new DbError(
+              400,
+              `Comment #${comment.number}: evidenceRevisionId is required and must match outcome evidence (${outcome.evidenceRevisionId})`
+            );
+          }
+          if (entry.evidenceRevisionId !== outcome.evidenceRevisionId) {
+            throw new DbError(
+              409,
+              `Comment #${comment.number}: evidenceRevisionId "${entry.evidenceRevisionId}" does not match outcome evidence "${outcome.evidenceRevisionId}"`
+            );
+          }
+        }
+
+        const { actor: author, actorType: authorType } = resolveDbActor(
+          entry.author ?? input.author,
+          input.authorType
+        );
+        const isIndependent =
+          author.trim().toLowerCase() !== outcome.author.trim().toLowerCase();
+        const wantResolve = Boolean(entry.resolve ?? input.resolve);
+        const shouldResolve = wantResolve && entry.verdict === "pass";
+        const commitSha = normalizeCommitSha(entry.commitSha ?? input.commitSha ?? outcome.commitSha);
+
+        prepared.push({
+          comment,
+          outcome,
+          verdict: entry.verdict,
+          observation,
+          evidenceRevisionId: entry.evidenceRevisionId ?? outcome.evidenceRevisionId ?? null,
+          author,
+          authorType,
+          isIndependent,
+          shouldResolve,
+          commitSha,
+        });
+      } catch (err) {
+        errors.push({
+          index: i,
+          comment: entry?.comment ?? i,
+          error: err instanceof Error ? err.message : "Invalid verification entry",
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      const detailLines = errors.map((e) => `- ${e.error}`).join("\n");
+      throw new DbError(
+        409,
+        `Verification validation failed for ${errors.length} comment(s):\n${detailLines}`,
+        { errors }
+      );
+    }
+
+    if (input.dryRun) {
+      const ts = nowIso();
+      return {
+        ok: true,
+        dryRun: true,
+        errors: [],
+        results: prepared.map((p) => ({
+          comment: p.comment,
+          verification: {
+            id: "dry_run",
+            commentId: p.comment.id,
+            outcomeId: p.outcome.id,
+            verdict: p.verdict,
+            observation: p.observation,
+            evidenceRevisionId: p.evidenceRevisionId,
+            author: p.author,
+            authorType: p.authorType,
+            isIndependent: p.isIndependent,
+            staleAt: null,
+            staleReason: null,
+            isStale: false,
+            createdAt: ts,
+          },
+          resolved: p.shouldResolve,
+        })),
+      };
+    }
+
+    const created: Array<{ commentId: string; verificationId: string; resolved: boolean }> = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const p of prepared) {
+        const ts = nowIso();
+        const id = makeId("ver");
+        this.db
+          .prepare(
+            `INSERT INTO comment_verifications
+             (id, comment_id, outcome_id, verdict, observation, evidence_revision_id,
+              author, author_type, is_independent, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            p.comment.id,
+            p.outcome.id,
+            p.verdict,
+            p.observation,
+            p.evidenceRevisionId,
+            p.author,
+            p.authorType,
+            p.isIndependent ? 1 : 0,
+            ts
+          );
+        this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, p.comment.id);
+
+        this.recordHistory({
+          projectId: page.projectId,
+          pageId,
+          entityType: "comment",
+          entityId: p.comment.id,
+          action: "verified",
+          actor: p.author,
+          actorType: p.authorType,
+          summary: `Verified #${p.comment.number}: ${p.verdict} (${p.isIndependent ? "independently checked" : "self-checked"})`,
+          payload: {
+            verificationId: id,
+            outcomeId: p.outcome.id,
+            verdict: p.verdict,
+            isIndependent: p.isIndependent,
+            evidenceRevisionId: p.evidenceRevisionId,
+          },
+        });
+
+        let resolved = false;
+        if (p.shouldResolve) {
+          const liveRow = this.db
+            .prepare(`SELECT status FROM comments WHERE id = ?`)
+            .get(p.comment.id) as { status: string } | undefined;
+          if (liveRow?.status !== "resolved") {
+            // Always go through the transactional resolve gate!
+            this.assertCanResolveInTx(p.comment.id, p.authorType);
+            const acceptedAt = p.authorType === "human" ? ts : null;
+            const acceptedBy = p.authorType === "human" ? p.author : null;
+            this.db
+              .prepare(
+                `UPDATE comments
+                 SET status = 'resolved',
+                     resolved_by = ?,
+                     resolved_by_type = ?,
+                     resolved_at = COALESCE(resolved_at, ?),
+                     resolved_commit_sha = COALESCE(?, resolved_commit_sha),
+                     accepted_at = ?,
+                     accepted_by = ?,
+                     updated_at = ?
+                 WHERE id = ?`
+              )
+              .run(
+                p.author,
+                p.authorType,
+                ts,
+                p.commitSha,
+                acceptedAt,
+                acceptedBy,
+                ts,
+                p.comment.id
+              );
+            this.recordHistory({
+              projectId: page.projectId,
+              pageId,
+              entityType: "comment",
+              entityId: p.comment.id,
+              action: "resolved",
+              actor: p.author,
+              actorType: p.authorType,
+              summary: `Resolved comment #${p.comment.number}`,
+              payload: { number: p.comment.number, commitSha: p.commitSha },
+            });
+          }
+          resolved = true;
+        }
+
+        created.push({ commentId: p.comment.id, verificationId: id, resolved });
+      }
+      this.reconcileActiveRoundsForPage(pageId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    const results = created.map(({ commentId, verificationId, resolved }) => {
+      const updated = this.getComment(commentId, { includeCrops: true })!;
+      const verification = updated.verifications!.find((v) => v.id === verificationId)!;
+      return { comment: updated, verification, resolved };
+    });
+    return { ok: true, dryRun: false, errors: [], results };
   }
 
   updateReply(
@@ -2855,26 +4865,48 @@ export class PinboardDB {
       | Record<string, unknown>
       | undefined;
     if (!row) return null;
+    const { actor, actorType } = resolveDbActor(patch.actor, patch.actorType);
+    if (actorType !== "human" && String(row.author_type) === "human") {
+      throw new DbError(
+        403,
+        "Non-human actors cannot edit human-authored replies. Post a new reply instead."
+      );
+    }
     const comment = this.getComment(String(row.comment_id));
     if (!comment) return null;
     const page = this.getPageById(comment.pageId);
     const ts = nowIso();
+    const trimmedBody = patch.body.trim();
 
-    this.db
-      .prepare(`UPDATE comment_replies SET body = ?, updated_at = ? WHERE id = ?`)
-      .run(patch.body.trim(), ts, replyId);
-
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: comment.pageId,
-      entityType: "reply",
-      entityId: replyId,
-      action: "updated",
-      actor: patch.actor,
-      actorType: patch.actorType,
-      summary: `Edited reply on #${comment.number}`,
-      payload: { before: String(row.body), after: patch.body.trim() },
-    });
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(`UPDATE comment_replies SET body = ?, updated_at = ? WHERE id = ?`)
+        .run(trimmedBody, ts, replyId);
+      if (actorType === "human") {
+        this.markCommentOutcomesStale(comment.id, "Human edited reply after outcome", ts);
+      }
+      this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, comment.id);
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: comment.pageId,
+        entityType: "reply",
+        entityId: replyId,
+        action: "updated",
+        actor,
+        actorType,
+        summary: `Edited reply on #${comment.number}`,
+        payload: { before: String(row.body), after: trimmedBody },
+      });
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
 
     return this.getComment(comment.id);
   }
@@ -2884,23 +4916,45 @@ export class PinboardDB {
       | Record<string, unknown>
       | undefined;
     if (!row) return null;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human" && String(row.author_type) === "human") {
+      throw new DbError(
+        403,
+        "Non-human actors cannot delete human-authored replies."
+      );
+    }
     const comment = this.getComment(String(row.comment_id));
     if (!comment) return null;
     const page = this.getPageById(comment.pageId);
+    const ts = nowIso();
 
-    this.db.prepare(`DELETE FROM comment_replies WHERE id = ?`).run(replyId);
-
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: comment.pageId,
-      entityType: "reply",
-      entityId: replyId,
-      action: "deleted",
-      actor,
-      actorType,
-      summary: `Deleted reply on #${comment.number}`,
-      payload: { body: String(row.body) },
-    });
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare(`DELETE FROM comment_replies WHERE id = ?`).run(replyId);
+      if (resolved.actorType === "human") {
+        this.markCommentOutcomesStale(comment.id, "Human deleted reply after outcome", ts);
+      }
+      this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, comment.id);
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: comment.pageId,
+        entityType: "reply",
+        entityId: replyId,
+        action: "deleted",
+        actor: resolved.actor,
+        actorType: resolved.actorType,
+        summary: `Deleted reply on #${comment.number}`,
+        payload: { body: String(row.body) },
+      });
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
 
     return this.getComment(comment.id);
   }
@@ -3001,30 +5055,52 @@ export class PinboardDB {
     const activeRows = this.db
       .prepare(
         `SELECT * FROM revision_rounds
-         WHERE page_id = ? AND status IN ('submitted', 'claimed')`
+         WHERE page_id = ? AND status IN ('submitted', 'claimed', 'handed_back')`
       )
       .all(pageId) as Record<string, unknown>[];
     if (!activeRows.length) return false;
 
-    const openRows = this.db
-      .prepare(`SELECT id FROM comments WHERE page_id = ? AND status = 'open'`)
-      .all(pageId) as Array<{ id: string }>;
-    const openIds = new Set(openRows.map((r) => String(r.id)));
+    const allComments = this.listComments(pageId, { status: "all" });
+    const commentById = new Map(allComments.map((c) => [c.id, c]));
 
     const ts = nowIso();
     let changed = false;
     for (const row of activeRows) {
       const round = this.mapRound(row);
-      const hasRemainingOpen = round.commentIds.some((id) => openIds.has(id));
-      if (!hasRemainingOpen) {
+      const remainingOpen = round.commentIds
+        .map((id) => commentById.get(id))
+        .filter((c): c is CommentThread => Boolean(c && c.status === "open"));
+
+      if (remainingOpen.length === 0) {
         this.db
           .prepare(
             `UPDATE revision_rounds
              SET status = 'completed', completed_at = COALESCE(completed_at, ?)
-             WHERE id = ? AND status IN ('submitted', 'claimed')`
+             WHERE id = ? AND status IN ('submitted', 'claimed', 'handed_back')`
           )
           .run(ts, round.id);
         changed = true;
+      } else if (round.status === "claimed") {
+        // If every remaining open comment has a current non-stale outcome needing the human
+        // (partial / disagree / question), transition the round to 'handed_back'.
+        const allNeedHuman = remainingOpen.every((c) => {
+          const out = c.currentOutcome;
+          return (
+            out != null &&
+            !out.isStale &&
+            (out.outcome === "partial" || out.outcome === "disagree" || out.outcome === "question")
+          );
+        });
+        if (allNeedHuman) {
+          this.db
+            .prepare(
+              `UPDATE revision_rounds
+               SET status = 'handed_back', completed_at = COALESCE(completed_at, ?)
+               WHERE id = ? AND status = 'claimed'`
+            )
+            .run(ts, round.id);
+          changed = true;
+        }
       }
     }
     return changed;
@@ -3034,11 +5110,8 @@ export class PinboardDB {
     pageId: string,
     opts?: { commentIds?: string[]; actor?: string; actorType?: ActorType }
   ): RevisionRound {
-    const page = this.getPageById(pageId);
-    if (!page) throw new Error(`Page not found: ${pageId}`);
-
-    const actor = opts?.actor || "You";
-    const actorType: ActorType = opts?.actorType || "human";
+    const page = this.assertPageActive(this.getPageById(pageId), pageId);
+    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -3200,14 +5273,15 @@ export class PinboardDB {
       )
       .run(ts, existing.id);
 
+    const resolved = resolveDbActor(opts?.actor, opts?.actorType);
     this.recordHistory({
       projectId: page?.projectId ?? null,
       pageId: existing.pageId,
       entityType: "round",
       entityId: existing.id,
       action: "cancelled",
-      actor: opts?.actor || "You",
-      actorType: opts?.actorType || "human",
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Cancelled revision round #${existing.number}`,
       payload: { number: existing.number, commentIds: existing.commentIds },
     });
@@ -3223,28 +5297,211 @@ export class PinboardDB {
     if (!existing) return null;
     if (existing.status === "completed") return existing;
     const page = this.getPageById(existing.pageId);
-    const ts = nowIso();
-    this.db
-      .prepare(
-        `UPDATE revision_rounds
-         SET status = 'completed', completed_at = ?
-         WHERE id = ?`
-      )
-      .run(ts, existing.id);
+    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
 
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: existing.pageId,
-      entityType: "round",
-      entityId: existing.id,
-      action: "completed",
-      actor: opts?.actor || "AI Agent",
-      actorType: opts?.actorType || "ai",
-      summary: `Completed revision round #${existing.number}`,
-      payload: { number: existing.number, commentIds: existing.commentIds },
-    });
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const allComments = this.listComments(existing.pageId, { status: "all" });
+      const byId = new Map(allComments.map((c) => [c.id, c]));
+      const remainingOpen = existing.commentIds
+        .map((id) => byId.get(id))
+        .filter((c): c is CommentThread => Boolean(c && c.status === "open"));
+
+      if (remainingOpen.length > 0) {
+        const nums = remainingOpen.map((c) => `#${c.number}`).join(", ");
+        throw new DbError(
+          409,
+          `Cannot complete round #${existing.number}: ${remainingOpen.length} comment(s) are still open (${nums}). Resolve all comments first, or record partial/disagree/question outcomes to hand back.`
+        );
+      }
+
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `UPDATE revision_rounds
+           SET status = 'completed', completed_at = ?
+           WHERE id = ?`
+        )
+        .run(ts, existing.id);
+
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: existing.pageId,
+        entityType: "round",
+        entityId: existing.id,
+        action: "completed",
+        actor,
+        actorType,
+        summary: `Completed revision round #${existing.number}`,
+        payload: { number: existing.number, commentIds: existing.commentIds },
+      });
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
 
     return this.getRound(existing.id);
+  }
+
+  getRoundCheckReport(opts: { roundId?: string; pageId?: string }): RoundCheckReport {
+    let round: RevisionRound | null = null;
+    let page: Page | null = null;
+    let comments: CommentThread[] = [];
+
+    if (opts.roundId) {
+      round = this.getRound(opts.roundId, { includeComments: true });
+      if (!round) throw new DbError(404, `Revision round not found: ${opts.roundId}`);
+      page = this.getPageById(round.pageId);
+      if (!page) throw new DbError(404, `Page not found: ${round.pageId}`);
+      comments = round.comments || [];
+    } else if (opts.pageId) {
+      page = this.getPageById(opts.pageId);
+      if (!page) throw new DbError(404, `Page not found: ${opts.pageId}`);
+      comments = this.listComments(page.id, { status: "all" });
+    } else {
+      throw new DbError(400, "Either roundId or pageId is required");
+    }
+
+    const project = this.getProject(page.projectId);
+    const categories: RoundCheckReport["categories"] = {
+      unanswered: [],
+      partial: [],
+      disagree: [],
+      question: [],
+      unverified: [],
+      failed: [],
+      stale: [],
+      readyToResolve: [],
+    };
+
+    let resolvedCount = 0;
+    let independentlyChecked = 0;
+    let selfChecked = 0;
+
+    for (const c of comments) {
+      const out = c.currentOutcome ?? null;
+      const ver = c.currentVerification ?? null;
+
+      if (c.status === "resolved") {
+        resolvedCount++;
+        if (ver) {
+          if (ver.isIndependent) independentlyChecked++;
+          else selfChecked++;
+        }
+        continue;
+      }
+
+      const toSummary = (reason: string): RoundCheckCommentItem => ({
+        id: c.id,
+        number: c.number,
+        itemTitle: c.itemTitle ?? null,
+        itemSlotKey: c.itemSlotKey ?? null,
+        body: c.body,
+        status: c.status,
+        appliesEverywhere: Boolean(c.appliesEverywhere),
+        outcome: out?.outcome ?? null,
+        explanation: out?.explanation ?? null,
+        verdict: ver?.verdict ?? null,
+        observation: ver?.observation ?? null,
+        isIndependent: ver ? ver.isIndependent : null,
+        staleReason: out?.staleReason ?? ver?.staleReason ?? null,
+        reason,
+      });
+
+      if (!out) {
+        categories.unanswered.push(toSummary("No outcome recorded"));
+      } else if (out.isStale) {
+        categories.stale.push(toSummary(`Outcome stale: ${out.staleReason || "superseded"}`));
+      } else if (out.outcome === "partial") {
+        categories.partial.push(toSummary(out.explanation));
+      } else if (out.outcome === "disagree") {
+        categories.disagree.push(toSummary(out.explanation));
+      } else if (out.outcome === "question") {
+        categories.question.push(toSummary(out.explanation));
+      } else if (out.outcome === "done") {
+        if (!ver) {
+          categories.unverified.push(toSummary("Done outcome has no verification yet"));
+        } else if (ver.isStale) {
+          categories.stale.push(toSummary(`Verification stale: ${ver.staleReason || "superseded"}`));
+        } else if (ver.verdict === "fail") {
+          categories.failed.push(toSummary(ver.observation));
+        } else {
+          categories.readyToResolve.push(
+            toSummary("Verified pass, but comment is still open (resolve it)")
+          );
+        }
+      }
+    }
+
+    const totals: RoundCheckReport["totals"] = {
+      total: comments.length,
+      resolved: resolvedCount,
+      independentlyChecked,
+      selfChecked,
+      open: comments.length - resolvedCount,
+      unanswered: categories.unanswered.length,
+      partial: categories.partial.length,
+      disagree: categories.disagree.length,
+      question: categories.question.length,
+      unverified: categories.unverified.length,
+      failed: categories.failed.length,
+      stale: categories.stale.length,
+      readyToResolve: categories.readyToResolve.length,
+    };
+
+    const allResolved = totals.open === 0;
+    const scopeLabel = round
+      ? `Round #${round.number} (${round.id}, ${round.status}) — ${page.title}`
+      : `Page "${page.title}" (${page.path})`;
+
+    const lines: string[] = [
+      `### Pinboard Check: ${scopeLabel}`,
+      "",
+      `- **Status:** ${allResolved ? "All resolved" : `${totals.open} of ${totals.total} still open`}`,
+      `- **Resolved:** ${totals.resolved}/${totals.total}` +
+        (totals.independentlyChecked + totals.selfChecked > 0
+          ? ` (${totals.independentlyChecked} independently checked, ${totals.selfChecked} self-checked)`
+          : ""),
+    ];
+
+    const appendSection = (title: string, list: RoundCheckCommentItem[]) => {
+      if (list.length === 0) return;
+      lines.push("", `#### ${title} (${list.length})`);
+      for (const item of list) {
+        const target = item.itemTitle ? ` [${item.itemTitle}]` : "";
+        const everywhere = item.appliesEverywhere ? " *(applies everywhere)*" : "";
+        lines.push(`- **#${item.number}**${target}${everywhere}: ${item.body.slice(0, 120)} — ${item.reason}`);
+      }
+    };
+
+    appendSection("Unanswered", categories.unanswered);
+    appendSection("Unverified", categories.unverified);
+    appendSection("Failed verification", categories.failed);
+    appendSection("Stale", categories.stale);
+    appendSection("Ready to resolve", categories.readyToResolve);
+    appendSection("Partial (needs human)", categories.partial);
+    appendSection("Disagree (needs human)", categories.disagree);
+    appendSection("Question (needs human)", categories.question);
+
+    return {
+      allResolved,
+      pageId: page.id,
+      pageTitle: page.title,
+      pagePath: page.path,
+      projectSlug: project?.slug || "",
+      roundId: round?.id ?? null,
+      roundNumber: round?.number ?? null,
+      roundStatus: round?.status ?? null,
+      totals,
+      categories,
+      markdown: lines.join("\n"),
+    };
   }
 
   // ---------- Full Page Detail ----------
