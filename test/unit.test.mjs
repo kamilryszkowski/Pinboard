@@ -11,8 +11,10 @@ import {
   cropJpegBuffer,
   cropPngBuffer,
   decodeJpegFrameDetailed,
+  decodePngToRgba,
   ensureCommentCropFile,
   resolveCommentCrop,
+  trySipsRasterCrop,
 } from "../src/server/image-crop.ts";
 import { parseImageMetadata } from "../src/server/image-meta.ts";
 import { canvasImageUrl } from "../src/shared/previews.ts";
@@ -1331,6 +1333,58 @@ describe("Shared utilities & image metadata unit tests", () => {
             botRgb[0] < 70 && botRgb[1] < 90 && botRgb[2] > 180,
             `Expected blue at bottom of ffmpeg orientation-6 crop, got [${botRgb}]`
           );
+
+          // Explicitly test the macOS sips path for both EXIF orientation-6 and (0, 0) origin crop
+          if (process.platform === "darwin" && fs.existsSync("/usr/bin/sips")) {
+            const sipsBotPath = path.join(cropsDir, "sips-orient6-bot.png");
+            const sipsOk = trySipsRasterCrop(
+              bigOrientPath,
+              sipsBotPath,
+              { x: 1000, y: 4000, width: 400, height: 400 },
+              6,
+              { width: 4800, height: 2400 }
+            );
+            assert.equal(sipsOk, true, "sips orientation-6 bottom crop should succeed");
+            const sipsBotDecoded = decodePngToRgba(fs.readFileSync(sipsBotPath));
+            assert.ok(sipsBotDecoded && sipsBotDecoded.width === 400 && sipsBotDecoded.height === 400);
+            assert.ok(
+              sipsBotDecoded.rgba[0] < 70 && sipsBotDecoded.rgba[1] < 90 && sipsBotDecoded.rgba[2] > 180,
+              `Expected blue in sips orientation-6 bottom crop, got [${sipsBotDecoded.rgba[0]},${sipsBotDecoded.rgba[1]},${sipsBotDecoded.rgba[2]}]`
+            );
+
+            const sipsOriginPath = path.join(cropsDir, "sips-orient6-origin.png");
+            const sipsOriginOk = trySipsRasterCrop(
+              bigOrientPath,
+              sipsOriginPath,
+              { x: 0, y: 0, width: 300, height: 300 },
+              6,
+              { width: 4800, height: 2400 }
+            );
+            assert.equal(sipsOriginOk, true, "sips orientation-6 origin (0,0) crop should succeed");
+            const sipsOriginDecoded = decodePngToRgba(fs.readFileSync(sipsOriginPath));
+            assert.ok(sipsOriginDecoded && sipsOriginDecoded.width === 300 && sipsOriginDecoded.height === 300);
+            assert.ok(
+              sipsOriginDecoded.rgba[0] > 180 && sipsOriginDecoded.rgba[1] < 70 && sipsOriginDecoded.rgba[2] < 70,
+              `Expected red at (0,0) top-left of sips orientation-6 crop (not centered), got [${sipsOriginDecoded.rgba[0]},${sipsOriginDecoded.rgba[1]},${sipsOriginDecoded.rgba[2]}]`
+            );
+
+            // Also verify (0,0) origin crop on orientation-1 image does not silently center
+            const sipsNoRotPath = path.join(cropsDir, "sips-orient1-origin.png");
+            const sipsNoRotOk = trySipsRasterCrop(
+              bigOrientRawPath,
+              sipsNoRotPath,
+              { x: 0, y: 0, width: 200, height: 200 },
+              1,
+              { width: 4800, height: 2400 }
+            );
+            assert.equal(sipsNoRotOk, true, "sips orientation-1 origin (0,0) crop should succeed");
+            const sipsNoRotDecoded = decodePngToRgba(fs.readFileSync(sipsNoRotPath));
+            assert.ok(sipsNoRotDecoded && sipsNoRotDecoded.width === 200 && sipsNoRotDecoded.height === 200);
+            assert.ok(
+              sipsNoRotDecoded.rgba[0] > 180 && sipsNoRotDecoded.rgba[1] < 70 && sipsNoRotDecoded.rgba[2] < 70,
+              `Expected red at (0,0) of sips orientation-1 crop (not centered), got [${sipsNoRotDecoded.rgba[0]},${sipsNoRotDecoded.rgba[1]},${sipsNoRotDecoded.rgba[2]}]`
+            );
+          }
         }
       }
     } finally {
