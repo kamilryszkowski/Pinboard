@@ -169,7 +169,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               filtered.map((c) => (
                 <div
                   key={c.id}
-                  className={`comment-list-card ${c.status === "resolved" ? "resolved" : ""} ${
+                  className={`comment-list-card ${c.status === "resolved" && !isAiResolvedUnaccepted(c) ? "resolved" : ""} ${
                     c.id === activeCommentId ? "active" : ""
                   }`}
                   role="button"

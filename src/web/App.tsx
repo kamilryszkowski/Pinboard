@@ -1929,6 +1929,12 @@ export const App: React.FC = () => {
             }
             await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
           }}
+          onReply={async (c, body) => {
+            const targetPageId = pageDetail.page.id;
+            await api.addReply(c.id, body);
+            await Promise.all([refreshCommentsIfPending(targetPageId), loadWorkspace()]);
+          }}
+          onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
           onToggleResolve={async (c) => {
             const targetPageId = pageDetail.page.id;
             await api.updateComment(c.id, {

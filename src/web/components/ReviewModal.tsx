@@ -1,7 +1,7 @@
 import type React from "react";
 import { useEffect, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Crosshair, RotateCcw, X } from "lucide-react";
-import type { CommentThread } from "../../shared/types.js";
+import { Check, ChevronLeft, ChevronRight, Crosshair, RotateCcw, Send, X } from "lucide-react";
+import type { CommentAttachment, CommentThread } from "../../shared/types.js";
 
 interface ReviewModalProps {
   comments: CommentThread[];
@@ -9,7 +9,9 @@ interface ReviewModalProps {
   onClose: () => void;
   onAccept: (comment: CommentThread) => Promise<void>;
   onNotFixed: (comment: CommentThread, note: string) => Promise<void>;
+  onReply: (comment: CommentThread, body: string) => Promise<void>;
   onToggleResolve: (comment: CommentThread) => Promise<void>;
+  onOpenLightbox: (src: string, caption: string) => void;
   onJumpToCanvas: (comment: CommentThread) => void;
 }
 
@@ -33,7 +35,9 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   onClose,
   onAccept,
   onNotFixed,
+  onReply,
   onToggleResolve,
+  onOpenLightbox,
   onJumpToCanvas,
 }) => {
   const [index, setIndex] = useState(() => {
@@ -45,6 +49,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   });
   const [notFixedOpen, setNotFixedOpen] = useState(false);
   const [notFixedNote, setNotFixedNote] = useState("");
+  const [replyText, setReplyText] = useState("");
   const [busy, setBusy] = useState(false);
   const [beforeErr, setBeforeErr] = useState(false);
   const [afterErr, setAfterErr] = useState(false);
@@ -57,6 +62,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
     if (!activeId) return;
     setNotFixedOpen(false);
     setNotFixedNote("");
+    setReplyText("");
     setBeforeErr(false);
     setAfterErr(false);
   }, [activeId]);
@@ -133,6 +139,37 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleReplySubmit = async () => {
+    const trimmed = replyText.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    try {
+      await onReply(comment, trimmed);
+      setReplyText("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderAttachments = (attachments: CommentAttachment[] | undefined) => {
+    if (!attachments || attachments.length === 0) return null;
+    return (
+      <div className="msg-attachments">
+        {attachments.map((att) => (
+          <button
+            key={att.id}
+            type="button"
+            className="msg-attachment-thumb"
+            title={`${att.originalName} (${att.naturalWidth}×${att.naturalHeight})`}
+            onClick={() => onOpenLightbox(att.assetUrl, att.originalName)}
+          >
+            <img src={att.assetUrl} alt={att.originalName} decoding="async" />
+          </button>
+        ))}
+      </div>
+    );
   };
 
   return (
@@ -228,12 +265,14 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             <div className="review-thread">
               <div className="review-msg">
                 <span className="review-msg-author">{comment.author}</span>
-                <div className="review-msg-text">{comment.body}</div>
+                {comment.body && <div className="review-msg-text">{comment.body}</div>}
+                {renderAttachments(comment.attachments)}
               </div>
               {comment.replies.map((r) => (
                 <div key={r.id} className="review-msg reply">
                   <span className="review-msg-author">{r.author}</span>
-                  <div className="review-msg-text">{r.body}</div>
+                  {r.body && <div className="review-msg-text">{r.body}</div>}
+                  {renderAttachments(r.attachments)}
                 </div>
               ))}
               {comment.raisedBefore && (
@@ -314,47 +353,75 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
               </button>
             </div>
           ) : (
-            <div className="review-actions">
-              {aiUnaccepted ? (
-                <>
+            <div className="review-foot-inner">
+              {comment.status === "open" && (
+                <div className="review-reply-row">
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="Reply…"
+                    value={replyText}
+                    disabled={busy}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleReplySubmit();
+                      }
+                    }}
+                  />
                   <button
                     type="button"
                     className="btn primary"
-                    disabled={busy}
-                    onClick={() => void handleAccept()}
+                    disabled={busy || !replyText.trim()}
+                    onClick={() => void handleReplySubmit()}
                   >
-                    <Check size={14} /> Accept
+                    <Send size={13} /> Reply
                   </button>
+                </div>
+              )}
+              <div className="review-actions">
+                {aiUnaccepted ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy}
+                      onClick={() => void handleAccept()}
+                    >
+                      <Check size={14} /> Accept
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() => setNotFixedOpen(true)}
+                    >
+                      <RotateCcw size={14} /> Not fixed
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
                     className="btn"
                     disabled={busy}
-                    onClick={() => setNotFixedOpen(true)}
+                    onClick={() => {
+                      setBusy(true);
+                      void onToggleResolve(comment).finally(() => setBusy(false));
+                    }}
                   >
-                    <RotateCcw size={14} /> Not fixed
+                    {comment.status === "resolved" ? (
+                      <>
+                        <RotateCcw size={14} /> Reopen
+                      </>
+                    ) : (
+                      <>
+                        <Check size={14} /> Resolve
+                      </>
+                    )}
                   </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busy}
-                  onClick={() => {
-                    setBusy(true);
-                    void onToggleResolve(comment).finally(() => setBusy(false));
-                  }}
-                >
-                  {comment.status === "resolved" ? (
-                    <>
-                      <RotateCcw size={14} /> Reopen
-                    </>
-                  ) : (
-                    <>
-                      <Check size={14} /> Resolve
-                    </>
-                  )}
-                </button>
-              )}
+                )}
+              </div>
             </div>
           )}
         </div>
