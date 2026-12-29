@@ -916,23 +916,35 @@ function printHelp(): void {
   console.log(`Pinboard v${PINBOARD_VERSION} — Local Figma-like visual review canvas for humans & AI agents
 
 Usage:
-  pinboard <command> [options]
+  pinboard <command> [options] [--home <dir>] [--port <n>] [--json]
+  Short flags: -h --help, -v/-V --version, -j --json, -p --project, -g --page, -s --section, -t --title, -m --body
+  Aliases: help and version for --help and --version, singular or plural command groups, sheets for sheet
+  Use create for project/page/section ensure or note/comments add.
+  Attribution: --author <name> (or --actor), --actor-type ai|human
+  IDs: --id <id> can replace a positional item, comment, or complete/cancel round ID
 
 Server & Browser:
   pinboard status                         Show local server status & URL
   pinboard context [--json]               Show detected repo, worktree, branch & bound page
-  pinboard start                          Start background Pinboard server
+  pinboard start                          Start background Pinboard server (alias: ensure)
   pinboard stop                           Stop background Pinboard server
-  pinboard open [--project p --page pg]   Open Pinboard (or a specific page) in browser
+  pinboard open [--project p --page pg | --url <url>]
   pinboard --version                      Print Pinboard CLI version
+  pinboard config get [public-url]        Show configured and effective URLs (alias: list)
+  pinboard config set public-url <url>
+  pinboard config unset public-url        Clear the shared URL (aliases: delete, clear)
 
 Projects, Pages & Sections:
   pinboard project list [--json]
   pinboard project ensure [--project <name>] [--repo-path <path>] [--json]
-  pinboard page list [--project <p>] [--json]
-  pinboard page ensure --page <path> [--project <p>] [--parent <parent>] [--page-title <t>] [--json]
+  pinboard page list [--project <p>] [--archived | --include-archived] [--json]
+  pinboard page ensure --page <path> [--project <p>] [--parent <parent>] [--page-title <t>] [--page-description <text>] [--json]
+  pinboard page archive (<pageId|slug> | --page <path>) [--project <p>]
+  pinboard page restore (<pageId|slug> | --page <path>) [--slug <new-slug>] [--project <p>]
+  pinboard page delete (<pageId|slug> | --page <path>) [--project <p>] [--permanent]
+    Delete archives by default. Only archived pages can be permanently deleted.
   pinboard page auto-layout --page <path> [--project <p>] [--json]
-  pinboard section ensure --page <path> --title <name> [--color <#hex>] [--project <p>] [--json]
+  pinboard section ensure --page <path> --title <name> [--description <text>] [--color <#hex>] [--project <p>] [--json]
 
 Uploading Visuals & Notes (auto-starts server):
   pinboard upload <file...> --page <path> [options]
@@ -945,6 +957,7 @@ Uploading Visuals & Notes (auto-starts server):
     --source-path <rel>       Repo-relative file path for reference
     --badge <tag>             Badge pill (e.g. DESKTOP, MOBILE, EMPTY, ERROR, VIDEO, GIF)
     --before <file>           Upload a consolidated Before (v1) + After (v2) card (pass After as positional file)
+    --before-commit <sha>     Git commit SHA for the --before image
     --before-label <text>     Custom revision label for the --before image (default: "Before")
     --group <key>             Place related visuals side-by-side horizontally on the same row
     --slot <key>              Stable slot key — re-uploading adds v2/v3 onto the same card!
@@ -955,18 +968,24 @@ Uploading Visuals & Notes (auto-starts server):
     --author <name>           Actor name (default: "AI" or $PINBOARD_ACTOR)
     --json                    Structured JSON output
 
-  pinboard batch [preview] --manifest <file.json | -> [--dry-run] [--fit-sections] [--archive-slot <slot>] [--archive-omitted] [--project <p>] [--page <pg>] [--json]
+  pinboard batch [preview] [--manifest] <file.json | -> [--dry-run | --preview] [--fit-sections] [--project <p>] [--page <pg>] [--json]
+    [--commit <sha>] [--archive-slot <slot>] [--archive-omitted] [--archive-reason <text>]
     Upload or preview a full organized review board (notes, columns, sections, pairs, shared references, archives) in one command.
 
-  pinboard note add --page <path> --title <t> --body <text> [--project <p>] [--section <s>] [--slot <k>] [--color <#hex>]
+  pinboard note add --page <path> [--title <t>] --body <text> [--project <p>] [--section <s>] [--slot <k>] [--color <#hex>]
   pinboard item archive (<itemId> | --slot <k> --page <path>) [--reason <text>] [--json]
   pinboard item unarchive (<itemId> | --slot <k> --page <path>) [--json]
 
 Comments & Feedback Loop:
-  pinboard comments list [--page <slug> | --url <url>] [--round <roundId>] [--project <p>] [--all] [--status open|resolved|all] [--json]
+  pinboard comments list [--page <slug> | --url <url>] [--round <roundId>] [--project <p>] [--item <id>] [--all] [--status open|resolved|all] [--json]
   pinboard comments watch [--page <slug> | --url <url>] [--project <p>] [--timeout 30m] [--author <name>] [--json]
-  pinboard comments add --page <slug> [--item <id>] --x <n> --y <n> [--width <n> --height <n>] [--body <text>] [--attach <img...>] [--author <name>]
-  pinboard comments reply <commentId> [--body <text>] [--attach <img...>] [--commit <sha>] [--author <name>] [--resolve]
+  pinboard comments add --page <slug> [--item <id>] [--x <n> --y <n>] [--width <n> --height <n>] [--body <text>] [--attach <img> ...] [--author <name>]
+    [--applies-everywhere] [--raised-before <earlierCommentId>]
+  pinboard comments link <commentId> (--raised-before <earlierCommentId> | --unlink)
+  pinboard comments outcomes --manifest <file.json | -> [--page <slug>] [--commit <sha>] [--dry-run] [--json]
+  pinboard comments verify --manifest <file.json | -> [--page <slug>] [--commit <sha>] [--resolve] [--dry-run] [--json]
+  pinboard comments sheet [<roundId> | --round <roundId> | --page <slug> | --url <url>] [--status open|resolved|all] [--out-dir <dir>] [--max-per-sheet <n>]
+  pinboard comments reply <commentId> [--body <text>] [--attach <img> ...] [--commit <sha>] [--author <name>] [--resolve]
   pinboard comments resolve <commentId> [--commit <sha>] [--author <name>]
   pinboard comments reopen <commentId> [--author <name>]
   pinboard comments edit <commentId> --body <text> [--author <name>]
@@ -975,11 +994,14 @@ Comments & Feedback Loop:
 Revision Rounds:
   pinboard rounds list [--page <slug> | --url <url>] [--active] [--json]
   pinboard rounds submit [--page <slug> | --url <url>] [--author <name>] [--json]
+  pinboard rounds claim [--page <slug> | --url <url>] [--author <name>] [--json]
+  pinboard rounds check [<roundId> | --round <roundId> | --page <slug> | --url <url>] [--json]
+  pinboard rounds sheet [<roundId> | --round <roundId> | --page <slug> | --url <url>] [--status open|resolved|all] [--out-dir <dir>] [--max-per-sheet <n>]
   pinboard rounds complete <roundId> [--author <name>] [--json]
   pinboard rounds cancel <roundId> [--author <name>] [--json]
 
 History, Export & Skills:
-  pinboard history [--project <p>] [--page <pg>] [--limit 50] [--json]
+  pinboard history [--project <p>] [--page <pg> | --url <url>] [--limit 50] [--json]
   pinboard export --page <path> [--project <p>] [--format markdown|json]
   pinboard install-skills [--force]       Link SKILL.md into Antigravity, Codex, and Claude Code
 `);

@@ -841,6 +841,19 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.ok(errOut.includes("Unsupported or invalid image"));
   });
 
+  it("lists review, page lifecycle, and shared URL commands in --help", () => {
+    const help = runCli(["--help"]);
+    for (const command of [
+      "comments outcomes --manifest", "comments verify --manifest", "comments link", "comments sheet",
+      "rounds claim", "rounds check", "rounds sheet", "page archive", "page restore",
+      "config get", "config set public-url", "config unset public-url",
+    ]) {
+      assert.ok(help.includes(`pinboard ${command}`), `Missing help for ${command}`);
+    }
+    assert.match(help, /pinboard page delete .*--permanent/);
+    assert.match(help, /--applies-everywhere.*--raised-before/);
+  });
+
   it("enforces HTTP security headers, safe path/URI handling, finite coordinates, CLI boolean flags, and --version", async () => {
     const baseUrl = `http://127.0.0.1:${testPort}`;
 
