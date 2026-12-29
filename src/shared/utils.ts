@@ -107,3 +107,28 @@ export function parseByteRange(
     end: Math.min(parsedEnd, totalSize - 1),
   };
 }
+
+export function validatePublicUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Public URL cannot be empty");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid public URL "${raw}": must be a valid http:// or https:// URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid public URL "${raw}": protocol must be http: or https:`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Invalid public URL "${raw}": query parameters and hash fragments are not allowed`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Invalid public URL "${raw}": embedded credentials are not allowed`);
+  }
+  // Strip trailing slash(es) from pathname while keeping non-root base paths intact
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
+}

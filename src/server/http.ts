@@ -29,9 +29,11 @@ const MAX_BODY_BYTES = 80 * 1024 * 1024; // 80 MB for large high-res GIFs/screen
 
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  details?: Record<string, unknown>;
+  constructor(status: number, message: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -186,6 +188,32 @@ export function extractActorFromHeaders(req: IncomingMessage): {
   const actor = typeof rawActor === "string" && rawActor.trim() ? rawActor.trim() : undefined;
   const actorType = rawType === "human" || rawType === "ai" ? rawType : undefined;
   return { actor, actorType };
+}
+
+/**
+ * Resolves the actor for an API write.
+ * Note: This is actor attribution, NOT cryptographic authentication.
+ * Unidentified writes (no explicit actorType) are recorded as a non-human
+ * "Unidentified API client" so they are subject to the AI resolve/completion gates.
+ */
+export function resolveRequestActor(
+  req: IncomingMessage,
+  body?: { actor?: string; author?: string; actorType?: ActorType; authorType?: ActorType } | null
+): { actor: string; actorType: ActorType } {
+  const fromHeaders = extractActorFromHeaders(req);
+  const rawType = body?.actorType ?? body?.authorType ?? fromHeaders.actorType;
+  const rawActor =
+    (typeof body?.actor === "string" && body.actor.trim()) ||
+    (typeof body?.author === "string" && body.author.trim()) ||
+    fromHeaders.actor;
+
+  if (rawType === "human") {
+    return { actor: rawActor || "You", actorType: "human" };
+  }
+  if (rawType === "ai") {
+    return { actor: rawActor || "AI", actorType: "ai" };
+  }
+  return { actor: rawActor || "Unidentified API client", actorType: "ai" };
 }
 
 export function parseAndSaveAttachments(

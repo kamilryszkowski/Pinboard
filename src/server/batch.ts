@@ -254,7 +254,15 @@ function ensureTargetPage(
 ): Page {
   if (target.pageId) {
     const existing = db.getPageById(target.pageId);
-    if (existing && existing.projectId === project.id) return existing;
+    if (existing && existing.projectId === project.id) {
+      if (existing.archivedAt) {
+        throw new HttpError(
+          409,
+          `Page "${existing.title}" (${existing.slug}) is archived. Restore it first or target a different page.`
+        );
+      }
+      return existing;
+    }
     throw new HttpError(404, `Page not found: ${target.pageId}`);
   }
   let parentId: string | null = null;

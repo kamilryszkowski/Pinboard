@@ -3,25 +3,34 @@ import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ActorType, CommentStatus } from "../shared/types.js";
+import type {
+  ActorType,
+  CommentOutcomeKind,
+  CommentStatus,
+  CommentVerificationVerdict,
+  EvidenceBox,
+} from "../shared/types.js";
+import { validatePublicUrl } from "../shared/utils.js";
 import { BATCH_CAPABILITY, PINBOARD_VERSION } from "../shared/version.js";
 import { executeServerBatch, type ServerBatchRequest } from "./batch.js";
-import { isLoopbackHost, type PinboardConfig } from "./config.js";
-import { computeDisplaySize, PinboardDB } from "./db.js";
+import { getBaseUrl, isLoopbackHost, type PinboardConfig } from "./config.js";
+import { computeDisplaySize, DbError, PinboardDB } from "./db.js";
 import { EventHub } from "./events.js";
 import {
   assertFiniteOptional,
-  extractActorFromHeaders,
   HttpError,
   isWithinDir,
   parseAndSaveAttachments,
   readJsonBody,
+  resolveRequestActor,
   safeDecode,
   sendJson,
   STATIC_MIME,
   streamFile,
   streamMediaFile,
 } from "./http.js";
+import { resolveCommentCrop, resolveEffectiveImageDimensions } from "./image-crop.js";
+import { generateOverviewSheets } from "./image-draw.js";
 import { inferMimeAndExt, parseImageMetadata } from "./image-meta.js";
 import {
   autoLayoutPage,
@@ -68,7 +77,10 @@ export function createPinboardServer(config: PinboardConfig): PinboardServerHand
       await handleRequest(req, res, db, events, config, webDistDir, cliToken);
     } catch (err) {
       if (err instanceof HttpError) {
-        sendJson(res, err.status, { error: err.message });
+        sendJson(res, err.status, { error: err.message, ...(err.details || {}) });
+      } else if (err instanceof DbError) {
+        const extra = err.details && typeof err.details === "object" ? (err.details as Record<string, unknown>) : {};
+        sendJson(res, err.status, { error: err.message, ...extra });
       } else {
         const message = err instanceof Error ? err.message : "Internal server error";
         sendJson(res, 500, { error: message });
@@ -190,8 +202,21 @@ async function handleRequest(
     return;
   }
 
+function getEffectiveServerPublicUrl(db: PinboardDB): string | null {
+  const envRaw = process.env.PINBOARD_PUBLIC_URL?.trim();
+  if (envRaw) {
+    try {
+      return validatePublicUrl(envRaw);
+    } catch {
+      // fall back to DB setting if env is malformed
+    }
+  }
+  return db.getPublicUrl();
+}
+
   // ---------- Health & SSE ----------
   if (method === "GET" && pathname === "/api/health") {
+    const publicUrl = getEffectiveServerPublicUrl(db);
     sendJson(res, 200, {
       ok: true,
       name: "pinboard",
@@ -200,8 +225,46 @@ async function handleRequest(
       pid: process.pid,
       port: config.port,
       homeDir: config.homeDir,
+      publicUrl,
     });
     return;
+  }
+
+  if (pathname === "/api/config") {
+    if (method === "GET") {
+      const persistedPublicUrl = db.getPublicUrl();
+      const effectivePublicUrl = getEffectiveServerPublicUrl(db);
+      const localUrl = getBaseUrl(config);
+      sendJson(res, 200, {
+        publicUrl: effectivePublicUrl,
+        persistedPublicUrl,
+        envPublicUrl: process.env.PINBOARD_PUBLIC_URL?.trim() || null,
+        effectiveBaseUrl: effectivePublicUrl || localUrl,
+        localUrl,
+      });
+      return;
+    }
+    if (method === "PATCH" || method === "PUT") {
+      const body = await readJsonBody<{ publicUrl?: string | null }>(req);
+      if (body.publicUrl !== undefined) {
+        let saved: string | null;
+        try {
+          saved = db.setPublicUrl(body.publicUrl);
+        } catch (err) {
+          throw new HttpError(400, err instanceof Error ? err.message : "Invalid publicUrl");
+        }
+        const localUrl = getBaseUrl(config);
+        const effectivePublicUrl = getEffectiveServerPublicUrl(db);
+        sendJson(res, 200, {
+          publicUrl: effectivePublicUrl,
+          persistedPublicUrl: saved,
+          effectiveBaseUrl: effectivePublicUrl || localUrl,
+          localUrl,
+        });
+        return;
+      }
+      throw new HttpError(400, "Nothing to update in config");
+    }
   }
 
   if (method === "GET" && pathname === "/api/events") {
@@ -219,7 +282,8 @@ async function handleRequest(
 
   // ---------- Workspace Tree ----------
   if (method === "GET" && pathname === "/api/workspace") {
-    sendJson(res, 200, db.getWorkspaceTree());
+    const includeArchived = url.searchParams.get("includeArchived") === "1";
+    sendJson(res, 200, db.getWorkspaceTree({ includeArchived }));
     return;
   }
 
@@ -287,18 +351,19 @@ async function handleRequest(
       actorType?: ActorType;
     }>(req);
     if (!body.name && !body.slug) throw new HttpError(400, "Project name or slug is required");
+    const resolvedActor = resolveRequestActor(req, body);
     const project = db.ensureProject({
       name: body.name || body.slug!,
       slug: body.slug,
       repoPath: body.repoPath,
       description: body.description,
-      actor: body.actor,
-      actorType: body.actorType,
+      actor: resolvedActor.actor,
+      actorType: resolvedActor.actorType,
     });
     events.broadcast({
       type: "workspace:changed",
       projectId: project.id,
-      actorType: body.actorType || "human",
+      actorType: resolvedActor.actorType,
     });
     sendJson(res, 200, { project });
     return;
@@ -310,7 +375,8 @@ async function handleRequest(
     if (method === "GET") {
       const project = db.getProject(idOrSlug);
       if (!project) throw new HttpError(404, "Project not found");
-      sendJson(res, 200, { project, pages: db.listPages(project.id) });
+      const includeArchived = url.searchParams.get("includeArchived") === "1";
+      sendJson(res, 200, { project, pages: db.listPages(project.id, { includeArchived }) });
       return;
     }
     if (method === "PATCH") {
@@ -321,24 +387,44 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
-      const project = db.updateProject(idOrSlug, body);
+      const resolvedActor = resolveRequestActor(req, body);
+      const project = db.updateProject(idOrSlug, {
+        ...body,
+        actor: resolvedActor.actor,
+        actorType: resolvedActor.actorType,
+      });
       if (!project) throw new HttpError(404, "Project not found");
       events.broadcast({
         type: "workspace:changed",
         projectId: project.id,
-        actorType: body.actorType || "human",
+        actorType: resolvedActor.actorType,
       });
       sendJson(res, 200, { project });
       return;
     }
     if (method === "DELETE") {
-      const { actor, actorType } = extractActorFromHeaders(req);
-      const ok = db.deleteProject(idOrSlug, actor, actorType);
+      const resolvedActor = resolveRequestActor(req);
+      const ok = db.deleteProject(idOrSlug, resolvedActor.actor, resolvedActor.actorType);
       if (!ok) throw new HttpError(404, "Project not found");
       events.broadcast({ type: "workspace:changed" });
       sendJson(res, 200, { ok: true });
       return;
     }
+  }
+
+  // ---------- Project Comment Search ("Raised before") ----------
+  const projectCommentsSearchMatch = pathname.match(/^\/api\/projects\/([^/]+)\/comments\/search$/);
+  if (projectCommentsSearchMatch && method === "GET") {
+    const idOrSlug = safeDecode(projectCommentsSearchMatch[1]);
+    const project = db.getProject(idOrSlug);
+    if (!project) throw new HttpError(404, `Project not found: ${idOrSlug}`);
+    const q = url.searchParams.get("q") || "";
+    const exclude = url.searchParams.get("exclude") || undefined;
+    const rawLimit = Number(url.searchParams.get("limit") || 20);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+    const comments = db.searchProjectComments(project.id, q, { excludeCommentId: exclude, limit });
+    sendJson(res, 200, { comments });
+    return;
   }
 
   // ---------- Pages under Project ----------
@@ -349,7 +435,12 @@ async function handleRequest(
     if (!project) throw new HttpError(404, `Project not found: ${idOrSlug}`);
 
     if (method === "GET") {
-      sendJson(res, 200, { project, pages: db.listPages(project.id) });
+      const includeArchived = url.searchParams.get("includeArchived") === "1";
+      const onlyArchived = url.searchParams.get("archived") === "1";
+      sendJson(res, 200, {
+        project,
+        pages: db.listPages(project.id, { includeArchived, onlyArchived }),
+      });
       return;
     }
 
@@ -364,11 +455,10 @@ async function handleRequest(
         actorType?: ActorType;
       }>(req);
       if (!body.title && !body.slug) throw new HttpError(400, "Page title or slug is required");
+      const resolvedActor = resolveRequestActor(req, body);
 
       let parentId = body.parentId ?? null;
       if (!parentId && body.parentPath) {
-        // Resolve parentPath strictly by exact ID or exact segment hierarchy from root
-        // (never falling back to an unrelated nested page's leaf slug)
         const cleanedParent = body.parentPath.trim().replace(/^\/+|\/+$/g, "");
         const projectPages = db.listPages(project.id);
         const exactParentById = projectPages.find((p) => p.id === cleanedParent);
@@ -386,8 +476,8 @@ async function handleRequest(
               title: seg.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
               slug: seg,
               parentId: curParentId,
-              actor: body.actor,
-              actorType: body.actorType,
+              actor: resolvedActor.actor,
+              actorType: resolvedActor.actorType,
             });
             curParentId = segPage.id;
           }
@@ -408,14 +498,14 @@ async function handleRequest(
         slug: body.slug,
         parentId,
         description: body.description,
-        actor: body.actor,
-        actorType: body.actorType,
+        actor: resolvedActor.actor,
+        actorType: resolvedActor.actorType,
       });
       events.broadcast({
         type: "workspace:changed",
         projectId: project.id,
         pageId: page.id,
-        actorType: body.actorType || "human",
+        actorType: resolvedActor.actorType,
         reason: "page",
         pageTitle: page.title,
         projectName: project.name,
@@ -425,7 +515,70 @@ async function handleRequest(
     }
   }
 
-  // ---------- Page Detail / Update / Delete / Auto-layout ----------
+  // ---------- Page Detail / Update / Delete / Archive / Restore / Check ----------
+  const pageArchiveMatch = pathname.match(/^\/api\/pages\/([^/]+)\/archive$/);
+  if (pageArchiveMatch && method === "POST") {
+    const pageId = safeDecode(pageArchiveMatch[1]);
+    const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const page = db.archivePage(pageId, resolvedActor.actor, resolvedActor.actorType);
+    if (!page) throw new HttpError(404, "Page not found");
+    events.broadcast({ type: "workspace:changed", projectId: page.projectId, pageId: page.id });
+    sendJson(res, 200, { ok: true, archived: true, page });
+    return;
+  }
+
+  const pageRestoreMatch = pathname.match(/^\/api\/pages\/([^/]+)\/restore$/);
+  if (pageRestoreMatch && method === "POST") {
+    const pageId = safeDecode(pageRestoreMatch[1]);
+    const body = await readJsonBody<{ slug?: string; actor?: string; actorType?: ActorType }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const result = db.restorePage(pageId, {
+      slug: body.slug,
+      actor: resolvedActor.actor,
+      actorType: resolvedActor.actorType,
+    });
+    if (!result) throw new HttpError(404, "Page not found");
+    events.broadcast({ type: "workspace:changed", projectId: result.page.projectId, pageId: result.page.id });
+    sendJson(res, 200, { ok: true, ...result });
+    return;
+  }
+
+  const pageCheckMatch = pathname.match(/^\/api\/pages\/([^/]+)\/check$/);
+  if (pageCheckMatch && method === "GET") {
+    const pageId = safeDecode(pageCheckMatch[1]);
+    const report = db.getRoundCheckReport({ pageId });
+    sendJson(res, 200, report);
+    return;
+  }
+
+  const pageSheetsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/sheets$/);
+  if (pageSheetsMatch && method === "POST") {
+    const pageId = safeDecode(pageSheetsMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const body = await readJsonBody<{ status?: CommentStatus | "all"; maxPerSheet?: number }>(req);
+    const comments = db.listComments(pageId, {
+      status: body.status || "all",
+      includeCrops: true,
+    });
+    const outDir = path.join(config.cropsDir, "sheets");
+    const result = generateOverviewSheets({
+      entries: comments.map((c) => ({
+        commentId: c.id,
+        number: c.number,
+        title: c.itemTitle || "Canvas",
+        beforeCropFilePath: c.beforeCropFilePath ?? c.cropFilePath ?? null,
+        afterCropFilePath: c.afterCropFilePath ?? null,
+      })),
+      outDir,
+      prefix: `page-${page.slug}`,
+      maxTilesPerSheet: body.maxPerSheet,
+    });
+    sendJson(res, 200, { page, ...result });
+    return;
+  }
+
   const pageMatch = pathname.match(/^\/api\/pages\/([^/]+)$/);
   if (pageMatch) {
     const pageId = safeDecode(pageMatch[1]);
@@ -443,10 +596,16 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
+      const resolvedActor = resolveRequestActor(req, body);
       let page: ReturnType<PinboardDB["updatePage"]>;
       try {
-        page = db.updatePage(pageId, body);
+        page = db.updatePage(pageId, {
+          ...body,
+          actor: resolvedActor.actor,
+          actorType: resolvedActor.actorType,
+        });
       } catch (err) {
+        if (err instanceof DbError) throw err;
         throw new HttpError(400, err instanceof Error ? err.message : "Invalid page update");
       }
       if (!page) throw new HttpError(404, "Page not found");
@@ -456,11 +615,19 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getPageById(pageId);
-      const { actor, actorType } = extractActorFromHeaders(req);
-      const ok = db.deletePage(pageId, actor, actorType);
-      if (!ok) throw new HttpError(404, "Page not found");
+      const resolvedActor = resolveRequestActor(req);
+      const permanent = url.searchParams.get("permanent") === "1" || url.searchParams.get("permanent") === "true";
+      if (permanent) {
+        const ok = db.permanentlyDeletePage(pageId, resolvedActor.actor, resolvedActor.actorType);
+        if (!ok) throw new HttpError(404, "Page not found");
+        events.broadcast({ type: "workspace:changed", projectId: existing?.projectId });
+        sendJson(res, 200, { ok: true, permanent: true });
+        return;
+      }
+      const archived = db.archivePage(pageId, resolvedActor.actor, resolvedActor.actorType);
+      if (!archived) throw new HttpError(404, "Page not found");
       events.broadcast({ type: "workspace:changed", projectId: existing?.projectId });
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, { ok: true, archived: true, page: archived });
       return;
     }
   }
@@ -556,14 +723,16 @@ async function handleRequest(
         actor?: string;
         actorType?: ActorType;
       }>(req);
+      const resolvedActor = resolveRequestActor(req, body);
       let round: ReturnType<PinboardDB["createRound"]>;
       try {
         round = db.createRound(pageId, {
           commentIds: Array.isArray(body.commentIds) ? body.commentIds : undefined,
-          actor: body.actor,
-          actorType: body.actorType,
+          actor: resolvedActor.actor,
+          actorType: resolvedActor.actorType,
         });
       } catch (err) {
+        if (err instanceof DbError) throw err;
         throw new HttpError(400, err instanceof Error ? err.message : "Could not submit revision round");
       }
       events.broadcast({
@@ -572,7 +741,7 @@ async function handleRequest(
         pageId,
         roundId: round.id,
         roundNumber: round.number,
-        actorType: body.actorType || "human",
+        actorType: resolvedActor.actorType,
         reason: "round",
       });
       sendJson(res, 201, { round });
@@ -610,6 +779,37 @@ async function handleRequest(
     return;
   }
 
+  const roundCheckMatch = pathname.match(/^\/api\/rounds\/([^/]+)\/check$/);
+  if (roundCheckMatch && method === "GET") {
+    const roundId = safeDecode(roundCheckMatch[1]);
+    const report = db.getRoundCheckReport({ roundId });
+    sendJson(res, 200, report);
+    return;
+  }
+
+  const roundSheetsMatch = pathname.match(/^\/api\/rounds\/([^/]+)\/sheets$/);
+  if (roundSheetsMatch && method === "POST") {
+    const roundId = safeDecode(roundSheetsMatch[1]);
+    const round = db.getRound(roundId, { includeComments: true, includeCrops: true });
+    if (!round) throw new HttpError(404, "Revision round not found");
+    const body = await readJsonBody<{ maxPerSheet?: number }>(req);
+    const outDir = path.join(config.cropsDir, "sheets");
+    const result = generateOverviewSheets({
+      entries: (round.comments || []).map((c) => ({
+        commentId: c.id,
+        number: c.number,
+        title: c.itemTitle || "Canvas",
+        beforeCropFilePath: c.beforeCropFilePath ?? c.cropFilePath ?? null,
+        afterCropFilePath: c.afterCropFilePath ?? null,
+      })),
+      outDir,
+      prefix: `round-${round.number}`,
+      maxTilesPerSheet: body.maxPerSheet,
+    });
+    sendJson(res, 200, { round, ...result });
+    return;
+  }
+
   const roundMatch = pathname.match(/^\/api\/rounds\/([^/]+)$/);
   if (roundMatch && method === "GET") {
     const roundId = safeDecode(roundMatch[1]);
@@ -626,10 +826,11 @@ async function handleRequest(
     const roundId = safeDecode(roundActionMatch[1]);
     const action = roundActionMatch[2];
     const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
     const round =
       action === "cancel"
-        ? db.cancelRound(roundId, { actor: body.actor, actorType: body.actorType })
-        : db.completeRound(roundId, { actor: body.actor, actorType: body.actorType });
+        ? db.cancelRound(roundId, { actor: resolvedActor.actor, actorType: resolvedActor.actorType })
+        : db.completeRound(roundId, { actor: resolvedActor.actor, actorType: resolvedActor.actorType });
     if (!round) throw new HttpError(404, "Revision round not found");
     const page = db.getPageById(round.pageId);
     events.broadcast({
@@ -638,7 +839,7 @@ async function handleRequest(
       pageId: round.pageId,
       roundId: round.id,
       roundNumber: round.number,
-      actorType: body.actorType || (action === "complete" ? "ai" : "human"),
+      actorType: resolvedActor.actorType,
       reason: "round",
     });
     sendJson(res, 200, { round });
@@ -808,11 +1009,12 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getSection(sectionId);
-      const { actor, actorType } = extractActorFromHeaders(req);
+      const { actor, actorType } = resolveRequestActor(req);
       let ok: boolean;
       try {
         ok = db.deleteSection(sectionId, actor, actorType);
       } catch (err) {
+        if (err instanceof DbError) throw err;
         throw new HttpError(400, err instanceof Error ? err.message : "Cannot delete section");
       }
       if (!ok) throw new HttpError(404, "Section not found");
@@ -997,6 +1199,7 @@ async function handleRequest(
         actorType: body.actorType,
       });
     } catch (err) {
+      if (err instanceof DbError) throw err;
       throw new HttpError(400, err instanceof Error ? err.message : "Invalid image upload");
     }
 
@@ -1157,6 +1360,7 @@ async function handleRequest(
         actorType: body.actorType,
       });
     } catch (err) {
+      if (err instanceof DbError) throw err;
       throw new HttpError(400, err instanceof Error ? err.message : "Invalid note item");
     }
 
@@ -1309,6 +1513,7 @@ async function handleRequest(
         actorType: body.actorType,
       });
     } catch (err) {
+      if (err instanceof DbError) throw err;
       throw new HttpError(400, err instanceof Error ? err.message : "Invalid reference item");
     }
 
@@ -1423,6 +1628,7 @@ async function handleRequest(
       try {
         item = db.updateItem(itemId, body);
       } catch (err) {
+        if (err instanceof DbError) throw err;
         throw new HttpError(400, err instanceof Error ? err.message : "Invalid item update");
       }
       if (!item) throw new HttpError(404, "Item not found");
@@ -1472,11 +1678,12 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getItem(itemId);
-      const { actor, actorType } = extractActorFromHeaders(req);
+      const { actor, actorType } = resolveRequestActor(req);
       let ok: boolean;
       try {
         ok = db.deleteItem(itemId, actor, actorType);
       } catch (err) {
+        if (err instanceof DbError) throw err;
         throw new HttpError(400, err instanceof Error ? err.message : "Cannot delete item");
       }
       if (!ok) throw new HttpError(404, "Item not found");
@@ -1486,7 +1693,7 @@ async function handleRequest(
     }
   }
 
-  // ---------- Comments & Replies ----------
+  // ---------- Comments, Outcomes, Verifications & Replies ----------
   if (method === "GET" && pathname === "/api/comments") {
     const statusParam = (url.searchParams.get("status") || "open") as CommentStatus | "all";
     const projectParam = url.searchParams.get("project") || undefined;
@@ -1501,6 +1708,121 @@ async function handleRequest(
     return;
   }
 
+  const pageCommentsOutcomesMatch = pathname.match(/^\/api\/pages\/([^/]+)\/comments\/outcomes$/);
+  if (pageCommentsOutcomesMatch && method === "POST") {
+    const pageId = safeDecode(pageCommentsOutcomesMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const body = await readJsonBody<{
+      dryRun?: boolean;
+      author?: string;
+      actor?: string;
+      actorType?: ActorType;
+      authorType?: ActorType;
+      commitSha?: string | null;
+      outcomes?: Array<{
+        comment: string | number;
+        outcome: CommentOutcomeKind;
+        explanation: string;
+        evidenceRevisionId?: string | null;
+        evidenceSlot?: string | null;
+        evidenceItemId?: string | null;
+        evidenceBox?: EvidenceBox | null;
+        noVisualReason?: string | null;
+        slotsChecked?: Array<string | { slotKey: string; note?: string | null }> | null;
+        author?: string;
+        commitSha?: string | null;
+      }>;
+    }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const result = db.bulkRecordOutcomes(pageId, {
+      dryRun: body.dryRun === true,
+      author: resolvedActor.actor,
+      authorType: resolvedActor.actorType,
+      commitSha: body.commitSha,
+      outcomes: Array.isArray(body.outcomes) ? body.outcomes : [],
+    });
+    if (!result.dryRun) {
+      events.broadcast({
+        type: "comment:changed",
+        projectId: page.projectId,
+        pageId,
+        actorType: resolvedActor.actorType,
+        reason: "comment",
+      });
+    }
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const pageCommentsVerificationsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/comments\/verifications$/);
+  if (pageCommentsVerificationsMatch && method === "POST") {
+    const pageId = safeDecode(pageCommentsVerificationsMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const body = await readJsonBody<{
+      dryRun?: boolean;
+      resolve?: boolean;
+      author?: string;
+      actor?: string;
+      actorType?: ActorType;
+      authorType?: ActorType;
+      commitSha?: string | null;
+      verifications?: Array<{
+        comment: string | number;
+        outcomeId?: string;
+        verdict: CommentVerificationVerdict;
+        observation: string;
+        evidenceRevisionId?: string | null;
+        author?: string;
+        resolve?: boolean;
+        commitSha?: string | null;
+      }>;
+    }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const result = db.bulkRecordVerifications(pageId, {
+      dryRun: body.dryRun === true,
+      resolve: body.resolve === true,
+      author: resolvedActor.actor,
+      authorType: resolvedActor.actorType,
+      commitSha: body.commitSha,
+      verifications: Array.isArray(body.verifications) ? body.verifications : [],
+    });
+    if (!result.dryRun) {
+      events.broadcast({
+        type: "comment:changed",
+        projectId: page.projectId,
+        pageId,
+        actorType: resolvedActor.actorType,
+        reason: "comment",
+      });
+    }
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const pageCommentsAcceptAllMatch = pathname.match(/^\/api\/pages\/([^/]+)\/comments\/accept-all$/);
+  if (pageCommentsAcceptAllMatch && method === "POST") {
+    const pageId = safeDecode(pageCommentsAcceptAllMatch[1]);
+    const page = db.getPageById(pageId);
+    if (!page) throw new HttpError(404, "Page not found");
+    const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const result = db.acceptAllComments(pageId, {
+      actor: resolvedActor.actor,
+      actorType: resolvedActor.actorType,
+    });
+    events.broadcast({
+      type: "comment:changed",
+      projectId: page.projectId,
+      pageId,
+      actorType: resolvedActor.actorType,
+      reason: "comment",
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
   const pageCommentsMatch = pathname.match(/^\/api\/pages\/([^/]+)\/comments$/);
   if (pageCommentsMatch) {
     const pageId = safeDecode(pageCommentsMatch[1]);
@@ -1511,7 +1833,10 @@ async function handleRequest(
       const statusParam = (url.searchParams.get("status") || "all") as CommentStatus | "all";
       const itemId = url.searchParams.get("itemId") || undefined;
       const comments = db.listComments(pageId, { status: statusParam, itemId, includeCrops: true });
-      sendJson(res, 200, { page, comments });
+      const activeRounds = db.listRounds(pageId, { activeOnly: true });
+      const pendingRounds = activeRounds.filter((r) => r.status === "submitted");
+      const claimedRounds = activeRounds.filter((r) => r.status === "claimed");
+      sendJson(res, 200, { page, comments, pendingRounds, claimedRounds });
       return;
     }
 
@@ -1524,9 +1849,13 @@ async function handleRequest(
         width?: number | null;
         height?: number | null;
         body?: string;
+        appliesEverywhere?: boolean;
+        raisedBeforeCommentId?: string | null;
         attachments?: Array<{ dataBase64: string; filename?: string }>;
         author?: string;
         authorType?: ActorType;
+        actor?: string;
+        actorType?: ActorType;
       }>(req);
       const trimmedBody = (body.body || "").trim();
       const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
@@ -1565,6 +1894,7 @@ async function handleRequest(
       }
 
       const savedAttachments = parseAndSaveAttachments(db, rawAttachments);
+      const resolvedActor = resolveRequestActor(req, body);
 
       const comment = db.createComment({
         pageId,
@@ -1575,20 +1905,171 @@ async function handleRequest(
         width: body.width ?? null,
         height: body.height ?? null,
         body: trimmedBody,
+        appliesEverywhere: Boolean(body.appliesEverywhere),
+        raisedBeforeCommentId: body.raisedBeforeCommentId ?? null,
         attachments: savedAttachments,
-        author: body.author,
-        authorType: body.authorType,
+        author: resolvedActor.actor,
+        authorType: resolvedActor.actorType,
       });
       events.broadcast({
         type: "comment:changed",
         projectId: page.projectId,
         pageId,
-        actorType: body.authorType || "human",
+        actorType: resolvedActor.actorType,
         reason: "comment",
       });
       sendJson(res, 201, { comment });
       return;
     }
+  }
+
+  const commentCropMatch = pathname.match(/^\/api\/comments\/([^/]+)\/crop$/);
+  if (commentCropMatch && (method === "GET" || method === "HEAD")) {
+    const commentId = safeDecode(commentCropMatch[1]);
+    const comment = db.getComment(commentId, { includeCrops: true });
+    if (!comment) throw new HttpError(404, "Comment not found");
+    const kind = (url.searchParams.get("kind") || "before").toLowerCase();
+    let cropPath: string | null = null;
+    if (kind === "after") {
+      cropPath = comment.afterCropFilePath ?? null;
+      if (!cropPath && comment.currentOutcome?.evidenceRevisionId && comment.currentOutcome.evidenceItemId) {
+        const evItem = db.getItem(comment.currentOutcome.evidenceItemId);
+        const evRev = evItem?.revisions.find((r) => r.id === comment.currentOutcome!.evidenceRevisionId);
+        if (evRev) {
+          const eff = resolveEffectiveImageDimensions(
+            config.assetsDir,
+            evRev.assetFilename,
+            evRev.mimeType,
+            evRev.naturalWidth,
+            evRev.naturalHeight
+          );
+          const evBox = comment.currentOutcome.evidenceBox;
+          const resCrop = resolveCommentCrop({
+            assetsDir: config.assetsDir,
+            cropsDir: config.cropsDir,
+            assetFilename: evRev.assetFilename,
+            mimeType: evRev.mimeType,
+            naturalWidth: eff.width,
+            naturalHeight: eff.height,
+            x: evBox ? evBox.x : comment.currentOutcome.evidenceItemId === comment.itemId ? comment.x : 50,
+            y: evBox ? evBox.y : comment.currentOutcome.evidenceItemId === comment.itemId ? comment.y : 50,
+            width: evBox ? evBox.width : comment.currentOutcome.evidenceItemId === comment.itemId ? comment.width : null,
+            height: evBox ? evBox.height : comment.currentOutcome.evidenceItemId === comment.itemId ? comment.height : null,
+          });
+          cropPath = resCrop.cropFilePath;
+        }
+      }
+    } else {
+      cropPath = comment.beforeCropFilePath ?? comment.cropFilePath ?? null;
+    }
+    if (!cropPath || !fs.existsSync(cropPath)) {
+      throw new HttpError(404, `Crop (${kind}) not available for comment #${comment.number}`);
+    }
+    const stat = fs.statSync(cropPath);
+    streamMediaFile(req, res, cropPath, stat.size, {
+      "Content-Type": "image/png",
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+    });
+    return;
+  }
+
+  const commentAcceptMatch = pathname.match(/^\/api\/comments\/([^/]+)\/accept$/);
+  if (commentAcceptMatch && method === "POST") {
+    const commentId = safeDecode(commentAcceptMatch[1]);
+    const body = await readJsonBody<{ actor?: string; actorType?: ActorType }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const comment = db.acceptComment(commentId, {
+      actor: resolvedActor.actor,
+      actorType: resolvedActor.actorType,
+    });
+    if (!comment) throw new HttpError(404, "Comment not found");
+    events.broadcast({
+      type: "comment:changed",
+      pageId: comment.pageId,
+      actorType: resolvedActor.actorType,
+      reason: "comment",
+    });
+    sendJson(res, 200, { comment });
+    return;
+  }
+
+  const commentOutcomeMatch = pathname.match(/^\/api\/comments\/([^/]+)\/outcomes$/);
+  if (commentOutcomeMatch && method === "POST") {
+    const commentId = safeDecode(commentOutcomeMatch[1]);
+    const body = await readJsonBody<{
+      outcome?: CommentOutcomeKind;
+      explanation?: string;
+      evidenceRevisionId?: string | null;
+      evidenceSlot?: string | null;
+      evidenceItemId?: string | null;
+      evidenceBox?: EvidenceBox | null;
+      noVisualReason?: string | null;
+      slotsChecked?: Array<string | { slotKey: string; note?: string | null }> | null;
+      commitSha?: string | null;
+      author?: string;
+      actor?: string;
+      actorType?: ActorType;
+      authorType?: ActorType;
+    }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const result = db.recordOutcome(commentId, {
+      outcome: body.outcome!,
+      explanation: body.explanation || "",
+      evidenceRevisionId: body.evidenceRevisionId,
+      evidenceSlot: body.evidenceSlot,
+      evidenceItemId: body.evidenceItemId,
+      evidenceBox: body.evidenceBox,
+      noVisualReason: body.noVisualReason,
+      slotsChecked: body.slotsChecked,
+      commitSha: body.commitSha,
+      author: resolvedActor.actor,
+      authorType: resolvedActor.actorType,
+    });
+    events.broadcast({
+      type: "comment:changed",
+      pageId: result.comment.pageId,
+      actorType: resolvedActor.actorType,
+      reason: "comment",
+    });
+    sendJson(res, 201, result);
+    return;
+  }
+
+  const commentVerifyMatch = pathname.match(/^\/api\/comments\/([^/]+)\/verifications$/);
+  if (commentVerifyMatch && method === "POST") {
+    const commentId = safeDecode(commentVerifyMatch[1]);
+    const body = await readJsonBody<{
+      outcomeId?: string;
+      verdict?: CommentVerificationVerdict;
+      observation?: string;
+      evidenceRevisionId?: string | null;
+      resolve?: boolean;
+      commitSha?: string | null;
+      author?: string;
+      actor?: string;
+      actorType?: ActorType;
+      authorType?: ActorType;
+    }>(req);
+    const resolvedActor = resolveRequestActor(req, body);
+    const result = db.recordVerification(commentId, {
+      outcomeId: body.outcomeId,
+      verdict: body.verdict!,
+      observation: body.observation || "",
+      evidenceRevisionId: body.evidenceRevisionId,
+      resolve: body.resolve === true,
+      commitSha: body.commitSha,
+      author: resolvedActor.actor,
+      authorType: resolvedActor.actorType,
+    });
+    events.broadcast({
+      type: "comment:changed",
+      pageId: result.comment.pageId,
+      actorType: resolvedActor.actorType,
+      reason: "comment",
+    });
+    sendJson(res, 201, result);
+    return;
   }
 
   const commentMatch = pathname.match(/^\/api\/comments\/([^/]+)$/);
@@ -1611,6 +2092,8 @@ async function handleRequest(
         width?: number | null;
         height?: number | null;
         status?: CommentStatus;
+        appliesEverywhere?: boolean;
+        raisedBeforeCommentId?: string | null;
         commitSha?: string | null;
         actor?: string;
         actorType?: ActorType;
@@ -1623,12 +2106,17 @@ async function handleRequest(
       if (body.height !== null && body.height !== undefined) {
         assertFiniteOptional(body.height, "height");
       }
-      const comment = db.updateComment(commentId, body);
+      const resolvedActor = resolveRequestActor(req, body);
+      const comment = db.updateComment(commentId, {
+        ...body,
+        actor: resolvedActor.actor,
+        actorType: resolvedActor.actorType,
+      });
       if (!comment) throw new HttpError(404, "Comment not found");
       events.broadcast({
         type: "comment:changed",
         pageId: comment.pageId,
-        actorType: body.actorType || "human",
+        actorType: resolvedActor.actorType,
         reason: "comment",
       });
       const pendingRounds = db
@@ -1639,7 +2127,7 @@ async function handleRequest(
     }
     if (method === "DELETE") {
       const existing = db.getComment(commentId);
-      const { actor, actorType } = extractActorFromHeaders(req);
+      const { actor, actorType } = resolveRequestActor(req);
       const ok = db.deleteComment(commentId, actor, actorType);
       if (!ok) throw new HttpError(404, "Comment not found");
       events.broadcast({ type: "comment:changed", pageId: existing?.pageId });
@@ -1654,9 +2142,12 @@ async function handleRequest(
     const body = await readJsonBody<{
       body?: string;
       commitSha?: string | null;
+      resolve?: boolean;
       attachments?: Array<{ dataBase64: string; filename?: string }>;
       author?: string;
       authorType?: ActorType;
+      actor?: string;
+      actorType?: ActorType;
     }>(req);
     const trimmedBody = (body.body || "").trim();
     const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
@@ -1666,20 +2157,22 @@ async function handleRequest(
     const existing = db.getComment(commentId);
     if (!existing) throw new HttpError(404, "Comment not found");
     const savedAttachments = parseAndSaveAttachments(db, rawAttachments);
+    const resolvedActor = resolveRequestActor(req, body);
 
     const result = db.addReply({
       commentId,
       body: trimmedBody,
       commitSha: body.commitSha,
+      resolve: body.resolve === true,
       attachments: savedAttachments,
-      author: body.author,
-      authorType: body.authorType,
+      author: resolvedActor.actor,
+      authorType: resolvedActor.actorType,
     });
     if (!result) throw new HttpError(404, "Comment not found");
     events.broadcast({
       type: "comment:changed",
       pageId: result.comment.pageId,
-      actorType: body.authorType || "human",
+      actorType: resolvedActor.actorType,
       reason: "reply",
     });
     const pendingRounds = db
@@ -1695,16 +2188,17 @@ async function handleRequest(
     if (method === "PATCH") {
       const body = await readJsonBody<{ body?: string; actor?: string; actorType?: ActorType }>(req);
       if (!body.body?.trim()) throw new HttpError(400, "Reply body is required");
+      const resolvedActor = resolveRequestActor(req, body);
       const comment = db.updateReply(replyId, {
         body: body.body,
-        actor: body.actor,
-        actorType: body.actorType,
+        actor: resolvedActor.actor,
+        actorType: resolvedActor.actorType,
       });
       if (!comment) throw new HttpError(404, "Reply not found");
       events.broadcast({
         type: "comment:changed",
         pageId: comment.pageId,
-        actorType: body.actorType || "human",
+        actorType: resolvedActor.actorType,
         reason: "reply",
       });
       const pendingRounds = db
@@ -1714,13 +2208,13 @@ async function handleRequest(
       return;
     }
     if (method === "DELETE") {
-      const { actor, actorType } = extractActorFromHeaders(req);
+      const { actor, actorType } = resolveRequestActor(req);
       const comment = db.deleteReply(replyId, actor, actorType);
       if (!comment) throw new HttpError(404, "Reply not found");
       events.broadcast({
         type: "comment:changed",
         pageId: comment.pageId,
-        actorType: actorType || "human",
+        actorType,
         reason: "reply",
       });
       const pendingRounds = db

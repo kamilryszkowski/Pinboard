@@ -5,6 +5,143 @@ import path from "node:path";
 import zlib from "node:zlib";
 import type { CropBounds } from "../shared/types.js";
 
+function setRgbaPixel(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number
+): void {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  if (ix < 0 || ix >= width || iy < 0 || iy >= height) return;
+  const off = (iy * width + ix) * 4;
+  rgba[off] = r;
+  rgba[off + 1] = g;
+  rgba[off + 2] = b;
+  rgba[off + 3] = 255;
+}
+
+function fillRgbaRect(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+  g: number,
+  b: number
+): void {
+  const x0 = Math.max(0, Math.floor(x));
+  const y0 = Math.max(0, Math.floor(y));
+  const x1 = Math.min(width, Math.ceil(x + w));
+  const y1 = Math.min(height, Math.ceil(y + h));
+  for (let py = y0; py < y1; py++) {
+    for (let px = x0; px < x1; px++) {
+      setRgbaPixel(rgba, width, height, px, py, r, g, b);
+    }
+  }
+}
+
+function strokeRgbaRect(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  thickness: number,
+  r: number,
+  g: number,
+  b: number
+): void {
+  if (w <= 0 || h <= 0) return;
+  fillRgbaRect(rgba, width, height, x, y, w, thickness, r, g, b);
+  fillRgbaRect(rgba, width, height, x, y + h - thickness, w, thickness, r, g, b);
+  fillRgbaRect(rgba, width, height, x, y, thickness, h, r, g, b);
+  fillRgbaRect(rgba, width, height, x + w - thickness, y, thickness, h, r, g, b);
+}
+
+/**
+ * Draws a high-contrast hollow reticle around a point pin so the exact target pixels
+ * inside the inner radius remain completely unobscured.
+ */
+export function drawPinMarkerOnRgba(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  localX: number,
+  localY: number
+): void {
+  const cx = Math.max(0, Math.min(width - 1, Math.round(localX)));
+  const cy = Math.max(0, Math.min(height - 1, Math.round(localY)));
+
+  const minDim = Math.min(width, height);
+  const innerR = minDim < 48 ? 6 : 11;
+  const redOuterR = minDim < 48 ? 9 : 15;
+  const haloOuterR = redOuterR + 2;
+
+  const y0 = Math.max(0, cy - haloOuterR - 6);
+  const y1 = Math.min(height - 1, cy + haloOuterR + 6);
+  const x0 = Math.max(0, cx - haloOuterR - 6);
+  const x1 = Math.min(width - 1, cx + haloOuterR + 6);
+
+  for (let py = y0; py <= y1; py++) {
+    const dy = py - cy;
+    for (let px = x0; px <= x1; px++) {
+      const dx = px - cx;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= innerR && dist <= redOuterR) {
+        setRgbaPixel(rgba, width, height, px, py, 239, 68, 68);
+      } else if (
+        (dist >= innerR - 1.5 && dist < innerR) ||
+        (dist > redOuterR && dist <= haloOuterR)
+      ) {
+        setRgbaPixel(rgba, width, height, px, py, 255, 255, 255);
+      }
+    }
+  }
+
+  const tickStart = haloOuterR + 1;
+  const tickLen = minDim < 48 ? 4 : 6;
+  fillRgbaRect(rgba, width, height, cx - 1, cy - tickStart - tickLen, 3, tickLen, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx, cy - tickStart - tickLen, 1, tickLen, 239, 68, 68);
+  fillRgbaRect(rgba, width, height, cx - 1, cy + tickStart, 3, tickLen, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx, cy + tickStart, 1, tickLen, 239, 68, 68);
+  fillRgbaRect(rgba, width, height, cx - tickStart - tickLen, cy - 1, tickLen, 3, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx - tickStart - tickLen, cy, tickLen, 1, 239, 68, 68);
+  fillRgbaRect(rgba, width, height, cx + tickStart, cy - 1, tickLen, 3, 255, 255, 255);
+  fillRgbaRect(rgba, width, height, cx + tickStart, cy, tickLen, 1, 239, 68, 68);
+}
+
+/**
+ * Draws a crisp high-contrast outline around an area selection box without hiding
+ * any pixels inside the box.
+ */
+export function drawAreaBoxOnRgba(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number
+): void {
+  const x = Math.max(2, Math.min(width - 4, Math.round(boxX)));
+  const y = Math.max(2, Math.min(height - 4, Math.round(boxY)));
+  const w = Math.max(2, Math.min(width - x - 2, Math.round(boxW)));
+  const h = Math.max(2, Math.min(height - y - 2, Math.round(boxH)));
+
+  strokeRgbaRect(rgba, width, height, x - 3, y - 3, w + 6, h + 6, 1, 255, 255, 255);
+  strokeRgbaRect(rgba, width, height, x - 2, y - 2, w + 4, h + 4, 2, 239, 68, 68);
+}
+
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
 const MAX_JPEG_DECODE_PIXELS = 25_000_000;
@@ -1847,12 +1984,64 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     };
   }
 
+  const isArea =
+    opts.width != null &&
+    opts.height != null &&
+    Number.isFinite(opts.width) &&
+    Number.isFinite(opts.height) &&
+    opts.width > 0 &&
+    opts.height > 0;
+  const markerSpec = isArea
+    ? {
+        kind: "area" as const,
+        x: Math.round((opts.x / 100) * effectiveWidth) - bounds.x,
+        y: Math.round((opts.y / 100) * effectiveHeight) - bounds.y,
+        width: Math.max(1, Math.round((opts.width! / 100) * effectiveWidth)),
+        height: Math.max(1, Math.round((opts.height! / 100) * effectiveHeight)),
+      }
+    : {
+        kind: "pin" as const,
+        x: Math.round((opts.x / 100) * effectiveWidth) - bounds.x,
+        y: Math.round((opts.y / 100) * effectiveHeight) - bounds.y,
+      };
+
+  const applyMarkerToPng = (pngBuf: Buffer): Buffer => {
+    const decoded = decodePngToRgba(pngBuf);
+    if (!decoded) return pngBuf;
+    if (markerSpec.kind === "area") {
+      drawAreaBoxOnRgba(
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+        markerSpec.x,
+        markerSpec.y,
+        markerSpec.width,
+        markerSpec.height
+      );
+    } else {
+      drawPinMarkerOnRgba(decoded.rgba, decoded.width, decoded.height, markerSpec.x, markerSpec.y);
+    }
+    return encodeRgbaToPng(decoded.rgba, decoded.width, decoded.height);
+  };
+
+  const applyMarkerToFile = (filePath: string): void => {
+    const raw = fs.readFileSync(filePath);
+    const marked = applyMarkerToPng(raw);
+    writeBufferAtomically(filePath, marked);
+  };
+
+  const markerKey =
+    markerSpec.kind === "area"
+      ? `area:${markerSpec.x},${markerSpec.y},${markerSpec.width},${markerSpec.height}`
+      : `pin:${markerSpec.x},${markerSpec.y}`;
+
+  // Versioned cache key (`m2`) automatically busts legacy unmarked `crop-*.png` files
   const key = crypto
     .createHash("sha256")
-    .update(`${opts.assetFilename}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}`)
+    .update(`m2:${opts.assetFilename}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}:${markerKey}`)
     .digest("hex")
     .slice(0, 16);
-  const cropFilePath = path.join(opts.cropsDir, `crop-${key}.png`);
+  const cropFilePath = path.join(opts.cropsDir, `crop-m2-${key}.png`);
   if (isValidPngFile(cropFilePath, bounds)) {
     return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
   }
@@ -1889,7 +2078,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       const buf = fs.readFileSync(sourcePath);
       const cropped = cropPngBuffer(buf, bounds);
       if (cropped) {
-        writeBufferAtomically(cropFilePath, cropped);
+        writeBufferAtomically(cropFilePath, applyMarkerToPng(cropped));
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       // Only fall back to external tools for valid-but-unsupported PNG features (e.g. Adam7 interlacing),
@@ -1899,6 +2088,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
         buf.subarray(0, 8).equals(PNG_SIG) &&
         buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK);
       if (looksCompletePng && !opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+        applyMarkerToFile(cropFilePath);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = "Failed to decode PNG image";
@@ -1918,7 +2108,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
       if (decodedResult.status === "ok") {
         const decoded = cropDecodedJpegFrameToRgb(decodedResult.frame, bounds);
         const cropped = encodeRgbToPng(decoded.rgb, decoded.width, decoded.height);
-        writeBufferAtomically(cropFilePath, cropped);
+        writeBufferAtomically(cropFilePath, applyMarkerToPng(cropped));
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       // Only use external fallback for valid-but-unsupported JPEG encodings (e.g. 12-bit, arithmetic, >budget).
@@ -1928,6 +2118,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
         !opts.disableExternalDecoders &&
         tryExternalRasterCrop(sourcePath, cropFilePath, bounds, jpegOrientation, jpegRawDims)
       ) {
+        applyMarkerToFile(cropFilePath);
         return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
       }
       const reason = decodedResult.reason || "Failed to decode JPEG image";
@@ -1941,6 +2132,7 @@ export function resolveCommentCrop(opts: CommentCropOptions): CommentCropResult 
     }
 
     if (!opts.disableExternalDecoders && tryExternalRasterCrop(sourcePath, cropFilePath, bounds)) {
+      applyMarkerToFile(cropFilePath);
       return { cropFilePath, cropBounds: bounds, cropUnavailableReason: null };
     }
 
