@@ -4,7 +4,6 @@ import type {
   CommentStatus,
   CommentThread,
   HistoryEvent,
-  LinkedCommentSummary,
   Page,
   PageDetail,
   Project,
@@ -109,14 +108,6 @@ export const api = {
         body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
       }
     ),
-
-  searchProjectComments: (projectId: string, query: string, excludeCommentId?: string) => {
-    const q = new URLSearchParams({ q: query });
-    if (excludeCommentId) q.set("exclude", excludeCommentId);
-    return req<{ comments: LinkedCommentSummary[] }>(
-      `/api/projects/${encodeURIComponent(projectId)}/comments/search?${q.toString()}`
-    );
-  },
 
   autoLayoutPage: (pageId: string) =>
     req<PageDetail>(`/api/pages/${encodeURIComponent(pageId)}/auto-layout`, {
