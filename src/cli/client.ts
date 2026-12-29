@@ -3,11 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDataDirs, getBaseUrl, getConfig, type PinboardConfig } from "../server/config.js";
+import { validatePublicUrl } from "../shared/utils.js";
 import { BATCH_CAPABILITY } from "../shared/version.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-interface HealthResponse {
+export interface HealthResponse {
   ok: boolean;
   name: string;
   version: string;
@@ -15,6 +16,30 @@ interface HealthResponse {
   pid: number;
   port: number;
   homeDir: string;
+  publicUrl?: string | null;
+}
+
+const cachedServerPublicUrl = new Map<string, string | null>();
+
+export function resolvePublicBaseUrl(
+  config: PinboardConfig,
+  health?: Pick<HealthResponse, "publicUrl"> | null
+): string {
+  const envRaw = process.env.PINBOARD_PUBLIC_URL?.trim();
+  if (envRaw) {
+    return validatePublicUrl(envRaw);
+  }
+  if (health && typeof health.publicUrl === "string" && health.publicUrl.trim()) {
+    return validatePublicUrl(health.publicUrl);
+  }
+  const cacheKey = `${config.host}:${config.port}`;
+  const cached = cachedServerPublicUrl.get(cacheKey);
+  if (cached) return cached;
+  return getBaseUrl(config);
+}
+
+export function setCachedServerPublicUrl(config: PinboardConfig, publicUrl: string | null): void {
+  cachedServerPublicUrl.set(`${config.host}:${config.port}`, publicUrl);
 }
 
 export async function checkHealth(config: PinboardConfig): Promise<HealthResponse | null> {
@@ -179,6 +204,7 @@ export async function apiRequest<T>(
   init?: RequestInit
 ): Promise<T> {
   const { health } = await ensureServerRunning(config);
+  setCachedServerPublicUrl(config, health.publicUrl ?? null);
   if (
     endpoint === "/api/batch" &&
     (!Array.isArray(health.capabilities) || !health.capabilities.includes(BATCH_CAPABILITY))

@@ -12,6 +12,11 @@ const BOOLEAN_FLAGS = new Set([
   "fit-sections",
   "archive-omitted",
   "active",
+  "applies-everywhere",
+  "archived",
+  "include-archived",
+  "permanent",
+  "unlink",
 ]);
 
 export interface ParsedArgs {
