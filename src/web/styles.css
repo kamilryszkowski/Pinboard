@@ -1497,6 +1497,13 @@ select {
   cursor: default;
 }
 
+.round-dispatch-btn.round-dispatch-standalone {
+  padding: 9px 14px;
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  animation: roundPillIn 0.16s ease-out;
+}
+
 .watcher-dot {
   width: 7px;
   height: 7px;
@@ -2388,6 +2395,7 @@ select {
 @media (prefers-reduced-motion: reduce) {
   .ai-update-banner,
   .round-dispatch-pill,
+  .round-dispatch-btn.round-dispatch-standalone,
   .round-working-spinner,
   .context-menu {
     animation: none;
