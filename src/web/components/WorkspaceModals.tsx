@@ -196,6 +196,18 @@ export const WorkspaceModals: React.FC<WorkspaceModalsProps> = ({
                 placeholder="Context, questions, or review instructions..."
                 value={formExtra}
                 onChange={(e) => onFormExtraChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    (e.metaKey || e.ctrlKey) &&
+                    !modalBusy &&
+                    !isNavigating &&
+                    (formName.trim() || formExtra.trim())
+                  ) {
+                    e.preventDefault();
+                    void onSubmitNote();
+                  }
+                }}
               />
             </div>
           </div>

@@ -449,17 +449,40 @@ export const CommentPopover: React.FC<CommentPopoverProps> = ({
           className="pop-textarea"
           aria-label={id === activeComment.id ? "Comment text" : "Reply text"}
           style={{ minHeight: 54 }}
+          autoFocus
           value={editText}
           disabled={busy}
+          onFocus={(e) => {
+            const len = e.currentTarget.value.length;
+            e.currentTarget.setSelectionRange(len, len);
+          }}
           onChange={(e) => setEditText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void saveEdit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setEditingId(null);
+            }
+          }}
         />
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-          <button className="btn" disabled={busy} onClick={() => setEditingId(null)}>
-            Cancel
-          </button>
-          <button className="btn primary" disabled={busy || !editText.trim()} onClick={() => void saveEdit()}>
-            Save
-          </button>
+        <div className="pop-foot">
+          <span>{MOD_KEY} + Enter to save</span>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button type="button" className="btn" disabled={busy} onClick={() => setEditingId(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy || !editText.trim()}
+              onClick={() => void saveEdit()}
+            >
+              Save
+            </button>
+          </div>
         </div>
       </div>
     ) : (
