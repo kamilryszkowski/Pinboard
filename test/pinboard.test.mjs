@@ -310,7 +310,18 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.equal(reopened.comment.status, "open");
 
     const edited = runCli(
-      ["comments", "edit", created.comment.id, "--body", "Make headline 700 + tighter tracking", "--json"],
+      [
+        "comments",
+        "edit",
+        created.comment.id,
+        "--body",
+        "Make headline 700 + tighter tracking",
+        "--author",
+        "Alex",
+        "--actor-type",
+        "human",
+        "--json",
+      ],
       { json: true }
     );
     assert.equal(edited.comment.body, "Make headline 700 + tighter tracking");
@@ -328,7 +339,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
     assert.ok(actions.includes("updated"));
 
     // 6. Delete comment and confirm history retains deleted record
-    runCli(["comments", "delete", created.comment.id, "--json"], { json: true });
+    runCli(["comments", "delete", created.comment.id, "--author", "Alex", "--actor-type", "human", "--json"], { json: true });
     const afterDelete = runCli(
       ["comments", "list", "--project", "AcmeApp", "--page", "pr-206-marketing", "--status", "all", "--json"],
       { json: true }

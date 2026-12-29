@@ -840,4 +840,422 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
       assert.ok(dec && dec.width > 600 && dec.height > 200);
     }
   });
+
+  it("enforces review-hardening rules 1-10: human-only accept/edit/delete/clear, reply & pin staleness, cascade guards, idempotent re-resolve, handed_back completion, cross-slot identical evidence, and archived evidence rejection", async () => {
+    const upA = runCli(
+      ["upload", pngBlue, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-a", "--title", "Slot A", "--json"],
+      { json: true }
+    ).json;
+    const upB = runCli(
+      ["upload", pngPurple, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-b", "--title", "Slot B", "--json"],
+      { json: true }
+    ).json;
+    const pageId = upA.page.id;
+    const projectId = upA.project.id;
+    const itemA = upA.items[0];
+    const itemB = upB.items[0];
+
+    // Human creates comment #1 (appliesEverywhere) on slot-a
+    const c1 = (
+      await (
+        await fetch(`${baseUrl}/api/pages/${pageId}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: itemA.id,
+            x: 30,
+            y: 30,
+            body: "Human original feedback",
+            appliesEverywhere: true,
+            author: "Alex",
+            authorType: "human",
+          }),
+        })
+      ).json()
+    ).comment;
+
+    // Human adds a reply
+    const humanRep = (
+      await (
+        await fetch(`${baseUrl}/api/comments/${c1.id}/replies`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body: "Human follow-up detail", author: "Alex", authorType: "human" }),
+        })
+      ).json()
+    ).reply;
+
+    // AI creates its own comment #2 (no human replies) and #3 (with human reply)
+    const cAiSolo = runCli(
+      ["comments", "add", "--project", "HardApp", "--page", "review-rules", "--x", "10", "--y", "10", "--body", "AI solo note", "--author", "AI (Bot)", "--json"],
+      { json: true }
+    ).json.comment;
+    const cAiWithHumanReply = runCli(
+      ["comments", "add", "--project", "HardApp", "--page", "review-rules", "--x", "15", "--y", "15", "--body", "AI note", "--author", "AI (Bot)", "--json"],
+      { json: true }
+    ).json.comment;
+    await fetch(`${baseUrl}/api/comments/${cAiWithHumanReply.id}/replies`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "Human replied here", author: "Alex", authorType: "human" }),
+    });
+
+    // (2) Non-human cannot delete human comment (API + CLI), nor AI comment with human reply, nor human reply; CAN delete own solo comment
+    const aiDelHumanApi = await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+      method: "DELETE",
+      headers: { "X-Pinboard-Actor": "AI (Bot)", "X-Pinboard-Actor-Type": "ai" },
+    });
+    assert.equal(aiDelHumanApi.status, 403);
+    const aiDelHumanCli = runCli(["comments", "delete", c1.id, "--author", "AI (Bot)"], { allowFail: true });
+    assert.notEqual(aiDelHumanCli.status, 0);
+    assert.match(aiDelHumanCli.stderr, /outcome|reply/i);
+    assert.equal((await fetch(`${baseUrl}/api/comments/${c1.id}`)).status, 200, "Human comment must remain intact");
+
+    const aiDelThreadWithHuman = await fetch(`${baseUrl}/api/comments/${cAiWithHumanReply.id}`, {
+      method: "DELETE",
+      headers: { "X-Pinboard-Actor": "AI (Bot)", "X-Pinboard-Actor-Type": "ai" },
+    });
+    assert.equal(aiDelThreadWithHuman.status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/comments/${cAiWithHumanReply.id}`)).status, 200);
+
+    const aiDelHumanReply = await fetch(`${baseUrl}/api/replies/${humanRep.id}`, {
+      method: "DELETE",
+      headers: { "X-Pinboard-Actor": "AI (Bot)", "X-Pinboard-Actor-Type": "ai" },
+    });
+    assert.equal(aiDelHumanReply.status, 403);
+
+    // AI CAN delete its own comment with no human replies
+    const aiDelOwn = runCli(["comments", "delete", cAiSolo.id, "--author", "AI (Bot)", "--json"], { json: true });
+    assert.equal(aiDelOwn.status, 0);
+
+    // (3) Non-human cannot edit human comment body (API + CLI) or human reply body
+    const aiEditCommentApi = await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "Rewritten by AI", actor: "AI (Bot)", actorType: "ai" }),
+    });
+    assert.equal(aiEditCommentApi.status, 403);
+    const aiEditCommentCli = runCli(
+      ["comments", "edit", c1.id, "--body", "Rewritten by CLI", "--author", "AI (Bot)"],
+      { allowFail: true }
+    );
+    assert.notEqual(aiEditCommentCli.status, 0);
+    assert.match(aiEditCommentCli.stderr, /reply|outcome/i);
+    assert.equal((await (await fetch(`${baseUrl}/api/comments/${c1.id}`)).json()).comment.body, "Human original feedback");
+
+    const aiEditHumanReply = await fetch(`${baseUrl}/api/replies/${humanRep.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "Tampered reply", actor: "AI (Bot)", actorType: "ai" }),
+    });
+    assert.equal(aiEditHumanReply.status, 403);
+    const c1AfterEditFail = (await (await fetch(`${baseUrl}/api/comments/${c1.id}`)).json()).comment;
+    assert.equal(c1AfterEditFail.replies.find((r) => r.id === humanRep.id).body, "Human follow-up detail");
+
+    // (4) Non-human cannot clear appliesEverywhere on a comment
+    const aiClearEverywhere = await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ appliesEverywhere: false, actor: "AI (Bot)", actorType: "ai" }),
+    });
+    assert.equal(aiClearEverywhere.status, 403);
+    assert.equal((await (await fetch(`${baseUrl}/api/comments/${c1.id}`)).json()).comment.appliesEverywhere, true);
+
+    // (6) Non-human cannot cascade-delete item/project/page containing human feedback
+    const aiDelItem = await fetch(`${baseUrl}/api/items/${itemA.id}`, {
+      method: "DELETE",
+      headers: { "X-Pinboard-Actor": "AI (Bot)", "X-Pinboard-Actor-Type": "ai" },
+    });
+    assert.equal(aiDelItem.status, 403);
+    assert.match((await aiDelItem.json()).error, /pinboard item archive/i);
+    assert.equal((await fetch(`${baseUrl}/api/comments/${c1.id}`)).status, 200);
+
+    const aiDelProject = await fetch(`${baseUrl}/api/projects/${projectId}`, {
+      method: "DELETE",
+      headers: { "X-Pinboard-Actor": "AI (Bot)", "X-Pinboard-Actor-Type": "ai" },
+    });
+    assert.equal(aiDelProject.status, 403);
+
+    // (9) Cross-slot identical-content re-upload rejected, while legitimate revert to older version is allowed
+    // Upload green then purple to slot-b (pre-comment slot-b was purple; now after comment slot-b gets green, then re-uploads purple!)
+    const upBGreen = runCli(
+      ["upload", pngGreen, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-b", "--json"],
+      { json: true }
+    ).json;
+    const slotBGreenRevId = upBGreen.items[0].revisions[1].id;
+    const upBPurpleAgain = runCli(
+      ["upload", pngPurple, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-b", "--json"],
+      { json: true }
+    ).json;
+    const slotBPurpleAgainRevId = upBPurpleAgain.items[0].revisions[2].id;
+    // slot-b's pre-comment latest revision was purple -> re-uploading purple on slot-b is identical to slot-b's pre-comment revision -> 409!
+    const crossSlotIdentical = await fetch(`${baseUrl}/api/comments/${c1.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Trying identical pre-comment hash on another slot",
+        evidenceRevisionId: slotBPurpleAgainRevId,
+        slotsChecked: ["slot-a", "slot-b"],
+        author: "AI (Bot)",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(crossSlotIdentical.status, 409);
+    assert.match((await crossSlotIdentical.json()).error, /identical content/i);
+
+    // Legitimate revert: comment on slot-b green (v2), then revert to purple (v3 == v1 != v2) -> ALLOWED!
+    const cOnGreen = (
+      await (
+        await fetch(`${baseUrl}/api/pages/${pageId}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: itemB.id,
+            revisionId: slotBGreenRevId,
+            x: 50,
+            y: 50,
+            body: "Revert green back to purple",
+            author: "Alex",
+            authorType: "human",
+          }),
+        })
+      ).json()
+    ).comment;
+    // Upload yellow then purple so purple is created AFTER cOnGreen
+    runCli(["upload", pngYellow, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-b", "--json"], { json: true });
+    const upBRevert = runCli(
+      ["upload", pngPurple, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-b", "--json"],
+      { json: true }
+    ).json;
+    const revertRevId = upBRevert.items[0].revisions[upBRevert.items[0].revisions.length - 1].id;
+    const revertOutcome = await fetch(`${baseUrl}/api/comments/${cOnGreen.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Reverted to purple as requested",
+        evidenceRevisionId: revertRevId,
+        author: "AI (Bot)",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(revertOutcome.status, 201, "Legitimate revert to an older version must be allowed as evidence");
+
+    // (10) evidenceRevisionId on an archived item is rejected (409)
+    const upArchSlot = runCli(
+      ["upload", pngYellow, "--project", "HardApp", "--page", "review-rules", "--slot", "retired-slot", "--json"],
+      { json: true }
+    ).json;
+    const archRevId = upArchSlot.items[0].revisions[0].id;
+    runCli(["item", "archive", "--project", "HardApp", "--page", "review-rules", "--slot", "retired-slot"]);
+    const archivedEvRes = await fetch(`${baseUrl}/api/comments/${c1.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Citing archived item",
+        evidenceRevisionId: archRevId,
+        slotsChecked: ["slot-a", "slot-b"],
+        author: "AI (Bot)",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(archivedEvRes.status, 409);
+    assert.match((await archivedEvRes.json()).error, /archived item/i);
+
+    // (5) Staleness on human reply edit, human reply delete, and human pin move/area change
+    const upA2 = runCli(
+      ["upload", pngGreen, "--project", "HardApp", "--page", "review-rules", "--slot", "slot-a", "--json"],
+      { json: true }
+    ).json;
+    const a2RevId = upA2.items[0].revisions[1].id;
+    const recordFreshPass = async () => {
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/comments/${c1.id}/outcomes`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              outcome: "done",
+              explanation: "Fixed on slot-a and verified slot-b",
+              evidenceRevisionId: a2RevId,
+              slotsChecked: ["slot-a", "slot-b"],
+              author: "AI (Coder)",
+              actorType: "ai",
+            }),
+          })
+        ).status,
+        201
+      );
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/comments/${c1.id}/verifications`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              verdict: "pass",
+              observation: "Verified in crop",
+              evidenceRevisionId: a2RevId,
+              author: "AI (Verifier)",
+              actorType: "ai",
+            }),
+          })
+        ).status,
+        201
+      );
+    };
+
+    // 5a. Human edits existing reply -> stale -> AI resolve refused (409)
+    await recordFreshPass();
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/replies/${humanRep.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body: "Human edited follow-up", actor: "Alex", actorType: "human" }),
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "resolved", actor: "AI (Coder)", actorType: "ai" }),
+        })
+      ).status,
+      409
+    );
+
+    // 5b. Human deletes reply -> stale -> AI resolve refused (409)
+    await recordFreshPass();
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/replies/${humanRep.id}`, {
+          method: "DELETE",
+          headers: { "X-Pinboard-Actor": "Alex", "X-Pinboard-Actor-Type": "human" },
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "resolved", actor: "AI (Coder)", actorType: "ai" }),
+        })
+      ).status,
+      409
+    );
+
+    // 5c. Human moves pin / changes area -> stale -> AI resolve refused (409)
+    await recordFreshPass();
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ x: 42, y: 48, actor: "Alex", actorType: "human" }),
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "resolved", actor: "AI (Coder)", actorType: "ai" }),
+        })
+      ).status,
+      409
+    );
+
+    // (1) & (7) AI resolves c1; AI cannot accept (403); human accepts; AI re-sending resolve or reply --resolve leaves resolvedBy & acceptedAt untouched!
+    await recordFreshPass();
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/comments/${c1.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "resolved", actor: "AI (Coder)", actorType: "ai" }),
+        })
+      ).status,
+      200
+    );
+
+    const aiAcceptSingle = await fetch(`${baseUrl}/api/comments/${c1.id}/accept`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor: "AI (Coder)", actorType: "ai" }),
+    });
+    assert.equal(aiAcceptSingle.status, 403);
+
+    const aiAcceptAll = await fetch(`${baseUrl}/api/pages/${pageId}/comments/accept-all`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor: "AI (Coder)", actorType: "ai" }),
+    });
+    assert.equal(aiAcceptAll.status, 403);
+    assert.equal((await (await fetch(`${baseUrl}/api/comments/${c1.id}`)).json()).comment.acceptedAt, null);
+
+    // Human accepts
+    const humanAcc = (
+      await (
+        await fetch(`${baseUrl}/api/comments/${c1.id}/accept`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ actor: "Alex", actorType: "human" }),
+        })
+      ).json()
+    ).comment;
+    assert.ok(humanAcc.acceptedAt);
+    const origResolvedBy = humanAcc.resolvedBy;
+    const origAcceptedAt = humanAcc.acceptedAt;
+
+    // AI re-sends resolve and reply --resolve -> must leave resolvedBy & acceptedAt untouched!
+    runCli(["comments", "resolve", c1.id, "--author", "AI (OtherBot)"]);
+    runCli(["comments", "reply", c1.id, "--body", "Extra note", "--resolve", "--author", "AI (OtherBot)"]);
+    const afterReResolve = (await (await fetch(`${baseUrl}/api/comments/${c1.id}`)).json()).comment;
+    assert.equal(afterReResolve.resolvedBy, origResolvedBy);
+    assert.equal(afterReResolve.acceptedAt, origAcceptedAt);
+
+    // (8) handed_back round transitions to completed once its remaining comments are later resolved
+    const cHand = (
+      await (
+        await fetch(`${baseUrl}/api/pages/${pageId}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ x: 60, y: 60, body: "Needs clarification", author: "Alex", authorType: "human" }),
+        })
+      ).json()
+    ).comment;
+    const hbRound = (
+      await (
+        await fetch(`${baseUrl}/api/pages/${pageId}/rounds`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ commentIds: [cHand.id], actor: "Alex", actorType: "human" }),
+        })
+      ).json()
+    ).round;
+    runCli(["rounds", "claim", "--project", "HardApp", "--page", "review-rules", "--author", "AI (Bot)"]);
+    await fetch(`${baseUrl}/api/comments/${cHand.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outcome: "question", explanation: "Clarify spacing?", author: "AI (Bot)", actorType: "ai" }),
+    });
+    assert.equal((await (await fetch(`${baseUrl}/api/rounds/${hbRound.id}`)).json()).round.status, "handed_back");
+
+    // Human resolves cHand -> handed_back round must now become completed!
+    await fetch(`${baseUrl}/api/comments/${cHand.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "resolved", actor: "Alex", actorType: "human" }),
+    });
+    assert.equal((await (await fetch(`${baseUrl}/api/rounds/${hbRound.id}`)).json()).round.status, "completed");
+  });
 });
