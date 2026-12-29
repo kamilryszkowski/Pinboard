@@ -2045,44 +2045,51 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
               </div>
             );
           } else if (unsubmittedOpenCount > 0 && onSubmitRound) {
-            hudPill = (
+            const hasWatchers = watchers.length > 0;
+            const sendButton = (
+              <button
+                type="button"
+                className={
+                  hasWatchers
+                    ? "btn round-dispatch-btn"
+                    : "btn round-dispatch-btn round-dispatch-standalone"
+                }
+                disabled={submittingRound}
+                title={
+                  hasWatchers
+                    ? `Freeze ${unsubmittedOpenCount} open ${
+                        unsubmittedOpenCount === 1 ? "comment" : "comments"
+                      } and wake the listening agent`
+                    : `Queue ${unsubmittedOpenCount} open ${
+                        unsubmittedOpenCount === 1 ? "comment" : "comments"
+                      } for an agent to claim`
+                }
+                onPointerDown={hasWatchers ? undefined : (e) => e.stopPropagation()}
+                onClick={onSubmitRound}
+              >
+                <Send size={13} />
+                <span>
+                  {submittingRound
+                    ? "Sending…"
+                    : `Send ${unsubmittedOpenCount} ${
+                        unsubmittedOpenCount === 1 ? "comment" : "comments"
+                      }`}
+                </span>
+              </button>
+            );
+            hudPill = hasWatchers ? (
               <div
                 className="round-dispatch-pill"
                 role="status"
                 aria-live="polite"
                 onPointerDown={(e) => e.stopPropagation()}
               >
-                {watchers.length > 0 && (
-                  <>
-                    <span className="watcher-dot" aria-hidden="true" />
-                    <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
-                  </>
-                )}
-                <button
-                  type="button"
-                  className="btn round-dispatch-btn"
-                  disabled={submittingRound}
-                  title={
-                    watchers.length > 0
-                      ? `Freeze ${unsubmittedOpenCount} open ${
-                          unsubmittedOpenCount === 1 ? "comment" : "comments"
-                        } and wake the listening agent`
-                      : `Queue ${unsubmittedOpenCount} open ${
-                          unsubmittedOpenCount === 1 ? "comment" : "comments"
-                        } for an agent to claim`
-                  }
-                  onClick={onSubmitRound}
-                >
-                  <Send size={13} />
-                  <span>
-                    {submittingRound
-                      ? "Sending…"
-                      : `Send ${unsubmittedOpenCount} ${
-                          unsubmittedOpenCount === 1 ? "comment" : "comments"
-                        }`}
-                  </span>
-                </button>
+                <span className="watcher-dot" aria-hidden="true" />
+                <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
+                {sendButton}
               </div>
+            ) : (
+              sendButton
             );
           }
 

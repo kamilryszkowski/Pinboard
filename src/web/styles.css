@@ -1497,6 +1497,13 @@ select {
   cursor: default;
 }
 
+.round-dispatch-btn.round-dispatch-standalone {
+  padding: 9px 14px;
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  animation: roundPillIn 0.16s ease-out;
+}
+
 .watcher-dot {
   width: 7px;
   height: 7px;
@@ -2388,6 +2395,7 @@ select {
 @media (prefers-reduced-motion: reduce) {
   .ai-update-banner,
   .round-dispatch-pill,
+  .round-dispatch-btn.round-dispatch-standalone,
   .round-working-spinner,
   .context-menu {
     animation: none;
@@ -2710,92 +2718,6 @@ a:focus-visible,
 .pin-marker.needs-human {
   outline: 2px solid #f59e0b;
   outline-offset: 2px;
-}
-
-.pop-options-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--ink-secondary);
-  padding: 4px 0;
-}
-
-.pop-checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.pop-linked-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--ink-secondary);
-  background: var(--hover);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 4px 8px;
-  margin-bottom: 4px;
-}
-
-.pop-link-picker {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  padding: 6px;
-  margin: 4px 0 6px;
-}
-
-.pop-link-input {
-  width: 100%;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--ink);
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12px;
-  outline: none;
-}
-
-.pop-link-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 4px;
-  max-height: 150px;
-  overflow-y: auto;
-}
-
-.pop-link-option {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  width: 100%;
-  text-align: left;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  font-size: 11px;
-  padding: 5px 6px;
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.pop-link-option:hover {
-  background: var(--hover);
-}
-
-.pop-link-empty {
-  font-size: 11px;
-  color: var(--muted);
-  padding: 6px;
 }
 
 .pop-linked-history {

@@ -1565,7 +1565,6 @@ export const App: React.FC = () => {
               )}
 
               <CommentPopover
-                projectId={pageDetail.project.id}
                 draftPin={activeDraft}
                 activeComment={activeComment}
                 anchorScreen={popoverAnchor}
@@ -1577,7 +1576,7 @@ export const App: React.FC = () => {
                 onDraftChange={updateDraftBody}
                 onDraftAttachmentsChange={updateDraftAttachments}
                 onDiscardDraft={discardDraft}
-                onCreateComment={async (draft, body, attachments, opts) => {
+                onCreateComment={async (draft, body, attachments) => {
                   const targetPageId = pageDetail.page.id;
                   const { comment } = await api.createComment(targetPageId, {
                     itemId: draft.itemId,
@@ -1587,8 +1586,6 @@ export const App: React.FC = () => {
                     width: draft.width ?? null,
                     height: draft.height ?? null,
                     body,
-                    appliesEverywhere: opts?.appliesEverywhere,
-                    raisedBeforeCommentId: opts?.raisedBeforeCommentId ?? null,
                     attachments: attachments.map((a) => ({
                       filename: a.filename,
                       dataBase64: a.dataUrl,
