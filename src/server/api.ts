@@ -678,7 +678,8 @@ function getEffectiveServerPublicUrl(db: PinboardDB): string | null {
     ) {
       throw new HttpError(400, "itemOrder must be an array of item IDs");
     }
-    autoLayoutPage(db, pageId, body.actor || "You", body.actorType || "human", {
+    const resolvedActor = resolveRequestActor(req, body);
+    autoLayoutPage(db, pageId, resolvedActor.actor, resolvedActor.actorType, {
       columns: body.columns,
       itemOrder: body.itemOrder,
       preserveItemSizes: body.preserveItemSizes === true,
@@ -687,7 +688,7 @@ function getEffectiveServerPublicUrl(db: PinboardDB): string | null {
       type: "page:changed",
       projectId: page.projectId,
       pageId: page.id,
-      actorType: body.actorType || "human",
+      actorType: resolvedActor.actorType,
     });
     const detail = db.getPageDetail(pageId);
     sendJson(res, 200, detail ? { ...detail, watchers: events.getPageWatchers(detail.page.id) } : detail);

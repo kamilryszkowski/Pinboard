@@ -766,14 +766,33 @@ export class PinboardDB {
   deleteProject(idOrSlug: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getProject(idOrSlug);
     if (!existing) return false;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      const humanHit = this.db
+        .prepare(
+          `SELECT 1 FROM comments c
+           JOIN pages pg ON pg.id = c.page_id
+           WHERE pg.project_id = ?
+             AND (c.author_type = 'human'
+               OR EXISTS (SELECT 1 FROM comment_replies r WHERE r.comment_id = c.id AND r.author_type = 'human'))
+           LIMIT 1`
+        )
+        .get(existing.id);
+      if (humanHit) {
+        throw new DbError(
+          403,
+          `Cannot delete project "${existing.name}" because it contains human feedback. Archive pages individually instead or ask a human to delete the project.`
+        );
+      }
+    }
     this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(existing.id);
     this.recordHistory({
       projectId: existing.id,
       entityType: "project",
       entityId: existing.id,
       action: "deleted",
-      actor,
-      actorType,
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Deleted project "${existing.name}"`,
       payload: { slug: existing.slug },
     });
@@ -1139,6 +1158,23 @@ export class PinboardDB {
       );
     }
     const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      const humanHit = this.db
+        .prepare(
+          `SELECT 1 FROM comments c
+           WHERE c.page_id = ?
+             AND (c.author_type = 'human'
+               OR EXISTS (SELECT 1 FROM comment_replies r WHERE r.comment_id = c.id AND r.author_type = 'human'))
+           LIMIT 1`
+        )
+        .get(existing.id);
+      if (humanHit) {
+        throw new DbError(
+          403,
+          `Cannot permanently delete archived page "${existing.title}" because it contains human feedback. Keep it archived or ask a human to permanently delete it.`
+        );
+      }
+    }
     this.db.prepare(`DELETE FROM pages WHERE id = ?`).run(existing.id);
     this.recordHistory({
       projectId: existing.projectId,
@@ -2280,8 +2316,7 @@ export class PinboardDB {
     }
     const page = this.getPageById(existing.pageId);
     const ts = nowIso();
-    const actor = patch.actor || "You";
-    const actorType: ActorType = patch.actorType || "human";
+    const { actor, actorType } = resolveDbActor(patch.actor, patch.actorType);
 
     const normOpt = (v?: string | null): string | null => (v ? v : null);
     const title = patch.title !== undefined ? patch.title.trim() : existing.title;
@@ -2491,6 +2526,24 @@ export class PinboardDB {
   deleteItem(itemId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getItem(itemId);
     if (!existing) return false;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      const humanHit = this.db
+        .prepare(
+          `SELECT 1 FROM comments c
+           WHERE c.item_id = ?
+             AND (c.author_type = 'human'
+               OR EXISTS (SELECT 1 FROM comment_replies r WHERE r.comment_id = c.id AND r.author_type = 'human'))
+           LIMIT 1`
+        )
+        .get(existing.id);
+      if (humanHit) {
+        throw new DbError(
+          403,
+          `Cannot delete "${existing.title}" because it has human comments. Use \`pinboard item archive\` instead to retire the slot while preserving comments and history.`
+        );
+      }
+    }
     if (!existing.archivedAt) {
       const activeReferrers = this.listItems(existing.pageId).filter(
         (other) =>
@@ -2515,8 +2568,8 @@ export class PinboardDB {
       entityType: "item",
       entityId: existing.id,
       action: "deleted",
-      actor,
-      actorType,
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Deleted "${existing.title}"`,
       payload: { kind: existing.kind, sourcePath: existing.sourcePath },
     });
@@ -3524,6 +3577,21 @@ export class PinboardDB {
           : 0;
     const commitSha = normalizeCommitSha(patch.commitSha);
 
+    if (actorType !== "human") {
+      if (patch.body !== undefined && body !== existing.body && existing.authorType === "human") {
+        throw new DbError(
+          403,
+          `Non-human actors cannot edit the body of human-authored comment #${existing.number}. Post a reply or record an outcome instead.`
+        );
+      }
+      if (patch.appliesEverywhere === false && existing.appliesEverywhere) {
+        throw new DbError(
+          403,
+          `Only a human reviewer can clear "Applies everywhere" on comment #${existing.number}. Cover all active visual slots in slotsChecked instead.`
+        );
+      }
+    }
+
     let raisedBeforeCommentId = existing.raisedBeforeCommentId ?? null;
     let newlyLinkedTargetId: string | null = null;
     if (patch.raisedBeforeCommentId !== undefined) {
@@ -3544,7 +3612,9 @@ export class PinboardDB {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (patch.status === "resolved") {
+      // Only enforce resolve gate and update resolution fields when transitioning open -> resolved;
+      // re-sending status: "resolved" on an already-resolved/accepted comment leaves resolution & acceptance untouched.
+      if (patch.status === "resolved" && existing.status !== "resolved") {
         this.assertCanResolveInTx(existing.id, actorType);
       }
 
@@ -3606,16 +3676,26 @@ export class PinboardDB {
           existing.id
         );
 
-      // Mark outcomes/verifications stale on human edit or reopen
+      // Mark outcomes/verifications stale on human edit, pin/area change, or reopen
       const reopened = patch.status === "open" && existing.status !== "open";
+      const geomChanged =
+        (patch.x !== undefined && x !== existing.x) ||
+        (patch.y !== undefined && y !== existing.y) ||
+        (patch.width !== undefined && width !== existing.width) ||
+        (patch.height !== undefined && height !== existing.height);
       const humanEdited =
         actorType === "human" &&
         ((patch.body !== undefined && body !== existing.body) ||
-          (patch.appliesEverywhere !== undefined && Boolean(appliesEverywhere) !== Boolean(existing.appliesEverywhere)));
+          (patch.appliesEverywhere !== undefined && Boolean(appliesEverywhere) !== Boolean(existing.appliesEverywhere)) ||
+          geomChanged);
       if (reopened) {
         this.markCommentOutcomesStale(existing.id, "Comment was reopened", ts);
       } else if (humanEdited) {
-        this.markCommentOutcomesStale(existing.id, "Human edited comment after outcome", ts);
+        this.markCommentOutcomesStale(
+          existing.id,
+          geomChanged ? "Human moved pin or changed area after outcome" : "Human edited comment after outcome",
+          ts
+        );
       }
 
       if (newlyLinkedTargetId) {
@@ -3677,12 +3757,15 @@ export class PinboardDB {
     commentId: string,
     opts?: { actor?: string; actorType?: ActorType }
   ): CommentThread | null {
+    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
+    if (actorType !== "human") {
+      throw new DbError(403, "Only a human reviewer can accept AI-resolved comments.");
+    }
     const existing = this.getComment(commentId);
     if (!existing) return null;
     if (existing.status !== "resolved") {
       throw new DbError(409, `Comment #${existing.number} is not resolved`);
     }
-    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
     const page = this.getPageById(existing.pageId);
     const ts = nowIso();
     this.db
@@ -3706,9 +3789,12 @@ export class PinboardDB {
     pageId: string,
     opts?: { actor?: string; actorType?: ActorType }
   ): { acceptedCount: number } {
+    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
+    if (actorType !== "human") {
+      throw new DbError(403, "Only a human reviewer can accept AI-resolved comments.");
+    }
     const page = this.getPageById(pageId);
     if (!page) throw new DbError(404, `Page not found: ${pageId}`);
-    const { actor, actorType } = resolveDbActor(opts?.actor, opts?.actorType);
     const ts = nowIso();
     const res = this.db
       .prepare(
@@ -3804,6 +3890,21 @@ export class PinboardDB {
   deleteComment(commentId: string, actor?: string, actorType?: ActorType): boolean {
     const existing = this.getComment(commentId);
     if (!existing) return false;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human") {
+      if (existing.authorType === "human") {
+        throw new DbError(
+          403,
+          `Non-human actors cannot delete human-authored comment #${existing.number}. Record an outcome (disagree/question/partial) or reply instead.`
+        );
+      }
+      if (existing.replies.some((r) => r.authorType === "human")) {
+        throw new DbError(
+          403,
+          `Non-human actors cannot delete comment #${existing.number} because a human has replied in this thread. Record an outcome or reply instead.`
+        );
+      }
+    }
     const page = this.getPageById(existing.pageId);
     this.db.prepare(`DELETE FROM comments WHERE id = ?`).run(existing.id);
     this.reconcileActiveRoundsForPage(existing.pageId);
@@ -3814,8 +3915,8 @@ export class PinboardDB {
       entityType: "comment",
       entityId: existing.id,
       action: "deleted",
-      actor,
-      actorType,
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Deleted comment #${existing.number}`,
       payload: { number: existing.number, body: existing.body, replies: existing.replies },
     });
@@ -3851,8 +3952,13 @@ export class PinboardDB {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      // If atomic resolve is requested, enforce the resolve gate BEFORE writing the reply
-      if (input.resolve) {
+      const liveRow = this.db
+        .prepare(`SELECT status FROM comments WHERE id = ?`)
+        .get(existing.id) as { status: string } | undefined;
+      const alreadyResolved = liveRow?.status === "resolved";
+
+      // If atomic resolve is requested on an open comment, enforce the resolve gate BEFORE writing the reply
+      if (input.resolve && !alreadyResolved) {
         this.assertCanResolveInTx(existing.id, authorType);
       }
 
@@ -3871,7 +3977,7 @@ export class PinboardDB {
         this.markCommentOutcomesStale(existing.id, "Human replied after outcome", ts);
       }
 
-      if (input.resolve) {
+      if (input.resolve && !alreadyResolved) {
         const acceptedAt = authorType === "human" ? ts : null;
         const acceptedBy = authorType === "human" ? author : null;
         this.db
@@ -3889,6 +3995,7 @@ export class PinboardDB {
           )
           .run(author, authorType, ts, commitSha, acceptedAt, acceptedBy, ts, existing.id);
       } else {
+        // Leave existing resolution & acceptance fields untouched if already resolved
         this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, existing.id);
       }
 
@@ -4123,6 +4230,14 @@ export class PinboardDB {
           );
         }
 
+        // Reject evidence on an archived item
+        if (targetItem.archivedAt) {
+          throw new DbError(
+            409,
+            `Comment #${comment.number}: evidence revision ${targetRev.id} belongs to archived item "${targetItem.title}". Upload evidence to an active slot instead.`
+          );
+        }
+
         // Check revision is newer than comment
         if (targetRev.createdAt <= comment.createdAt) {
           throw new DbError(
@@ -4143,6 +4258,24 @@ export class PinboardDB {
             throw new DbError(
               409,
               `Comment #${comment.number}: evidence revision ${targetRev.id} has identical content to the pinned revision ${pinnedRev.id} and is not valid evidence.`
+            );
+          }
+        }
+
+        // When evidence is on another slot, also reject if identical to that slot's latest revision from before the comment
+        // (comparing only against the pre-comment latest revision allows a legitimate revert to an older version).
+        if (targetItem.id !== comment.itemId && targetRev.contentHash) {
+          const preCommentTargetRevs = targetItem.revisions.filter(
+            (rv) => rv.id !== targetRev.id && rv.createdAt <= comment.createdAt
+          );
+          const latestPreCommentTargetRev = preCommentTargetRevs[preCommentTargetRevs.length - 1];
+          if (
+            latestPreCommentTargetRev?.contentHash &&
+            latestPreCommentTargetRev.contentHash === targetRev.contentHash
+          ) {
+            throw new DbError(
+              409,
+              `Comment #${comment.number}: evidence revision ${targetRev.id} on "${targetItem.title}" has identical content to that slot's pre-comment revision ${latestPreCommentTargetRev.id} and is not valid evidence.`
             );
           }
         }
@@ -4657,44 +4790,49 @@ export class PinboardDB {
 
         let resolved = false;
         if (p.shouldResolve) {
-          // Always go through the transactional resolve gate!
-          this.assertCanResolveInTx(p.comment.id, p.authorType);
-          const acceptedAt = p.authorType === "human" ? ts : null;
-          const acceptedBy = p.authorType === "human" ? p.author : null;
-          this.db
-            .prepare(
-              `UPDATE comments
-               SET status = 'resolved',
-                   resolved_by = ?,
-                   resolved_by_type = ?,
-                   resolved_at = COALESCE(resolved_at, ?),
-                   resolved_commit_sha = COALESCE(?, resolved_commit_sha),
-                   accepted_at = ?,
-                   accepted_by = ?,
-                   updated_at = ?
-               WHERE id = ?`
-            )
-            .run(
-              p.author,
-              p.authorType,
-              ts,
-              p.commitSha,
-              acceptedAt,
-              acceptedBy,
-              ts,
-              p.comment.id
-            );
-          this.recordHistory({
-            projectId: page.projectId,
-            pageId,
-            entityType: "comment",
-            entityId: p.comment.id,
-            action: "resolved",
-            actor: p.author,
-            actorType: p.authorType,
-            summary: `Resolved comment #${p.comment.number}`,
-            payload: { number: p.comment.number, commitSha: p.commitSha },
-          });
+          const liveRow = this.db
+            .prepare(`SELECT status FROM comments WHERE id = ?`)
+            .get(p.comment.id) as { status: string } | undefined;
+          if (liveRow?.status !== "resolved") {
+            // Always go through the transactional resolve gate!
+            this.assertCanResolveInTx(p.comment.id, p.authorType);
+            const acceptedAt = p.authorType === "human" ? ts : null;
+            const acceptedBy = p.authorType === "human" ? p.author : null;
+            this.db
+              .prepare(
+                `UPDATE comments
+                 SET status = 'resolved',
+                     resolved_by = ?,
+                     resolved_by_type = ?,
+                     resolved_at = COALESCE(resolved_at, ?),
+                     resolved_commit_sha = COALESCE(?, resolved_commit_sha),
+                     accepted_at = ?,
+                     accepted_by = ?,
+                     updated_at = ?
+                 WHERE id = ?`
+              )
+              .run(
+                p.author,
+                p.authorType,
+                ts,
+                p.commitSha,
+                acceptedAt,
+                acceptedBy,
+                ts,
+                p.comment.id
+              );
+            this.recordHistory({
+              projectId: page.projectId,
+              pageId,
+              entityType: "comment",
+              entityId: p.comment.id,
+              action: "resolved",
+              actor: p.author,
+              actorType: p.authorType,
+              summary: `Resolved comment #${p.comment.number}`,
+              payload: { number: p.comment.number, commitSha: p.commitSha },
+            });
+          }
           resolved = true;
         }
 
@@ -4727,26 +4865,48 @@ export class PinboardDB {
       | Record<string, unknown>
       | undefined;
     if (!row) return null;
+    const { actor, actorType } = resolveDbActor(patch.actor, patch.actorType);
+    if (actorType !== "human" && String(row.author_type) === "human") {
+      throw new DbError(
+        403,
+        "Non-human actors cannot edit human-authored replies. Post a new reply instead."
+      );
+    }
     const comment = this.getComment(String(row.comment_id));
     if (!comment) return null;
     const page = this.getPageById(comment.pageId);
     const ts = nowIso();
+    const trimmedBody = patch.body.trim();
 
-    this.db
-      .prepare(`UPDATE comment_replies SET body = ?, updated_at = ? WHERE id = ?`)
-      .run(patch.body.trim(), ts, replyId);
-
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: comment.pageId,
-      entityType: "reply",
-      entityId: replyId,
-      action: "updated",
-      actor: patch.actor,
-      actorType: patch.actorType,
-      summary: `Edited reply on #${comment.number}`,
-      payload: { before: String(row.body), after: patch.body.trim() },
-    });
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(`UPDATE comment_replies SET body = ?, updated_at = ? WHERE id = ?`)
+        .run(trimmedBody, ts, replyId);
+      if (actorType === "human") {
+        this.markCommentOutcomesStale(comment.id, "Human edited reply after outcome", ts);
+      }
+      this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, comment.id);
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: comment.pageId,
+        entityType: "reply",
+        entityId: replyId,
+        action: "updated",
+        actor,
+        actorType,
+        summary: `Edited reply on #${comment.number}`,
+        payload: { before: String(row.body), after: trimmedBody },
+      });
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
 
     return this.getComment(comment.id);
   }
@@ -4756,23 +4916,45 @@ export class PinboardDB {
       | Record<string, unknown>
       | undefined;
     if (!row) return null;
+    const resolved = resolveDbActor(actor, actorType);
+    if (resolved.actorType !== "human" && String(row.author_type) === "human") {
+      throw new DbError(
+        403,
+        "Non-human actors cannot delete human-authored replies."
+      );
+    }
     const comment = this.getComment(String(row.comment_id));
     if (!comment) return null;
     const page = this.getPageById(comment.pageId);
+    const ts = nowIso();
 
-    this.db.prepare(`DELETE FROM comment_replies WHERE id = ?`).run(replyId);
-
-    this.recordHistory({
-      projectId: page?.projectId ?? null,
-      pageId: comment.pageId,
-      entityType: "reply",
-      entityId: replyId,
-      action: "deleted",
-      actor,
-      actorType,
-      summary: `Deleted reply on #${comment.number}`,
-      payload: { body: String(row.body) },
-    });
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare(`DELETE FROM comment_replies WHERE id = ?`).run(replyId);
+      if (resolved.actorType === "human") {
+        this.markCommentOutcomesStale(comment.id, "Human deleted reply after outcome", ts);
+      }
+      this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, comment.id);
+      this.recordHistory({
+        projectId: page?.projectId ?? null,
+        pageId: comment.pageId,
+        entityType: "reply",
+        entityId: replyId,
+        action: "deleted",
+        actor: resolved.actor,
+        actorType: resolved.actorType,
+        summary: `Deleted reply on #${comment.number}`,
+        payload: { body: String(row.body) },
+      });
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
 
     return this.getComment(comment.id);
   }
@@ -4873,7 +5055,7 @@ export class PinboardDB {
     const activeRows = this.db
       .prepare(
         `SELECT * FROM revision_rounds
-         WHERE page_id = ? AND status IN ('submitted', 'claimed')`
+         WHERE page_id = ? AND status IN ('submitted', 'claimed', 'handed_back')`
       )
       .all(pageId) as Record<string, unknown>[];
     if (!activeRows.length) return false;
@@ -4894,7 +5076,7 @@ export class PinboardDB {
           .prepare(
             `UPDATE revision_rounds
              SET status = 'completed', completed_at = COALESCE(completed_at, ?)
-             WHERE id = ? AND status IN ('submitted', 'claimed')`
+             WHERE id = ? AND status IN ('submitted', 'claimed', 'handed_back')`
           )
           .run(ts, round.id);
         changed = true;
@@ -5091,14 +5273,15 @@ export class PinboardDB {
       )
       .run(ts, existing.id);
 
+    const resolved = resolveDbActor(opts?.actor, opts?.actorType);
     this.recordHistory({
       projectId: page?.projectId ?? null,
       pageId: existing.pageId,
       entityType: "round",
       entityId: existing.id,
       action: "cancelled",
-      actor: opts?.actor || "You",
-      actorType: opts?.actorType || "human",
+      actor: resolved.actor,
+      actorType: resolved.actorType,
       summary: `Cancelled revision round #${existing.number}`,
       payload: { number: existing.number, commentIds: existing.commentIds },
     });
