@@ -3075,6 +3075,18 @@ a:focus-visible,
 .review-not-fixed-row .form-input {
   flex: 1;
   min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-input);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+}
+
+.review-head-right {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
 }
 
 .review-actions {
