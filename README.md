@@ -145,9 +145,9 @@ Every command auto-starts the single local server and supports `--json`. See [sk
 ## Storage, Security & Development
 
 - **Storage (`~/.pinboard/`, override via `PINBOARD_HOME`):** SQLite DB (`pinboard.db`), immutable media (`assets/`), cached pin close-ups (`crops/`), and standalone runtime (`install/`), with user-private POSIX permissions (`0700`/`0600`).
-- **Security:** Unauthenticated loopback-only server (`127.0.0.1` by default; `PINBOARD_ALLOW_REMOTE=1` required otherwise) with `Host` validation, same-port CORS isolation, and sandboxed SVG/snapshot CSP headers. See [SECURITY.md](SECURITY.md).
-- **Known limitations:** Single-user local tool; deleting items/pages/comments removes them from active boards while retaining files in `assets/` / `crops/` and audit logs in `history_events` (`pinboard stop && rm -rf ~/.pinboard` wipes all local data); CI covers macOS and Linux (Windows and Firefox are best-effort).
-- **Env vars:** `PINBOARD_HOME`, `PINBOARD_PORT` (`4789`), `PINBOARD_HOST` (`127.0.0.1`), `PINBOARD_ACTOR` (`AI`), `PINBOARD_CORS_ORIGINS`.
+- **Security & authorship:** Unauthenticated loopback-only server (`127.0.0.1` by default; `PINBOARD_ALLOW_REMOTE=1` required otherwise) with `Host` validation, same-port CORS isolation, and sandboxed SVG/snapshot CSP headers. Actor headers (`X-Pinboard-Actor` / `X-Pinboard-Actor-Type`) provide **attribution, not cryptographic authentication**: the web UI identifies itself explicitly as human, while unidentified API writes are treated as non-human (`Unidentified API client`) and subject to the AI evidence/verification resolve gate. See [SECURITY.md](SECURITY.md).
+- **Known limitations:** Single-user local tool; deleting a page archives it by default (keeping visuals, comments, and history, restorable in UI/CLI; permanent deletion is a separate action on archived pages), while files in `assets/` / `crops/` and audit logs in `history_events` remain on disk (`pinboard stop && rm -rf ~/.pinboard` wipes all local data); CI covers macOS and Linux (Windows and Firefox are best-effort).
+- **Env vars:** `PINBOARD_HOME`, `PINBOARD_PORT` (`4789`), `PINBOARD_HOST` (`127.0.0.1`), `PINBOARD_PUBLIC_URL`, `PINBOARD_ACTOR` (`AI`), `PINBOARD_CORS_ORIGINS`.
 - **Development:** `pnpm verify` (`typecheck`, `lint`, `build`, `test`), or `pnpm start` + `pnpm dev:web` for hot reload. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License

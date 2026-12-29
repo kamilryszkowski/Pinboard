@@ -515,8 +515,11 @@ describe("Pinboard API CRUD, cascades, SSE events, layout resize, and HTML snaps
     const detailAfterSecDel = await (await fetch(`${baseUrl}/api/pages/${pageId}`)).json();
     assert.equal(detailAfterSecDel.sections.length, 0);
 
-    // Delete page -> 404 afterward
+    // Delete page -> archives by default (hidden from normal list), then ?permanent=1 deletes permanently -> 404
     assert.equal((await fetch(`${baseUrl}/api/pages/${pageId}`, { method: "DELETE" })).status, 200);
+    const activePagesAfterArchive = await (await fetch(`${baseUrl}/api/projects/${projectId}/pages`)).json();
+    assert.equal(activePagesAfterArchive.pages.length, 0);
+    assert.equal((await fetch(`${baseUrl}/api/pages/${pageId}?permanent=1`, { method: "DELETE" })).status, 200);
     assert.equal((await fetch(`${baseUrl}/api/pages/${pageId}`)).status, 404);
 
     // Delete project -> removed from workspace
@@ -614,6 +617,33 @@ describe("Pinboard API CRUD, cascades, SSE events, layout resize, and HTML snaps
       { cwd: gitRepo, json: true }
     );
     assert.equal(up2.items[0].revisions[1].commitSha, sha2);
+
+    const v2RevId = up2.items[0].revisions[1].id;
+    // Record done outcome + passing verification before AI resolves
+    const outRes = await fetch(`${baseUrl}/api/comments/${areaComment.id}/outcomes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "done",
+        explanation: "Tightened card padding in v2",
+        evidenceRevisionId: v2RevId,
+        author: "AI",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(outRes.status, 201);
+    const verRes = await fetch(`${baseUrl}/api/comments/${areaComment.id}/verifications`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: "pass",
+        observation: "Verified tighter card padding in v2 crop",
+        evidenceRevisionId: v2RevId,
+        author: "Verifier",
+        actorType: "ai",
+      }),
+    });
+    assert.equal(verRes.status, 201);
 
     const repRes = runCli(
       [
