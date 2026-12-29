@@ -1,6 +1,8 @@
 import type React from "react";
 import { useMemo, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ChevronDown,
   ChevronRight,
   FileImage,
@@ -28,6 +30,8 @@ interface SidebarProps {
   onCreatePage: (project: Project) => void;
   onDeleteProject: (project: Project) => void;
   onDeletePage: (page: Page) => void;
+  onRestorePage: (page: Page) => void;
+  onPermanentlyDeletePage: (page: Page) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -42,14 +46,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCreatePage,
   onDeleteProject,
   onDeletePage,
+  onRestorePage,
+  onPermanentlyDeletePage,
 }) => {
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [expandedArchived, setExpandedArchived] = useState<Record<string, boolean>>({});
 
   const projectsWithPages = useMemo(() => {
     if (!workspace) return [];
     return workspace.projects.map((proj) => ({
       project: proj,
       pages: [...proj.pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      archivedPages: [...(proj.archivedPages || [])].sort((a, b) =>
+        (b.archivedAt || b.updatedAt).localeCompare(a.archivedAt || a.updatedAt)
+      ),
     }));
   }, [workspace]);
 
@@ -104,8 +114,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             Create one here or let an AI run <code>pinboard upload</code>.
           </div>
         ) : (
-          projectsWithPages.map(({ project, pages }) => {
+          projectsWithPages.map(({ project, pages, archivedPages }) => {
             const isCollapsed = !!collapsedProjects[project.id];
+            const showArchived = !!expandedArchived[project.id];
             return (
               <div className="project-block" key={project.id}>
                 <div
@@ -182,16 +193,61 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             <div className="row-actions" onClick={(e) => e.stopPropagation()}>
                               <button
                                 className="mini-icon-btn"
-                                title="Delete page"
-                                aria-label={`Delete page ${page.title}`}
+                                title="Archive page"
+                                aria-label={`Archive page ${page.title}`}
                                 onClick={() => onDeletePage(page)}
                               >
-                                <Trash2 size={12} />
+                                <Archive size={12} />
                               </button>
                             </div>
                           </div>
                         );
                       })
+                    )}
+                    {archivedPages.length > 0 && (
+                      <div className="archived-pages-block">
+                        <button
+                          type="button"
+                          className="archived-pages-toggle"
+                          aria-expanded={showArchived}
+                          onClick={() =>
+                            setExpandedArchived((prev) => ({
+                              ...prev,
+                              [project.id]: !prev[project.id],
+                            }))
+                          }
+                        >
+                          {showArchived ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <span>Archived ({archivedPages.length})</span>
+                        </button>
+                        {showArchived &&
+                          archivedPages.map((pg) => (
+                            <div key={pg.id} className="page-row archived-page-row">
+                              <Archive size={12} style={{ opacity: 0.5, flexShrink: 0 }} />
+                              <span className="page-title" title={`${pg.title} (archived)`}>
+                                {pg.title}
+                              </span>
+                              <div className="row-actions" onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  className="mini-icon-btn"
+                                  title="Restore page"
+                                  aria-label={`Restore page ${pg.title}`}
+                                  onClick={() => onRestorePage(pg)}
+                                >
+                                  <ArchiveRestore size={12} />
+                                </button>
+                                <button
+                                  className="mini-icon-btn danger"
+                                  title="Delete permanently"
+                                  aria-label={`Permanently delete page ${pg.title}`}
+                                  onClick={() => onPermanentlyDeletePage(pg)}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
                     )}
                   </div>
                 )}

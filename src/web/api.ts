@@ -4,6 +4,7 @@ import type {
   CommentStatus,
   CommentThread,
   HistoryEvent,
+  LinkedCommentSummary,
   Page,
   PageDetail,
   Project,
@@ -82,11 +83,40 @@ export const api = {
       body: JSON.stringify({ ...input, actor: getHumanActor(), actorType: "human" }),
     }),
 
-  deletePage: (pageId: string) =>
-    req<{ ok: boolean }>(`/api/pages/${encodeURIComponent(pageId)}`, {
-      method: "DELETE",
-      headers: humanActorHeaders(),
-    }),
+  deletePage: (pageId: string, permanent = false) =>
+    req<{ ok: boolean; archived?: boolean; permanent?: boolean }>(
+      `/api/pages/${encodeURIComponent(pageId)}${permanent ? "?permanent=1" : ""}`,
+      {
+        method: "DELETE",
+        headers: humanActorHeaders(),
+      }
+    ),
+
+  archivePage: (pageId: string) =>
+    req<{ ok: boolean; archived: boolean; page: Page }>(
+      `/api/pages/${encodeURIComponent(pageId)}/archive`,
+      {
+        method: "POST",
+        body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
+      }
+    ),
+
+  restorePage: (pageId: string) =>
+    req<{ ok: boolean; page: Page; renamedSlug?: string }>(
+      `/api/pages/${encodeURIComponent(pageId)}/restore`,
+      {
+        method: "POST",
+        body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
+      }
+    ),
+
+  searchProjectComments: (projectId: string, query: string, excludeCommentId?: string) => {
+    const q = new URLSearchParams({ q: query });
+    if (excludeCommentId) q.set("exclude", excludeCommentId);
+    return req<{ comments: LinkedCommentSummary[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/comments/search?${q.toString()}`
+    );
+  },
 
   autoLayoutPage: (pageId: string) =>
     req<PageDetail>(`/api/pages/${encodeURIComponent(pageId)}/auto-layout`, {
@@ -176,6 +206,8 @@ export const api = {
       width?: number | null;
       height?: number | null;
       body: string;
+      appliesEverywhere?: boolean;
+      raisedBeforeCommentId?: string | null;
       attachments?: Array<{ filename: string; dataBase64: string }>;
       author?: string;
       authorType?: ActorType;
@@ -195,12 +227,29 @@ export const api = {
       width?: number | null;
       height?: number | null;
       status?: CommentStatus;
+      appliesEverywhere?: boolean;
+      raisedBeforeCommentId?: string | null;
     }
   ) =>
     req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}`, {
       method: "PATCH",
       body: JSON.stringify({ ...patch, actor: getHumanActor(), actorType: "human" }),
     }),
+
+  acceptComment: (commentId: string) =>
+    req<{ comment: CommentThread }>(`/api/comments/${encodeURIComponent(commentId)}/accept`, {
+      method: "POST",
+      body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
+    }),
+
+  acceptAllComments: (pageId: string) =>
+    req<{ acceptedCount: number }>(
+      `/api/pages/${encodeURIComponent(pageId)}/comments/accept-all`,
+      {
+        method: "POST",
+        body: JSON.stringify({ actor: getHumanActor(), actorType: "human" }),
+      }
+    ),
 
   deleteComment: (commentId: string) =>
     req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(commentId)}`, {

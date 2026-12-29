@@ -172,6 +172,10 @@ function getContainedImageRect(containerEl: HTMLElement): { left: number; top: n
   };
 }
 
+function isAiUnacceptedPin(c: CommentThread): boolean {
+  return c.status === "resolved" && c.resolvedByType === "ai" && !c.acceptedAt;
+}
+
 export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasProps>(
   (
     {
@@ -993,7 +997,8 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
           ? []
           : comments.filter(
               (c) =>
-                !c.itemId && (showResolvedPins || c.status !== "resolved" || c.id === activeCommentId)
+                !c.itemId &&
+                (showResolvedPins || c.status !== "resolved" || isAiUnacceptedPin(c) || c.id === activeCommentId)
             ),
       [comments, hidePins, showResolvedPins, activeCommentId]
     );
@@ -1001,15 +1006,16 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
     const getPaneComments = (item: CanvasItem, rev: ItemRevision, includeResolved: boolean) => {
       const list = allCommentsByItem.get(item.id) || [];
       const firstRevId = item.revisions[0]?.id;
+      const isLatestRev = rev.id === item.revisions[item.revisions.length - 1]?.id;
       return list.filter((c) => {
         const matchesRev =
           item.revisions.length <= 1
             ? true
             : c.revisionId
-              ? c.revisionId === rev.id
+              ? c.revisionId === rev.id || (isLatestRev && isAiUnacceptedPin(c))
               : rev.id === firstRevId;
         if (!matchesRev) return false;
-        return includeResolved || c.status !== "resolved" || c.id === activeCommentId;
+        return includeResolved || c.status !== "resolved" || isAiUnacceptedPin(c) || c.id === activeCommentId;
       });
     };
 
@@ -1487,8 +1493,15 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                         tabIndex={0}
                         aria-label={`Comment #${c.number} by ${c.author}: ${c.body || "Attachment"}`}
                         className={`pin-marker ${c.status === "resolved" ? "resolved" : ""} ${
-                          c.authorType === "ai" ? "ai" : ""
-                        } ${c.id === activeCommentId ? "active" : ""}`}
+                          isAiUnacceptedPin(c) ? "ai-resolved" : ""
+                        } ${
+                          c.status === "open" &&
+                          c.currentOutcome &&
+                          !c.currentOutcome.isStale &&
+                          c.currentOutcome.outcome !== "done"
+                            ? "needs-human"
+                            : ""
+                        } ${c.authorType === "ai" ? "ai" : ""} ${c.id === activeCommentId ? "active" : ""}`}
                         style={{
                           left: `${px}%`,
                           top: `${py}%`,
@@ -2031,7 +2044,7 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 )}
               </div>
             );
-          } else if (watchers.length > 0 && unsubmittedOpenCount > 0 && onSubmitRound) {
+          } else if (unsubmittedOpenCount > 0 && onSubmitRound) {
             hudPill = (
               <div
                 className="round-dispatch-pill"
@@ -2039,15 +2052,25 @@ export const InfiniteCanvas = forwardRef<InfiniteCanvasHandle, InfiniteCanvasPro
                 aria-live="polite"
                 onPointerDown={(e) => e.stopPropagation()}
               >
-                <span className="watcher-dot" aria-hidden="true" />
-                <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
+                {watchers.length > 0 && (
+                  <>
+                    <span className="watcher-dot" aria-hidden="true" />
+                    <span className="round-dispatch-label">{formatWatcherShort(watchers)}</span>
+                  </>
+                )}
                 <button
                   type="button"
                   className="btn round-dispatch-btn"
                   disabled={submittingRound}
-                  title={`Freeze ${unsubmittedOpenCount} open ${
-                    unsubmittedOpenCount === 1 ? "comment" : "comments"
-                  } and wake the listening agent`}
+                  title={
+                    watchers.length > 0
+                      ? `Freeze ${unsubmittedOpenCount} open ${
+                          unsubmittedOpenCount === 1 ? "comment" : "comments"
+                        } and wake the listening agent`
+                      : `Queue ${unsubmittedOpenCount} open ${
+                          unsubmittedOpenCount === 1 ? "comment" : "comments"
+                        } for an agent to claim`
+                  }
                   onClick={onSubmitRound}
                 >
                   <Send size={13} />
