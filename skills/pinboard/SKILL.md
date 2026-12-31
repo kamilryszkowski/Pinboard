@@ -191,7 +191,7 @@ AI agents **cannot** resolve comments directly with arbitrary reply text. The se
 4. **Verify by inspecting before/after crops, then resolve**:
    - Inspect the before (`beforeCropFilePath`) and after (`afterCropFilePath`) crops against **every part** of the user's request.
    - **Use an independent agent for verification whenever available** (a different verifier `--author` records `independently checked` instead of `self-checked`).
-   - Record pass/fail verifications with a non-empty observation and the inspected `evidenceRevisionId`. Passing `--resolve` atomically resolves passing comments (failed verifications remain open):
+   - Record pass/fail verifications with a non-empty observation and the inspected `evidenceRevisionId`. An independent AI pass automatically resolves and accepts the comment. Use `--resolve=false` to record verification only. With `--resolve`, passing self-checks resolve but still await human acceptance. Failed checks leave open comments open.
    ```bash
    pinboard comments verify --page <page-slug> --manifest - --resolve --author "AI (Verifier)" --json <<'EOF'
    [
@@ -206,7 +206,7 @@ AI agents **cannot** resolve comments directly with arbitrary reply text. The se
    ```
    - `pinboard comments reply <id> --body "..." --resolve` and `pinboard comments resolve <id>` obey the same server gate (atomic: if resolve is refused with `409`, the reply is not posted either).
    - Outcomes and verifications go **stale** if a human later replies, edits or deletes a reply, edits or moves/resizes the comment pin/area, or reopens the comment, or if the evidence slot receives a newer revision.
-   - **Human-only boundaries**: Non-human actors cannot accept AI-resolved comments, cannot edit or delete human-authored comments or replies (or threads with human replies), cannot clear `appliesEverywhere`, and cannot delete items/pages/projects containing human feedback (use `pinboard item archive` or `pinboard page archive` instead). Evidence revisions must belong to an active (non-archived) item and differ from the pre-comment revision on that slot.
+   - **Human-only boundaries**: Non-human actors cannot call the manual acceptance endpoints, cannot edit or delete human-authored comments or replies (or threads with human replies), cannot clear `appliesEverywhere`, and cannot delete items/pages/projects containing human feedback (use `pinboard item archive` or `pinboard page archive` instead). Evidence revisions must belong to an active (non-archived) item and differ from the pre-comment revision on that slot.
 5. **Run `pinboard rounds check` and paste its result**:
    ```bash
    pinboard rounds check [roundId] --page <page-slug>

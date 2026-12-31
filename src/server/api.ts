@@ -1783,7 +1783,7 @@ function getEffectiveServerPublicUrl(db: PinboardDB): string | null {
     const resolvedActor = resolveRequestActor(req, body);
     const result = db.bulkRecordVerifications(pageId, {
       dryRun: body.dryRun === true,
-      resolve: body.resolve === true,
+      resolve: body.resolve,
       author: resolvedActor.actor,
       authorType: resolvedActor.actorType,
       commitSha: body.commitSha,
@@ -2058,7 +2058,7 @@ function getEffectiveServerPublicUrl(db: PinboardDB): string | null {
       verdict: body.verdict!,
       observation: body.observation || "",
       evidenceRevisionId: body.evidenceRevisionId,
-      resolve: body.resolve === true,
+      resolve: body.resolve,
       commitSha: body.commitSha,
       author: resolvedActor.actor,
       authorType: resolvedActor.actorType,

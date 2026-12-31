@@ -211,6 +211,7 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         verdict: "pass",
+        resolve: false,
         observation: "Contrast is crisp in v2 after crop",
         evidenceRevisionId: v2RevId,
         author: "AI (Verifier)",
@@ -218,6 +219,7 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
       }),
     });
     assert.equal(verPass.status, 201);
+    assert.equal((await verPass.json()).comment.status, "open");
 
     // Human replies -> marks outcome & verification stale
     await fetch(`${baseUrl}/api/comments/${c1.id}/replies`, {
@@ -286,6 +288,7 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         verdict: "pass",
+        resolve: false,
         observation: "Verified both states in v3 crop",
         evidenceRevisionId: v3RevId,
         author: "AI (Reviewer)",
@@ -298,7 +301,31 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
     ).json;
     assert.equal(okResolve.comment.status, "resolved");
     assert.equal(okResolve.comment.resolvedByType, "ai");
-    assert.equal(okResolve.comment.acceptedAt, null, "AI-resolved comment should remain unaccepted until human accepts");
+    assert.ok(okResolve.comment.acceptedAt);
+    assert.equal(okResolve.comment.acceptedBy, "AI (Reviewer)");
+
+    // Simulate upgrading an existing AI resolution that was waiting for manual acceptance.
+    const upgradeHome = path.join(tmpDir, "upgrade");
+    fs.mkdirSync(upgradeHome);
+    const original = new DatabaseSync(path.join(homeDir, "pinboard.db"));
+    const copy = path.join(upgradeHome, "pinboard.db");
+    original.prepare("VACUUM INTO ?").run(copy);
+    original.close();
+    const prior = new DatabaseSync(copy);
+    prior.prepare("UPDATE comments SET accepted_at = NULL, accepted_by = NULL WHERE id = ?").run(c1.id);
+    prior.exec("DELETE FROM settings WHERE key = 'migration_independent_review_acceptance'");
+    prior.close();
+    const env = { PINBOARD_HOME: upgradeHome, PINBOARD_PORT: String(port + 1) };
+    runCli(["start"], { env });
+    try {
+      const url = `http://localhost:${port + 1}/api/comments/${c1.id}`;
+      const migrated = (await (await fetch(url)).json()).comment;
+      assert.ok(migrated.acceptedAt);
+      assert.equal(migrated.acceptedBy, "AI (Reviewer)");
+      assert.equal(migrated.resolvedBy, "AI (Coder)");
+    } finally {
+      runCli(["stop"], { env });
+    }
 
     // Human accepts it
     const accRes = await (
@@ -490,10 +517,12 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
       },
     ]);
     const applyVer = runCli(
-      ["comments", "verify", "--project", "BulkApp", "--page", "sprint-1", "--manifest", "-", "--resolve", "--author", "AI (Reviewer)", "--json"],
+      ["comments", "verify", "--project", "BulkApp", "--page", "sprint-1", "--manifest", "-", "--author", "AI (Reviewer)", "--json"],
       { input: verManifest, json: true }
     ).json;
     assert.equal(applyVer.results[0].resolved, true);
+    assert.ok(applyVer.results[0].comment.acceptedAt);
+    assert.equal(applyVer.results[0].comment.acceptedBy, "AI (Reviewer)");
     assert.equal(applyVer.results[0].verification.isIndependent, true);
 
     const roundAfterHandback = await (await fetch(`${baseUrl}/api/rounds/${round1.id}`)).json();
@@ -1070,7 +1099,7 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
       { json: true }
     ).json;
     const a2RevId = upA2.items[0].revisions[1].id;
-    const recordFreshPass = async () => {
+    const recordFreshPass = async (reviewer = "AI (Verifier)") => {
       assert.equal(
         (
           await fetch(`${baseUrl}/api/comments/${c1.id}/outcomes`, {
@@ -1095,9 +1124,10 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               verdict: "pass",
+              resolve: false,
               observation: "Verified in crop",
               evidenceRevisionId: a2RevId,
-              author: "AI (Verifier)",
+              author: reviewer,
               actorType: "ai",
             }),
           })
@@ -1175,7 +1205,7 @@ describe("Evidence-backed outcomes, verification gate, rounds check, archive, pu
     );
 
     // (1) & (7) AI resolves c1; AI cannot accept (403); human accepts; AI re-sending resolve or reply --resolve leaves resolvedBy & acceptedAt untouched!
-    await recordFreshPass();
+    await recordFreshPass("AI (Coder)");
     assert.equal(
       (
         await fetch(`${baseUrl}/api/comments/${c1.id}`, {
