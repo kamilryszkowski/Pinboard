@@ -281,6 +281,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         verdict: "pass",
+        resolve: false,
         observation: "Confirmed font-weight: 700 in compiled CSS",
         author: "Reviewer",
         actorType: "ai",
@@ -898,6 +899,7 @@ describe("Pinboard end-to-end (CLI + Auto-start Server + SQLite Persistence)", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         verdict: "pass",
+        resolve: false,
         observation: "Verified boolean flag handling",
         author: "Verifier",
         actorType: "ai",

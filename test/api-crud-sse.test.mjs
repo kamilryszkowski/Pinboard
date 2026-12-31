@@ -644,6 +644,10 @@ describe("Pinboard API CRUD, cascades, SSE events, layout resize, and HTML snaps
       }),
     });
     assert.equal(verRes.status, 201);
+    const verified = (await verRes.json()).comment;
+    assert.equal(verified.status, "resolved");
+    assert.equal(verified.acceptedBy, "Verifier");
+    assert.ok(verified.acceptedAt);
 
     const repRes = runCli(
       [

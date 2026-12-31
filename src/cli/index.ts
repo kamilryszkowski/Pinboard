@@ -3355,7 +3355,7 @@ export async function main(argv: string[]): Promise<void> {
         const { project, page } = await resolveExistingProjectAndPage(config, manifestFlags, { requirePage: true });
         const { actor, actorType } = getActor(manifestFlags);
         const dryRun = getBool(flags, "dry-run");
-        const resolveFlag = getBool(flags, "resolve");
+        const resolveFlag = flags.resolve === undefined ? undefined : getBool(flags, "resolve");
         const commitSha = getStr(flags, "commit") || detectRepoContext().commitSha;
         const res = await apiRequest<{
           ok: boolean;

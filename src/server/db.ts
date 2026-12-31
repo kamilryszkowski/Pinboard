@@ -101,6 +101,7 @@ export class PinboardDB {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.initSchema();
+    this.acceptPreviouslyVerifiedComments();
   }
 
   close(): void {
@@ -3144,8 +3145,41 @@ export class PinboardDB {
       .run(ts, reason, ...affected.map((a) => a.id));
   }
 
-  private assertCanResolveInTx(commentId: string, actorType: ActorType): void {
-    if (actorType === "human") return;
+  private acceptPreviouslyVerifiedComments(): void {
+    const key = "migration_independent_review_acceptance";
+    if (this.getSetting(key)) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const pending = this.db.prepare(
+        `SELECT id FROM comments WHERE status = 'resolved' AND resolved_by_type = 'ai' AND accepted_at IS NULL`
+      ).all();
+      const accept = this.db.prepare(
+        `UPDATE comments SET accepted_at = ?, accepted_by = ?, updated_at = ? WHERE id = ?`
+      );
+      const ts = nowIso();
+      for (const row of pending) {
+        try {
+          const reviewer = this.independentReviewerInTx(String(row.id));
+          if (reviewer) accept.run(ts, reviewer, ts, row.id);
+        } catch (error) {
+          // Leave stale or incomplete evidence in the manual review queue.
+          if (!(error instanceof DbError && error.status === 409)) throw error;
+        }
+      }
+      this.setSetting(key, ts);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  // Validate resolution and credit acceptance to the reviewer, even when the coder resolves later.
+  private resolveAcceptorInTx(commentId: string, actorType: ActorType, actor: string): string | null {
+    return actorType === "human" ? actor : this.independentReviewerInTx(commentId);
+  }
+
+  private independentReviewerInTx(commentId: string): string | null {
     const cRow = this.db
       .prepare(`SELECT id, number, page_id FROM comments WHERE id = ?`)
       .get(commentId) as { id: string; number: number; page_id: string } | undefined;
@@ -3222,6 +3256,7 @@ export class PinboardDB {
         `Cannot resolve comment #${num}: verification evidence revision does not match the current outcome's evidence revision.`
       );
     }
+    return verRow.is_independent ? String(verRow.author) : null;
   }
 
   listAllComments(opts?: {
@@ -3614,10 +3649,6 @@ export class PinboardDB {
     try {
       // Only enforce resolve gate and update resolution fields when transitioning open -> resolved;
       // re-sending status: "resolved" on an already-resolved/accepted comment leaves resolution & acceptance untouched.
-      if (patch.status === "resolved" && existing.status !== "resolved") {
-        this.assertCanResolveInTx(existing.id, actorType);
-      }
-
       let resolvedBy = existing.resolvedBy;
       let resolvedByType: ActorType | null = existing.resolvedByType ?? null;
       let resolvedAt = existing.resolvedAt;
@@ -3630,13 +3661,8 @@ export class PinboardDB {
         resolvedByType = actorType;
         resolvedAt = ts;
         resolvedCommitSha = commitSha;
-        if (actorType === "human") {
-          acceptedAt = ts;
-          acceptedBy = actor;
-        } else {
-          acceptedAt = null;
-          acceptedBy = null;
-        }
+        acceptedBy = this.resolveAcceptorInTx(existing.id, actorType, actor);
+        acceptedAt = acceptedBy ? ts : null;
       } else if (patch.status === "resolved" && commitSha && !existing.resolvedCommitSha) {
         resolvedCommitSha = commitSha;
       } else if (patch.status === "open" && existing.status !== "open") {
@@ -3958,9 +3984,9 @@ export class PinboardDB {
       const alreadyResolved = liveRow?.status === "resolved";
 
       // If atomic resolve is requested on an open comment, enforce the resolve gate BEFORE writing the reply
-      if (input.resolve && !alreadyResolved) {
-        this.assertCanResolveInTx(existing.id, authorType);
-      }
+      const acceptedBy = input.resolve && !alreadyResolved
+        ? this.resolveAcceptorInTx(existing.id, authorType, author)
+        : null;
 
       this.db
         .prepare(
@@ -3978,8 +4004,7 @@ export class PinboardDB {
       }
 
       if (input.resolve && !alreadyResolved) {
-        const acceptedAt = authorType === "human" ? ts : null;
-        const acceptedBy = authorType === "human" ? author : null;
+        const acceptedAt = acceptedBy ? ts : null;
         this.db
           .prepare(
             `UPDATE comments
@@ -3995,8 +4020,10 @@ export class PinboardDB {
           )
           .run(author, authorType, ts, commitSha, acceptedAt, acceptedBy, ts, existing.id);
       } else {
-        // Leave existing resolution & acceptance fields untouched if already resolved
-        this.db.prepare(`UPDATE comments SET updated_at = ? WHERE id = ?`).run(ts, existing.id);
+        // A follow-up reply --resolve can supply the commit missing from an automatic resolution.
+        this.db.prepare(
+          `UPDATE comments SET updated_at = ?, resolved_commit_sha = COALESCE(resolved_commit_sha, ?) WHERE id = ?`
+        ).run(ts, input.resolve ? commitSha : null, existing.id);
       }
 
       if (page) {
@@ -4681,8 +4708,8 @@ export class PinboardDB {
         );
         const isIndependent =
           author.trim().toLowerCase() !== outcome.author.trim().toLowerCase();
-        const wantResolve = Boolean(entry.resolve ?? input.resolve);
-        const shouldResolve = wantResolve && entry.verdict === "pass";
+        const wantResolve = entry.resolve ?? input.resolve ?? (authorType === "ai" && isIndependent);
+        const shouldResolve = wantResolve === true && entry.verdict === "pass";
         const commitSha = normalizeCommitSha(entry.commitSha ?? input.commitSha ?? outcome.commitSha);
 
         prepared.push({
@@ -4795,9 +4822,8 @@ export class PinboardDB {
             .get(p.comment.id) as { status: string } | undefined;
           if (liveRow?.status !== "resolved") {
             // Always go through the transactional resolve gate!
-            this.assertCanResolveInTx(p.comment.id, p.authorType);
-            const acceptedAt = p.authorType === "human" ? ts : null;
-            const acceptedBy = p.authorType === "human" ? p.author : null;
+            const acceptedBy = this.resolveAcceptorInTx(p.comment.id, p.authorType, p.author);
+            const acceptedAt = acceptedBy ? ts : null;
             this.db
               .prepare(
                 `UPDATE comments
@@ -4832,6 +4858,14 @@ export class PinboardDB {
               summary: `Resolved comment #${p.comment.number}`,
               payload: { number: p.comment.number, commitSha: p.commitSha },
             });
+          } else if (p.isIndependent && p.authorType === "ai") {
+            const reviewer = this.independentReviewerInTx(p.comment.id);
+            if (reviewer) {
+              this.db.prepare(
+                `UPDATE comments SET accepted_at = ?, accepted_by = ?, updated_at = ?
+                 WHERE id = ? AND accepted_at IS NULL AND resolved_by_type = 'ai'`
+              ).run(ts, reviewer, ts, p.comment.id);
+            }
           }
           resolved = true;
         }
